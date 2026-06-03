@@ -1,12 +1,38 @@
 from __future__ import annotations
 
+import os
+import queue
+import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
 
-from pretty_listener.models import AudioBatch, TranscriptionResult
-from pretty_listener.transcription import TranscriptionService, _write_temp_wav
+from pretty_listener.config import (
+    MODEL_CHOICES,
+    memory_safe_worker_count,
+    transcription_worker_count,
+)
+from pretty_listener.models import (
+    AudioBatch,
+    SpeakerAssignmentPlan,
+    SpeakerTurn,
+    TranscribedTurnResult,
+    TranscriptionResult,
+)
+from pretty_listener.transcription import (
+    WhisperRuntime,
+    TranscriptionService,
+    _load_model,
+    _transcribe_turns,
+    _write_temp_wav,
+    normalize_proxy_environment,
+    list_whisper_devices,
+    preload_model_job,
+    resolve_whisper_runtime,
+    transcribe_batch,
+)
 
 
 def fake_transcribe(
@@ -70,6 +96,440 @@ class TranscriptionTest(unittest.TestCase):
             self.assertTrue(path.exists())
             path.unlink(missing_ok=True)
             self.assertFalse(path.exists())
+
+    def test_live_remote_batch_streams_turn_results(self) -> None:
+        event_queue: queue.Queue[object] = queue.Queue()
+        batch = AudioBatch(
+            source="remote",
+            started_at=10.0,
+            ended_at=12.0,
+            sample_rate=16_000,
+            pcm_bytes=b"\x00\x00" * 32_000,
+            device_name="monitor",
+        )
+
+        with (
+            mock.patch("pretty_listener.transcription._load_model", return_value=FakeModel()),
+            mock.patch("pretty_listener.transcription.SpeakerTurnAnalyzer") as analyzer_cls,
+        ):
+            analyzer_cls.return_value.analyze.return_value = [
+                SpeakerTurn(
+                    source="remote",
+                    started_at=10.0,
+                    ended_at=12.0,
+                    sample_rate=16_000,
+                    pcm_bytes=b"\x00\x00" * 32_000,
+                    device_name="monitor",
+                    speaker_voiceprint=[1.0, 0.0],
+                    local_cluster_id=1,
+                )
+            ]
+
+            result = transcribe_batch(
+                batch,
+                model_size="small",
+                device="cpu",
+                compute_type="int8",
+                job_id="live-1",
+                dialog_id=5,
+                event_queue=event_queue,
+            )
+
+        events: list[object] = []
+        while not event_queue.empty():
+            events.append(event_queue.get_nowait())
+
+        self.assertEqual(["live text"], [row.text for row in result])
+        self.assertTrue(any(isinstance(event, SpeakerAssignmentPlan) for event in events))
+        turn_events = [
+            event for event in events if isinstance(event, TranscribedTurnResult)
+        ]
+        self.assertEqual(1, len(turn_events))
+        self.assertEqual(5, turn_events[0].dialog_id)
+        self.assertEqual("live text", turn_events[0].result.text)
+
+    def test_worker_count_is_memory_safe_by_model(self) -> None:
+        self.assertEqual(
+            ("tiny", "base", "small", "medium", "turbo", "large"),
+            MODEL_CHOICES,
+        )
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("pretty_listener.config.os.cpu_count", return_value=16),
+        ):
+            self.assertEqual(
+                1,
+                memory_safe_worker_count(
+                    "medium",
+                    available_memory_mb_value=16 * 1024,
+                ),
+            )
+            self.assertEqual(
+                3,
+                memory_safe_worker_count(
+                    "small",
+                    available_memory_mb_value=16 * 1024,
+                ),
+            )
+            self.assertEqual(
+                1,
+                memory_safe_worker_count(
+                    "medium",
+                    available_memory_mb_value=2 * 1024,
+                ),
+            )
+            self.assertEqual(
+                1,
+                memory_safe_worker_count(
+                    "turbo",
+                    available_memory_mb_value=16 * 1024,
+                ),
+            )
+            self.assertEqual(
+                1,
+                memory_safe_worker_count(
+                    "large",
+                    available_memory_mb_value=16 * 1024,
+                ),
+            )
+            self.assertEqual(
+                1,
+                memory_safe_worker_count(
+                    "small",
+                    available_memory_mb_value=16 * 1024,
+                    runtime=WhisperRuntime(device="cuda", compute_type="float16"),
+                ),
+            )
+
+    def test_worker_count_env_override_is_upper_limit(self) -> None:
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PRETTY_LISTENER_TRANSCRIPTION_WORKERS": "2"},
+                clear=True,
+            ),
+            mock.patch("pretty_listener.config.os.cpu_count", return_value=16),
+        ):
+            self.assertEqual(
+                2,
+                memory_safe_worker_count(
+                    "small",
+                    available_memory_mb_value=16 * 1024,
+                ),
+            )
+            self.assertEqual(
+                1,
+                memory_safe_worker_count(
+                    "medium",
+                    available_memory_mb_value=16 * 1024,
+                ),
+            )
+
+    def test_worker_count_user_limit_is_upper_limit(self) -> None:
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch("pretty_listener.config.os.cpu_count", return_value=16),
+            mock.patch("pretty_listener.config.available_memory_mb", return_value=16 * 1024),
+        ):
+            self.assertEqual(2, transcription_worker_count("small", user_limit=2))
+            self.assertEqual(1, transcription_worker_count("medium", user_limit=8))
+
+    def test_worker_count_unsafe_env_uses_cpu_based_parallelism(self) -> None:
+        with (
+            mock.patch.dict(
+                os.environ,
+                {"PRETTY_LISTENER_ALLOW_UNSAFE_WORKERS": "1"},
+                clear=True,
+            ),
+            mock.patch("pretty_listener.config.os.cpu_count", return_value=16),
+        ):
+            self.assertEqual(8, transcription_worker_count("medium"))
+
+    def test_socks_proxy_scheme_is_normalized_for_huggingface(self) -> None:
+        environ = {
+            "ALL_PROXY": "socks://127.0.0.1:12334/",
+            "HTTPS_PROXY": "http://127.0.0.1:12334",
+        }
+
+        changes = normalize_proxy_environment(environ)
+
+        self.assertEqual("socks5://127.0.0.1:12334/", environ["ALL_PROXY"])
+        self.assertEqual("http://127.0.0.1:12334", environ["HTTPS_PROXY"])
+        self.assertEqual(
+            {
+                "ALL_PROXY": (
+                    "socks://127.0.0.1:12334/",
+                    "socks5://127.0.0.1:12334/",
+                )
+            },
+            changes,
+        )
+
+    def test_resolve_runtime_falls_back_to_cpu_when_cuda_unavailable(self) -> None:
+        with (
+            mock.patch("pretty_listener.transcription._cuda_device_count", return_value=0),
+            mock.patch("pretty_listener.transcription._unsupported_gpu_summary", return_value=None),
+        ):
+            runtime = resolve_whisper_runtime("small")
+
+        self.assertEqual("cpu", runtime.device)
+        self.assertEqual("int8", runtime.compute_type)
+        self.assertEqual(0, runtime.device_index)
+        self.assertEqual("CPU · int8", runtime.label)
+
+    def test_forced_cpu_runtime(self) -> None:
+        runtime = resolve_whisper_runtime("large", "cpu")
+
+        self.assertEqual("cpu", runtime.device)
+        self.assertEqual("int8", runtime.compute_type)
+        self.assertEqual("CPU · int8", runtime.label)
+
+    def test_resolve_runtime_uses_largest_cuda_gpu_and_float16(self) -> None:
+        with (
+            mock.patch("pretty_listener.transcription._cuda_device_count", return_value=2),
+            mock.patch(
+                "pretty_listener.transcription._query_cuda_devices",
+                return_value=[
+                    types.SimpleNamespace(
+                        index=0,
+                        name="Small GPU",
+                        memory_total_mb=8_192,
+                    ),
+                    types.SimpleNamespace(
+                        index=1,
+                        name="Big GPU",
+                        memory_total_mb=24_576,
+                    ),
+                ],
+            ),
+            mock.patch("pretty_listener.transcription._cuda_compute_type", return_value="float16"),
+        ):
+            runtime = resolve_whisper_runtime("large")
+
+        self.assertEqual("cuda", runtime.device)
+        self.assertEqual("float16", runtime.compute_type)
+        self.assertEqual(1, runtime.device_index)
+        self.assertEqual("CUDA: Big GPU · float16", runtime.label)
+
+    def test_forced_cuda_runtime_uses_selected_gpu(self) -> None:
+        with (
+            mock.patch("pretty_listener.transcription._cuda_device_count", return_value=2),
+            mock.patch(
+                "pretty_listener.transcription._query_cuda_devices",
+                return_value=[
+                    types.SimpleNamespace(
+                        index=0,
+                        name="Small GPU",
+                        memory_total_mb=8_192,
+                    ),
+                    types.SimpleNamespace(
+                        index=1,
+                        name="Big GPU",
+                        memory_total_mb=24_576,
+                    ),
+                ],
+            ),
+            mock.patch("pretty_listener.transcription._cuda_compute_type", return_value="float16"),
+        ):
+            runtime = resolve_whisper_runtime("small", "cuda", 0)
+
+        self.assertEqual("cuda", runtime.device)
+        self.assertEqual(0, runtime.device_index)
+        self.assertEqual("CUDA: Small GPU · float16", runtime.label)
+
+    def test_list_whisper_devices_includes_cuda_and_unsupported(self) -> None:
+        with (
+            mock.patch("pretty_listener.transcription._cuda_device_count", return_value=1),
+            mock.patch(
+                "pretty_listener.transcription._query_cuda_devices",
+                return_value=[
+                    types.SimpleNamespace(
+                        index=0,
+                        name="GPU",
+                        memory_total_mb=12_288,
+                    )
+                ],
+            ),
+            mock.patch(
+                "pretty_listener.transcription._unsupported_gpu_lines",
+                return_value=["00:02.0 VGA compatible controller: Intel Graphics"],
+            ),
+        ):
+            devices = list_whisper_devices()
+
+        self.assertEqual(["auto", "cpu", "cuda:0", "unsupported:0"], [item.id for item in devices])
+        self.assertFalse(devices[-1].enabled)
+
+    def test_cuda_model_load_failure_falls_back_to_cpu_once(self) -> None:
+        import pretty_listener.transcription as transcription
+
+        calls: list[tuple[str, str, str, int]] = []
+
+        class FakeWhisperModel:
+            def __init__(
+                self,
+                model_size: str,
+                device: str,
+                compute_type: str,
+                device_index: int = 0,
+            ) -> None:
+                calls.append((model_size, device, compute_type, device_index))
+                if device == "cuda":
+                    raise RuntimeError("cuda unavailable")
+                self.device = device
+
+        old_model = transcription._MODEL
+        old_key = transcription._MODEL_KEY
+        old_fallbacks = dict(transcription._MODEL_FALLBACKS)
+        transcription._MODEL = None
+        transcription._MODEL_KEY = None
+        transcription._MODEL_FALLBACKS.clear()
+        fake_module = types.SimpleNamespace(WhisperModel=FakeWhisperModel)
+        try:
+            with mock.patch.dict(sys.modules, {"faster_whisper": fake_module}):
+                first = _load_model("small", "cuda", "float16", 0)
+                second = _load_model("small", "cuda", "float16", 0)
+        finally:
+            transcription._MODEL = old_model
+            transcription._MODEL_KEY = old_key
+            transcription._MODEL_FALLBACKS.clear()
+            transcription._MODEL_FALLBACKS.update(old_fallbacks)
+
+        self.assertEqual("cpu", first.device)
+        self.assertIs(first, second)
+        self.assertEqual(
+            [
+                ("small", "cuda", "float16", 0),
+                ("small", "cpu", "int8", 0),
+            ],
+            calls,
+        )
+
+    def test_preload_model_job_reports_loaded_runtime(self) -> None:
+        import pretty_listener.transcription as transcription
+
+        old_key = transcription._MODEL_KEY
+        transcription._MODEL_KEY = None
+
+        def fake_load(
+            model_size: str,
+            device: str,
+            compute_type: str,
+            device_index: int = 0,
+        ):
+            transcription._MODEL_KEY = (
+                model_size,
+                "cpu",
+                "int8",
+                0,
+            )
+            return object()
+
+        try:
+            with mock.patch("pretty_listener.transcription._load_model", fake_load):
+                runtime = preload_model_job("small", "cuda", "float16", 1)
+        finally:
+            transcription._MODEL_KEY = old_key
+
+        self.assertEqual("cpu", runtime.device)
+        self.assertEqual("int8", runtime.compute_type)
+        self.assertEqual("fallback from cuda to CPU during model preload", runtime.reason)
+
+    def test_multiple_turns_use_parallel_transcription_and_stream_in_order(self) -> None:
+        event_queue: queue.Queue[object] = queue.Queue()
+        turns = [
+            SpeakerTurn(
+                source="remote",
+                started_at=10.0 + index,
+                ended_at=10.8 + index,
+                sample_rate=16_000,
+                pcm_bytes=b"\x00\x00" * 16_000,
+                device_name="monitor",
+                speaker_voiceprint=[1.0, 0.0],
+                local_cluster_id=1,
+            )
+            for index in range(3)
+        ]
+        fake_results = [
+            (
+                1,
+                TranscriptionResult(
+                    source="remote",
+                    started_at=10.0,
+                    ended_at=10.8,
+                    recognized_at=20.0,
+                    language="ru",
+                    language_probability=0.9,
+                    text="first",
+                    device_name="monitor",
+                ),
+            ),
+            (
+                2,
+                TranscriptionResult(
+                    source="remote",
+                    started_at=11.0,
+                    ended_at=11.8,
+                    recognized_at=21.0,
+                    language="ru",
+                    language_probability=0.9,
+                    text="second",
+                    device_name="monitor",
+                ),
+            ),
+            (
+                3,
+                TranscriptionResult(
+                    source="remote",
+                    started_at=12.0,
+                    ended_at=12.8,
+                    recognized_at=22.0,
+                    language="ru",
+                    language_probability=0.9,
+                    text="third",
+                    device_name="monitor",
+                ),
+            ),
+        ]
+
+        with mock.patch(
+            "pretty_listener.transcription._parallel_transcribe_turns",
+            return_value=fake_results,
+        ) as parallel:
+            results = _transcribe_turns(
+                turns,
+                model=None,
+                model_size="small",
+                device="cpu",
+                compute_type="int8",
+                event_queue=event_queue,
+                job_id="job-1",
+                dialog_id=7,
+            )
+
+        turn_events: list[TranscribedTurnResult] = []
+        while not event_queue.empty():
+            event = event_queue.get_nowait()
+            if isinstance(event, TranscribedTurnResult):
+                turn_events.append(event)
+
+        parallel.assert_called_once()
+        self.assertEqual(["first", "second", "third"], [result.text for result in results])
+        self.assertEqual([1, 2, 3], [event.turn_index for event in turn_events])
+        self.assertEqual(["first", "second", "third"], [event.result.text for event in turn_events])
+
+class FakeSegment:
+    text = " live text "
+
+
+class FakeInfo:
+    language = "en"
+    language_probability = 0.9
+
+
+class FakeModel:
+    def transcribe(self, path: str, language=None, vad_filter=True):  # type: ignore[no-untyped-def]
+        return [FakeSegment()], FakeInfo()
 
 
 if __name__ == "__main__":

@@ -2,9 +2,22 @@ from __future__ import annotations
 
 import struct
 import unittest
+from unittest import mock
 
-from pretty_listener.segmentation import AudioSegmenter, SegmenterConfig
-from pretty_listener.config import MIN_VOICE_RMS, SELF_VOICE_RMS_MARGIN, SILENCE_END_MS
+from pretty_listener.segmentation import (
+    AudioSegmenter,
+    SegmenterConfig,
+    SileroStreamingVad,
+    SpeechDecision,
+    normalized_pcm_rms,
+)
+from pretty_listener.config import (
+    MIN_VOICE_RMS,
+    SELF_VOICE_RMS_MARGIN,
+    SILENCE_END_MS,
+    SILERO_SILENCE_THRESHOLD,
+    SILERO_SPEECH_THRESHOLD,
+)
 
 
 def pcm_frame(config: SegmenterConfig, sample: int) -> bytes:
@@ -23,6 +36,41 @@ class SequenceVad:
         value = self.values[self.index]
         self.index += 1
         return value
+
+
+class SequenceSpeechDetector:
+    def __init__(
+        self,
+        probabilities: list[float],
+        speech_threshold: float = 0.5,
+        silence_threshold: float = 0.35,
+    ) -> None:
+        self.probabilities = probabilities
+        self.speech_threshold = speech_threshold
+        self.silence_threshold = silence_threshold
+        self.index = 0
+        self.state = False
+
+    def process_frame(
+        self, frame: bytes, sample_rate: int, sample_width_bytes: int
+    ) -> SpeechDecision:
+        if self.index >= len(self.probabilities):
+            probability = self.probabilities[-1] if self.probabilities else 0.0
+        else:
+            probability = self.probabilities[self.index]
+        self.index += 1
+
+        if self.state:
+            if probability < self.silence_threshold:
+                self.state = False
+        elif probability >= self.speech_threshold:
+            self.state = True
+
+        return SpeechDecision(
+            is_speech=self.state,
+            speech_probability=probability,
+            rms_level=normalized_pcm_rms(frame, sample_width_bytes),
+        )
 
 
 class AudioSegmenterTest(unittest.TestCase):
@@ -50,6 +98,8 @@ class AudioSegmenterTest(unittest.TestCase):
     def test_default_voice_rms_gate_filters_quiet_vad_false_positives(self) -> None:
         self.assertEqual(0.01, MIN_VOICE_RMS)
         self.assertEqual(0.02, SELF_VOICE_RMS_MARGIN)
+        self.assertEqual(0.5, SILERO_SPEECH_THRESHOLD)
+        self.assertEqual(0.35, SILERO_SILENCE_THRESHOLD)
 
     def test_speech_then_three_seconds_silence_produces_one_batch(self) -> None:
         config = SegmenterConfig(
@@ -124,35 +174,90 @@ class AudioSegmenterTest(unittest.TestCase):
         self.assertEqual(100, segmenter.last_activity.progress_percent)
         self.assertEqual("monitor", batch.device_name)
 
-    def test_low_rms_vad_true_counts_as_silence_after_voice(self) -> None:
+    def test_high_rms_low_speech_probability_does_not_start_recording(self) -> None:
         config = SegmenterConfig(
             sample_rate=16_000,
             frame_ms=30,
             pre_roll_ms=60,
             silence_end_ms=90,
             start_voiced_frames=2,
-            min_voice_rms=0.01,
-            self_voice_rms_margin=0.02,
+        )
+        frame = pcm_frame(config, 8000)
+        detector = SequenceSpeechDetector([0.1] * 10)
+        segmenter = AudioSegmenter("self", speech_detector=detector, config=config)
+
+        batches = [
+            segmenter.process_frame(frame, i * config.frame_seconds) for i in range(10)
+        ]
+
+        self.assertTrue(all(batch is None for batch in batches))
+        self.assertIsNotNone(segmenter.last_activity)
+        self.assertFalse(segmenter.last_activity.is_voice)
+        self.assertEqual(0.1, segmenter.last_activity.speech_probability)
+
+    def test_low_probability_counts_as_silence_after_voice(self) -> None:
+        config = SegmenterConfig(
+            sample_rate=16_000,
+            frame_ms=30,
+            pre_roll_ms=60,
+            silence_end_ms=90,
+            start_voiced_frames=2,
         )
         loud_frame = pcm_frame(config, 3000)
-        quiet_frame = pcm_frame(config, 10)
-        vad = SequenceVad([False, False, True, True, True, True, True])
-        segmenter = AudioSegmenter("self", vad=vad, config=config)
+        detector = SequenceSpeechDetector([0.7, 0.7, 0.1, 0.1, 0.1])
+        segmenter = AudioSegmenter("self", speech_detector=detector, config=config)
 
-        self.assertIsNone(segmenter.process_frame(quiet_frame, 0.0))
-        self.assertIsNone(segmenter.process_frame(quiet_frame, config.frame_seconds))
-        self.assertIsNone(segmenter.process_frame(loud_frame, 2 * config.frame_seconds))
-        self.assertIsNone(segmenter.process_frame(loud_frame, 3 * config.frame_seconds))
+        self.assertIsNone(segmenter.process_frame(loud_frame, 0.0))
+        self.assertIsNone(segmenter.process_frame(loud_frame, config.frame_seconds))
 
         batch = None
         for i in range(config.silence_end_frames):
             batch = segmenter.process_frame(
-                quiet_frame, (i + 4) * config.frame_seconds
+                loud_frame, (i + 2) * config.frame_seconds
             )
 
         self.assertIsNotNone(batch)
         self.assertFalse(segmenter.last_activity.is_voice)
         self.assertEqual(100, segmenter.last_activity.progress_percent)
+
+    def test_probability_hysteresis_prevents_flicker(self) -> None:
+        config = SegmenterConfig(
+            sample_rate=16_000,
+            frame_ms=30,
+            pre_roll_ms=60,
+            silence_end_ms=90,
+            start_voiced_frames=2,
+        )
+        frame = pcm_frame(config, 3000)
+        detector = SequenceSpeechDetector([0.7, 0.45, 0.4, 0.34, 0.2])
+        segmenter = AudioSegmenter("remote", speech_detector=detector, config=config)
+
+        self.assertIsNone(segmenter.process_frame(frame, 0.0))
+        self.assertTrue(segmenter.last_activity.is_voice)
+        self.assertIsNone(segmenter.process_frame(frame, config.frame_seconds))
+        self.assertTrue(segmenter.last_activity.is_voice)
+        self.assertIsNone(segmenter.process_frame(frame, 2 * config.frame_seconds))
+        self.assertTrue(segmenter.last_activity.is_voice)
+        self.assertIsNone(segmenter.process_frame(frame, 3 * config.frame_seconds))
+        self.assertFalse(segmenter.last_activity.is_voice)
+
+    def test_silero_smoke_returns_valid_probability(self) -> None:
+        config = SegmenterConfig()
+        detector = SileroStreamingVad()
+        frame = b"\x00" * config.frame_bytes
+        decision = detector.process_frame(frame, config.sample_rate, config.sample_width_bytes)
+        self.assertGreaterEqual(decision.speech_probability, 0.0)
+        self.assertLessEqual(decision.speech_probability, 1.0)
+
+    def test_default_detector_falls_back_to_webrtc_when_silero_fails(self) -> None:
+        with mock.patch(
+            "pretty_listener.segmentation.SileroStreamingVad",
+            side_effect=RuntimeError("boom"),
+        ):
+            segmenter = AudioSegmenter("remote")
+
+        self.assertIsNotNone(segmenter.detector_warning)
+        self.assertIn("WebRTC fallback", segmenter.detector_warning)
 
     def test_sources_can_overlap_independently(self) -> None:
         config = SegmenterConfig(

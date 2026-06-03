@@ -1,0 +1,202 @@
+from __future__ import annotations
+
+import struct
+import unittest
+
+from pretty_listener.models import SpeakerTurn
+from pretty_listener.speaker_turns import SpeakerTurnAnalyzer, SpeakerTurnCoalescer
+
+
+class SpeakerTurnAnalyzerTest(unittest.TestCase):
+    def test_one_speaker_without_pause_is_one_turn(self) -> None:
+        analyzer = _fake_analyzer()
+
+        turns = analyzer.analyze(_speaker_pcm([("a", 3.0)]), 16_000, "remote", 100.0)
+
+        self.assertEqual(1, len(turns))
+        self.assertEqual(100.0, round(turns[0].started_at, 1))
+        self.assertEqual(103.0, round(turns[0].ended_at, 1))
+        self.assertEqual(1, turns[0].local_cluster_id)
+
+    def test_two_speakers_without_three_seconds_silence_are_split(self) -> None:
+        analyzer = _fake_analyzer()
+
+        turns = analyzer.analyze(
+            _speaker_pcm([("a", 2.0), ("b", 2.0)]),
+            16_000,
+            "remote",
+            50.0,
+        )
+
+        self.assertEqual(2, len(turns))
+        self.assertEqual([50.0, 52.0], [round(turn.started_at, 1) for turn in turns])
+        self.assertEqual([52.0, 54.0], [round(turn.ended_at, 1) for turn in turns])
+        self.assertNotEqual(turns[0].local_cluster_id, turns[1].local_cluster_id)
+
+    def test_speaker_a_b_a_reuses_cluster_and_creates_three_turns(self) -> None:
+        analyzer = _fake_analyzer()
+
+        turns = analyzer.analyze(
+            _speaker_pcm([("a", 2.0), ("b", 2.0), ("a", 2.0)]),
+            16_000,
+            "remote",
+            10.0,
+        )
+
+        self.assertEqual(3, len(turns))
+        self.assertEqual(
+            [turns[0].local_cluster_id, turns[1].local_cluster_id, turns[0].local_cluster_id],
+            [turn.local_cluster_id for turn in turns],
+        )
+        self.assertEqual([10.0, 12.0, 14.0], [round(turn.started_at, 1) for turn in turns])
+
+    def test_no_speech_regions_produce_no_turns(self) -> None:
+        analyzer = SpeakerTurnAnalyzer(
+            voiceprint_extractor=_voiceprint_from_sign,
+            speech_region_finder=lambda pcm, rate, width: [],
+        )
+
+        self.assertEqual([], analyzer.analyze(_speaker_pcm([("a", 2.0)]), 16_000, "remote", 0.0))
+
+    def test_progress_reports_voiceprint_windows(self) -> None:
+        analyzer = _fake_analyzer()
+        events: list[tuple[str, int, int | None, str | None]] = []
+
+        analyzer.analyze(
+            _speaker_pcm([("a", 3.0)]),
+            16_000,
+            "remote",
+            0.0,
+            progress_callback=lambda stage, done, total, detail: events.append(
+                (stage, done, total, detail)
+            ),
+        )
+
+        voice_events = [event for event in events if event[0] == "voiceprint_windows"]
+        self.assertGreaterEqual(len(voice_events), 2)
+        self.assertEqual((0, 5), voice_events[0][1:3])
+        self.assertEqual((5, 5), voice_events[-1][1:3])
+        self.assertIn("turn_cutting", [event[0] for event in events])
+
+
+class SpeakerTurnCoalescerTest(unittest.TestCase):
+    def test_short_unknown_after_speaker_attaches_to_previous(self) -> None:
+        coalescer = _fake_coalescer()
+
+        turns = coalescer.coalesce(
+            [
+                _turn(0.0, 2.0, [1.0, 0.0], cluster_id=1, windows=3),
+                _turn(2.0, 2.8, None, cluster_id=None, windows=0),
+            ]
+        )
+
+        self.assertEqual(1, len(turns))
+        self.assertEqual(0.0, turns[0].started_at)
+        self.assertEqual(2.8, turns[0].ended_at)
+        self.assertEqual("missing_voiceprint_continuity", turns[0].merge_reason)
+
+    def test_weak_middle_between_same_speaker_is_merged(self) -> None:
+        coalescer = _fake_coalescer()
+
+        turns = coalescer.coalesce(
+            [
+                _turn(0.0, 2.0, [1.0, 0.0], cluster_id=1, windows=3),
+                _turn(2.0, 3.0, [0.0, 1.0], cluster_id=2, windows=1),
+                _turn(3.0, 5.0, [1.0, 0.0], cluster_id=1, windows=3),
+            ]
+        )
+
+        self.assertEqual(1, len(turns))
+        self.assertEqual(0.0, turns[0].started_at)
+        self.assertEqual(5.0, turns[0].ended_at)
+        self.assertEqual(1, turns[0].local_cluster_id)
+
+    def test_confident_different_speaker_is_not_merged(self) -> None:
+        coalescer = _fake_coalescer()
+
+        turns = coalescer.coalesce(
+            [
+                _turn(0.0, 2.0, [1.0, 0.0], cluster_id=1, windows=3),
+                _turn(2.0, 4.0, [0.0, 1.0], cluster_id=2, windows=3),
+            ]
+        )
+
+        self.assertEqual(2, len(turns))
+
+    def test_strong_db_match_to_other_speaker_prevents_short_merge(self) -> None:
+        coalescer = _fake_coalescer()
+
+        turns = coalescer.coalesce(
+            [
+                _turn(0.0, 2.0, [1.0, 0.0], cluster_id=1, windows=3),
+                _turn(2.0, 3.0, [0.0, 1.0], cluster_id=2, windows=1),
+            ],
+            cluster_assignments={1: 1},
+            speaker_profile_scores=lambda vector: [(2, 0.99, True), (1, 0.1, True)],
+        )
+
+        self.assertEqual(2, len(turns))
+
+
+def _fake_analyzer() -> SpeakerTurnAnalyzer:
+    return SpeakerTurnAnalyzer(
+        voiceprint_extractor=_voiceprint_from_sign,
+        speech_region_finder=lambda pcm, rate, width: [(0.0, len(pcm) / 2 / rate)],
+        window_seconds=1.0,
+        step_seconds=0.5,
+        cluster_threshold=0.95,
+        change_debounce_windows=1,
+        min_turn_seconds=0.5,
+    )
+
+
+def _fake_coalescer() -> SpeakerTurnCoalescer:
+    return SpeakerTurnCoalescer(
+        voiceprint_extractor=lambda pcm, rate, width: None,
+    )
+
+
+def _turn(
+    started_at: float,
+    ended_at: float,
+    vector: list[float] | None,
+    cluster_id: int | None,
+    windows: int,
+) -> SpeakerTurn:
+    duration = ended_at - started_at
+    return SpeakerTurn(
+        source="remote",
+        started_at=started_at,
+        ended_at=ended_at,
+        sample_rate=16_000,
+        pcm_bytes=b"\0\0" * int(16_000 * duration),
+        speaker_voiceprint=vector,
+        local_cluster_id=cluster_id,
+        voiceprint_window_count=windows,
+        speech_duration=duration,
+        is_confident_voiceprint=(
+            vector is not None
+            and duration >= 1.8
+            and windows >= 2
+        ),
+    )
+
+
+def _voiceprint_from_sign(pcm_bytes: bytes, sample_rate: int, sample_width_bytes: int):
+    if not pcm_bytes:
+        return None
+    first_sample = struct.unpack("<h", pcm_bytes[:2])[0]
+    return [1.0, 0.0] if first_sample >= 0 else [0.0, 1.0]
+
+
+def _speaker_pcm(parts: list[tuple[str, float]]) -> bytes:
+    chunks: list[bytes] = []
+    for speaker, seconds in parts:
+        value = 1000 if speaker == "a" else -1000
+        frame_count = int(16_000 * seconds)
+        chunks.append(struct.pack("<h", value) * frame_count)
+    return b"".join(chunks)
+
+
+if __name__ == "__main__":
+    unittest.main()

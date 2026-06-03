@@ -130,6 +130,8 @@ class CaptureWorker:
             device_name=self.device.name,
             config=config,
         )
+        if segmenter.detector_warning:
+            self._emit_status(segmenter.detector_warning)
         command = [
             "parec",
             "--device",
