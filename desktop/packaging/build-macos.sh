@@ -25,7 +25,7 @@ if [[ ! -x "$VENV/bin/python" ]]; then
     python3.11 -m venv "$VENV"
 fi
 "$VENV/bin/python" -m pip install --upgrade pip
-"$VENV/bin/python" -m pip install -c packaging/locks/macos-py311.txt -e ".[macos,dev,build]"
+"$VENV/bin/python" -m pip install -c packaging/locks/macos-py311.txt ".[macos,dev,build]"
 "$VENV/bin/python" packaging/release_tools.py check-clean
 CMAKE_ARGS="-DGGML_METAL=on" "$VENV/bin/python" -m pip install \
     --force-reinstall \

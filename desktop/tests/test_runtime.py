@@ -15,8 +15,6 @@ class RuntimeTest(unittest.TestCase):
     def test_entrypoint_freezes_multiprocessing_before_cli_import(self) -> None:
         source = (
             Path(__file__).resolve().parents[1]
-            / "src"
-            / "pretty_listener"
             / "__main__.py"
         ).read_text(encoding="utf-8")
 

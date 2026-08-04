@@ -47,11 +47,9 @@ build = [
 [project.scripts]
 pretty-listener = "pretty_listener.__main__:main"
 
-[tool.setuptools.package-dir]
-"" = "src"
-
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+packages = ["pretty_listener"]
+package-dir = {pretty_listener = "."}
 
 [tool.setuptools.package-data]
 pretty_listener = ["assets/*.png"]

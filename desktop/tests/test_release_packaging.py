@@ -30,6 +30,7 @@ finalize_release = load_module(
 register_ffmpeg = load_module(
     "register_ffmpeg_bundle", PACKAGING_DIR / "register_ffmpeg_bundle.py"
 )
+stage_package = load_module("stage_package", PACKAGING_DIR / "stage_package.py")
 
 
 class ReleasePackagingTest(unittest.TestCase):
@@ -87,6 +88,13 @@ class ReleasePackagingTest(unittest.TestCase):
 
             self.assertEqual("9.8.7", release_tools.project_version(root))
 
+    def test_flat_source_layout_preserves_public_package_name(self) -> None:
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+
+        self.assertIn('packages = ["pretty_listener"]', pyproject)
+        self.assertIn('package-dir = {pretty_listener = "."}', pyproject)
+        self.assertTrue((ROOT / "__init__.py").is_file())
+
     def test_architecture_check_rejects_32_bit_python(self) -> None:
         with (
             mock.patch.object(release_tools.platform, "machine", return_value="AMD64"),
@@ -100,6 +108,27 @@ class ReleasePackagingTest(unittest.TestCase):
 
         self.assertIn('"pretty-listener.png"', source)
         self.assertIn("version=project_version", source)
+        self.assertIn("stage_flat_package", source)
+
+    def test_flat_package_staging_creates_importable_layout(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir) / "project"
+            destination = Path(temp_dir) / "stage"
+            root.mkdir()
+            (root / "__init__.py").write_text("VALUE = 1\n", encoding="utf-8")
+            (root / "app.py").write_text("APP = True\n", encoding="utf-8")
+            (root / "README.md").write_text("ignored\n", encoding="utf-8")
+            assets = root / "assets"
+            assets.mkdir()
+            (assets / "icon.png").write_bytes(b"png")
+
+            staged = stage_package.stage_flat_package(root, destination)
+
+            package = staged / "pretty_listener"
+            self.assertTrue((package / "__init__.py").is_file())
+            self.assertTrue((package / "app.py").is_file())
+            self.assertTrue((package / "assets" / "icon.png").is_file())
+            self.assertFalse((package / "README.md").exists())
 
     def test_required_artifact_names_are_stable(self) -> None:
         names = finalize_release.required_artifact_names("1.2.3")

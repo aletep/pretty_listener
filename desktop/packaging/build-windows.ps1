@@ -40,7 +40,7 @@ if (-not (Test-Path $Python)) {
 }
 & $Python -m pip install --upgrade pip
 if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed" }
-& $Python -m pip install -c "packaging/locks/windows-py311.txt" -e ".[windows,dev,build]"
+& $Python -m pip install -c "packaging/locks/windows-py311.txt" ".[windows,dev,build]"
 if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed" }
 if (-not $AllowDirty) {
     & $Python packaging/release_tools.py check-clean

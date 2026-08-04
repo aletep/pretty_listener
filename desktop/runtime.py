@@ -32,7 +32,7 @@ def bundle_root() -> Path:
         return Path(temporary_root)
     if is_frozen():
         return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parents[2]
+    return Path(__file__).resolve().parent
 
 
 def resource_path(*parts: str) -> Path:

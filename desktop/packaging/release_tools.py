@@ -50,7 +50,7 @@ def check_clean(root: Path = ROOT) -> None:
         from dulwich.porcelain import status
         from dulwich.repo import Repo
 
-        result = status(Repo(str(root)))
+        result = status(Repo.discover(str(root)))
         staged_changes = any(result.staged.values())
         dirty = (
             ""

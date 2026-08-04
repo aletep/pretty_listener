@@ -14,7 +14,13 @@ from PyInstaller.utils.hooks import (
 
 
 project_root = Path(SPECPATH).parent
-source_root = project_root / "src"
+sys.path.insert(0, str(project_root / "packaging"))
+from stage_package import stage_flat_package
+
+staged_source = stage_flat_package(
+    project_root,
+    project_root / ".build" / "pyinstaller-source",
+)
 project_version_match = re.search(
     r'(?m)^version\s*=\s*["\']([^"\']+)["\']\s*$',
     (project_root / "pyproject.toml").read_text(encoding="utf-8"),
@@ -50,7 +56,7 @@ icon_path = project_path(
 datas = [
     (str(capabilities_path), "."),
     (
-        str(source_root / "pretty_listener" / "assets" / "pretty-listener.png"),
+        str(project_root / "assets" / "pretty-listener.png"),
         "assets",
     ),
     (str(project_root / "THIRD_PARTY_NOTICES.md"), "."),
@@ -144,8 +150,8 @@ elif sys.platform == "darwin":
         hiddenimports += package_hiddenimports
 
 a = Analysis(
-    [str(source_root / "pretty_listener" / "__main__.py")],
-    pathex=[str(source_root)],
+    [str(staged_source / "pretty_listener" / "__main__.py")],
+    pathex=[str(staged_source)],
     binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,

@@ -33,7 +33,7 @@ if [[ ! -x "$VENV/bin/python" ]]; then
     python3.11 -m venv "$VENV"
 fi
 "$VENV/bin/python" -m pip install --upgrade pip
-"$VENV/bin/python" -m pip install -c packaging/locks/linux-py311.txt -e ".[dev,build]"
+"$VENV/bin/python" -m pip install -c packaging/locks/linux-py311.txt ".[dev,build]"
 "$VENV/bin/python" packaging/release_tools.py check-clean
 "$VENV/bin/python" -m pytest -q
 "$VENV/bin/python" packaging/prepare_icons.py --source packaging/assets/pretty-listener-1024.png --destination "$ICONS_DIR"
