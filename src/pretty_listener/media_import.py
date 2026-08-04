@@ -3,7 +3,6 @@ from __future__ import annotations
 import concurrent.futures
 import multiprocessing
 import queue
-import shutil
 import subprocess
 import tempfile
 import time
@@ -28,6 +27,7 @@ from .models import (
     TranscriptionResult,
 )
 from .speaker_turns import SpeakerTurnAnalyzer, SpeakerTurnCoalescer
+from .runtime import bundled_tool_path
 from .transcription import (
     WhisperRuntime,
     _analysis_percent,
@@ -80,7 +80,7 @@ class MediaFileAnalysis:
 
 
 def missing_media_tools() -> list[str]:
-    return [tool for tool in ("ffmpeg", "ffprobe") if shutil.which(tool) is None]
+    return [tool for tool in ("ffmpeg", "ffprobe") if bundled_tool_path(tool) is None]
 
 
 def is_supported_media_file(path: Path) -> bool:
@@ -102,8 +102,9 @@ def media_filter() -> str:
 
 
 def build_extract_audio_command(media_path: Path, wav_path: Path) -> list[str]:
+    ffmpeg = bundled_tool_path("ffmpeg")
     return [
-        "ffmpeg",
+        str(ffmpeg) if ffmpeg is not None else "ffmpeg",
         "-y",
         "-hide_banner",
         "-loglevel",
@@ -127,8 +128,9 @@ def probe_media_duration_seconds(
     media_path: Path,
     run_fn: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> float | None:
+    ffprobe = bundled_tool_path("ffprobe")
     command = [
-        "ffprobe",
+        str(ffprobe) if ffprobe is not None else "ffprobe",
         "-v",
         "error",
         "-show_entries",

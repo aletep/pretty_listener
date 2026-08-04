@@ -23,7 +23,8 @@ from .summary import (
 DEVICE_AUTO = "auto"
 DEVICE_CPU = "cpu"
 DEVICE_CUDA = "cuda"
-DEVICE_MODES = {DEVICE_AUTO, DEVICE_CPU, DEVICE_CUDA}
+DEVICE_METAL = "metal"
+DEVICE_MODES = {DEVICE_AUTO, DEVICE_CPU, DEVICE_CUDA, DEVICE_METAL}
 EXPORT_FORMATS = ("txt", "md", "html", "csv", "pdf", "docx")
 EXPORT_TIME_FORMATS = ("iso", "ru", "unix", "none")
 EXPORT_SPEAKER_MODES = ("name", "source", "name_source", "none")

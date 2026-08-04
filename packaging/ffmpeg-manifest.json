@@ -1,0 +1,58 @@
+{
+  "schema_version": 1,
+  "notice": "Populate this manifest only with verified LGPL-only platform builds. Release scripts intentionally fail while REPLACE_ME values remain.",
+  "targets": {
+    "windows-x64": {
+      "version": "REPLACE_ME",
+      "binary_archive_url": "REPLACE_ME",
+      "binary_archive_sha256": "REPLACE_ME",
+      "source_archive_url": "REPLACE_ME",
+      "source_archive_sha256": "REPLACE_ME",
+      "license": "LGPL-2.1-or-later",
+      "build_configuration": "REPLACE_ME",
+      "files": {
+        "ffmpeg.exe": "REPLACE_ME",
+        "ffprobe.exe": "REPLACE_ME"
+      }
+    },
+    "linux-x64": {
+      "version": "REPLACE_ME",
+      "binary_archive_url": "REPLACE_ME",
+      "binary_archive_sha256": "REPLACE_ME",
+      "source_archive_url": "REPLACE_ME",
+      "source_archive_sha256": "REPLACE_ME",
+      "license": "LGPL-2.1-or-later",
+      "build_configuration": "REPLACE_ME",
+      "files": {
+        "ffmpeg": "REPLACE_ME",
+        "ffprobe": "REPLACE_ME"
+      }
+    },
+    "macos-arm64": {
+      "version": "REPLACE_ME",
+      "binary_archive_url": "REPLACE_ME",
+      "binary_archive_sha256": "REPLACE_ME",
+      "source_archive_url": "REPLACE_ME",
+      "source_archive_sha256": "REPLACE_ME",
+      "license": "LGPL-2.1-or-later",
+      "build_configuration": "REPLACE_ME",
+      "files": {
+        "ffmpeg": "REPLACE_ME",
+        "ffprobe": "REPLACE_ME"
+      }
+    },
+    "macos-x86_64": {
+      "version": "REPLACE_ME",
+      "binary_archive_url": "REPLACE_ME",
+      "binary_archive_sha256": "REPLACE_ME",
+      "source_archive_url": "REPLACE_ME",
+      "source_archive_sha256": "REPLACE_ME",
+      "license": "LGPL-2.1-or-later",
+      "build_configuration": "REPLACE_ME",
+      "files": {
+        "ffmpeg": "REPLACE_ME",
+        "ffprobe": "REPLACE_ME"
+      }
+    }
+  }
+}

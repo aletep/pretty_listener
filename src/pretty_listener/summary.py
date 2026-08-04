@@ -20,6 +20,7 @@ from urllib.parse import quote
 
 from .config import available_memory_mb, data_dir
 from .diagnostics import get_logger
+from .runtime import build_capabilities
 from .model_download import (
     DownloadCancelled,
     ModelDownloadProgress,
@@ -1117,9 +1118,17 @@ def estimate_summary_hardware(
     spec = summary_model_by_name(model_name)
     available_ram = available_memory_mb()
     selected_vram = _selected_cuda_vram_mb(device_mode, device_index)
+    built_in_accelerator = build_capabilities().builtin_summary_accelerator
     label = "CPU"
     warning: str | None = None
-    if device_mode == "cuda":
+    if device_mode == "metal":
+        label = "Apple Metal"
+        selected_vram = None
+    elif device_mode == "cuda" and built_in_accelerator != "cuda":
+        label = "CPU"
+        selected_vram = None
+        warning = "Эта сборка встроенного GGUF backend не содержит CUDA; будет использован CPU."
+    elif device_mode == "cuda":
         label = f"CUDA {0 if device_index is None else device_index}"
         if selected_vram is None:
             warning = "Выбранная CUDA GPU не найдена; Ollama может перейти на CPU."
@@ -1129,7 +1138,13 @@ def estimate_summary_hardware(
                 f"{_format_memory(spec.recommended_vram_mb)} VRAM, доступно "
                 f"{_format_memory(selected_vram)}. Возможна медленная работа или OOM."
             )
-    elif device_mode == "auto":
+    elif (
+        device_mode == "auto"
+        and built_in_accelerator == "metal"
+    ):
+        label = "Авто · Apple Metal"
+        selected_vram = None
+    elif device_mode == "auto" and built_in_accelerator == "cuda":
         label = "Авто"
         selected_vram = _best_cuda_vram_mb()
         if selected_vram is not None:
@@ -2394,9 +2409,18 @@ def _summary_runtime_for_device(
 ) -> dict[str, object]:
     if device_mode == "cpu":
         return {"device_mode": "cpu", "device_index": None, "n_gpu_layers": 0}
-    if device_mode == "cuda":
+    if device_mode == "metal":
+        return {"device_mode": "metal", "device_index": None, "n_gpu_layers": -1}
+    accelerator = build_capabilities().builtin_summary_accelerator
+    if device_mode == "cuda" and accelerator == "cuda":
         index = 0 if device_index is None else device_index
         return {"device_mode": "cuda", "device_index": index, "n_gpu_layers": -1}
+    if device_mode == "cuda":
+        return {"device_mode": "cpu", "device_index": None, "n_gpu_layers": 0}
+    if accelerator == "metal":
+        return {"device_mode": "metal", "device_index": None, "n_gpu_layers": -1}
+    if accelerator != "cuda":
+        return {"device_mode": "cpu", "device_index": None, "n_gpu_layers": 0}
     best_index = _best_cuda_device_index()
     if best_index is None:
         return {"device_mode": "cpu", "device_index": None, "n_gpu_layers": 0}

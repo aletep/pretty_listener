@@ -108,15 +108,21 @@ class MediaImportTest(unittest.TestCase):
         self.assertEqual([], files)
 
     def test_missing_media_tools_reports_absent_binaries(self) -> None:
-        with mock.patch("pretty_listener.media_import.shutil.which") as which:
-            which.side_effect = lambda name: None if name == "ffmpeg" else f"/usr/bin/{name}"
+        with mock.patch("pretty_listener.media_import.bundled_tool_path") as tool_path:
+            tool_path.side_effect = (
+                lambda name: None if name == "ffmpeg" else Path(f"/usr/bin/{name}")
+            )
 
             self.assertEqual(["ffmpeg"], missing_media_tools())
 
     def test_build_extract_audio_command_targets_first_audio_track(self) -> None:
-        command = build_extract_audio_command(Path("input.mkv"), Path("out.wav"))
+        with mock.patch(
+            "pretty_listener.media_import.bundled_tool_path",
+            return_value=Path("/bundle/bin/ffmpeg"),
+        ):
+            command = build_extract_audio_command(Path("input.mkv"), Path("out.wav"))
 
-        self.assertEqual("ffmpeg", command[0])
+        self.assertEqual("/bundle/bin/ffmpeg", command[0])
         self.assertIn("-map", command)
         self.assertIn("0:a:0", command)
         self.assertIn("-vn", command)

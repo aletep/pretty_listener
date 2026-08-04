@@ -1,0 +1,7 @@
+#!/bin/sh
+set -eu
+APP_ROOT="${PRETTY_LISTENER_APP_ROOT:-/opt/pretty-listener}"
+if [ -n "${APPDIR:-}" ]; then
+    APP_ROOT="$APPDIR/usr/lib/pretty-listener"
+fi
+exec "$APP_ROOT/pretty-listener" "$@"

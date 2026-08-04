@@ -11,6 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from . import __version__
 from .audio import AudioBackend, create_audio_backend
 from .chat_model import ChatTranscript, alignment_for_source
 from .chat_export import ChatExporter
@@ -62,6 +63,7 @@ from .settings import (
     DEVICE_AUTO,
     DEVICE_CPU,
     DEVICE_CUDA,
+    DEVICE_METAL,
     ModelDownloadSettings,
     SummarySettings,
     TranscriptionSettings,
@@ -91,6 +93,7 @@ from .settings import (
     save_ui_settings,
 )
 from .storage import TranscriptRepository
+from .runtime import app_icon_path, build_capabilities
 from .summary import (
     BuiltinGgufSummaryService,
     DialogSummaryService,
@@ -136,7 +139,7 @@ def _import_qt():
     try:
         from PySide6.QtCore import QEvent, QLocale, QObject, Qt, QTimer, Signal, Slot
         from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices
+        from PySide6.QtGui import QDesktopServices, QIcon
         from PySide6.QtWidgets import (
             QAbstractItemView,
             QApplication,
@@ -179,6 +182,7 @@ def _import_qt():
         "QTimer": QTimer,
         "QUrl": QUrl,
         "QDesktopServices": QDesktopServices,
+        "QIcon": QIcon,
         "Signal": Signal,
         "Slot": Slot,
         "QAbstractItemView": QAbstractItemView,
@@ -220,6 +224,7 @@ Qt = qt["Qt"]
 QTimer = qt["QTimer"]
 QUrl = qt["QUrl"]
 QDesktopServices = qt["QDesktopServices"]
+QIcon = qt["QIcon"]
 Signal = qt["Signal"]
 Slot = qt["Slot"]
 QAbstractItemView = qt["QAbstractItemView"]
@@ -581,6 +586,7 @@ class MainWindow(QMainWindow):
         self._desired_sidebar_width = self.ui_settings.dialog_sidebar_width
 
         self.setWindowTitle(APP_NAME)
+        self.setWindowIcon(QIcon(str(app_icon_path())))
         self.resize(900, 720)
         self._build_ui()
         self._connect_signals()
@@ -2506,8 +2512,12 @@ class MainWindow(QMainWindow):
         )
         summary_model_combo.setCurrentIndex(max(0, summary_model_index))
 
+        summary_device_choices = self._summary_device_choices(device_choices)
+        summary_choices_by_id = {
+            choice.id: choice for choice in summary_device_choices
+        }
         summary_device_combo = QComboBox()
-        for choice in device_choices:
+        for choice in summary_device_choices:
             summary_device_combo.addItem(choice.label, choice.id)
             row = summary_device_combo.count() - 1
             summary_device_combo.setItemData(row, choice.reason, Qt.ToolTipRole)
@@ -2658,7 +2668,7 @@ class MainWindow(QMainWindow):
 
         def selected_summary_device_choice():
             choice_id = summary_device_combo.currentData()
-            return choices_by_id.get(str(choice_id))
+            return summary_choices_by_id.get(str(choice_id))
 
         def selected_summary_spec_for_actions():
             choice = selected_summary_device_choice()
@@ -3626,6 +3636,8 @@ class MainWindow(QMainWindow):
             return "cpu"
         if settings.device_mode == DEVICE_CUDA and settings.device_index is not None:
             return f"cuda:{settings.device_index}"
+        if settings.device_mode == DEVICE_METAL:
+            return "metal"
         return "auto"
 
     def _settings_device_label(self, settings: TranscriptionSettings) -> str:
@@ -3634,7 +3646,40 @@ class MainWindow(QMainWindow):
         if settings.device_mode == DEVICE_CUDA:
             index = 0 if settings.device_index is None else settings.device_index
             return f"CUDA {index}"
+        if settings.device_mode == DEVICE_METAL:
+            return "Apple Metal"
         return "Авто"
+
+    @staticmethod
+    def _summary_device_choices(device_choices):
+        capabilities = build_capabilities()
+        if capabilities.builtin_summary_accelerator == "metal":
+            choice_type = type(device_choices[0])
+            return [
+                choice_type(
+                    id="auto",
+                    label="Авто · Apple Metal",
+                    device_mode="auto",
+                    reason="Использовать Metal backend встроенной GGUF-модели",
+                ),
+                choice_type(
+                    id="cpu",
+                    label="CPU",
+                    device_mode="cpu",
+                    reason="Не использовать Metal GPU",
+                ),
+                choice_type(
+                    id="metal",
+                    label="Apple Metal",
+                    device_mode="metal",
+                    reason="Встроенный llama.cpp с Metal offload",
+                ),
+            ]
+        return [
+            choice
+            for choice in device_choices
+            if choice.device_mode in {"auto", "cpu"}
+        ]
 
     def _settings_recommended_workers(
         self,
@@ -6048,6 +6093,14 @@ class MainWindow(QMainWindow):
 
 def run() -> int:
     app = QApplication([])
+    app.setApplicationName(APP_NAME)
+    app.setApplicationDisplayName(APP_NAME)
+    app.setApplicationVersion(__version__)
+    app.setOrganizationName(APP_NAME)
+    app.setDesktopFileName("pretty-listener")
+    icon = QIcon(str(app_icon_path()))
+    if not icon.isNull():
+        app.setWindowIcon(icon)
     repository = TranscriptRepository()
     window = MainWindow(repository=repository, audio_backend=create_audio_backend())
     window.show()

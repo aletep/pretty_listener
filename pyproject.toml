@@ -30,6 +30,19 @@ dev = [
 windows = [
     "PyAudioWPatch>=0.2.12.8",
 ]
+macos = [
+    "soundcard>=0.4.6",
+    "pyobjc-framework-AVFoundation>=10.3",
+    "pyobjc-framework-CoreAudio>=10.3",
+    "pyobjc-framework-CoreMedia>=10.3",
+    "pyobjc-framework-ScreenCaptureKit>=10.3",
+]
+build = [
+    "dulwich>=0.22",
+    "pillow>=10.4",
+    "pyinstaller>=6.11",
+    "pyinstaller-hooks-contrib>=2025.0",
+]
 
 [project.scripts]
 pretty-listener = "pretty_listener.__main__:main"
@@ -39,3 +52,6 @@ pretty-listener = "pretty_listener.__main__:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+pretty_listener = ["assets/*.png"]

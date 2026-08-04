@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Pretty Listener
+Comment=Transcribe microphone and system audio locally
+Exec=pretty-listener
+Icon=pretty-listener
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=Pretty Listener

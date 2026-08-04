@@ -25,12 +25,40 @@ class PlatformConfigTest(unittest.TestCase):
         ):
             self.assertEqual(Path("/tmp/data") / "pretty_listener", config.data_dir())
 
+    def test_macos_data_dir_uses_application_support(self) -> None:
+        with (
+            mock.patch.object(config.sys, "platform", "darwin"),
+            mock.patch.object(config.Path, "home", return_value=Path("/Users/me")),
+            mock.patch.dict(config.os.environ, {}, clear=True),
+        ):
+            self.assertEqual(
+                Path("/Users/me/Library/Application Support/Pretty Listener"),
+                config.data_dir(),
+            )
+
+    def test_data_dir_environment_override_has_priority(self) -> None:
+        with mock.patch.dict(
+            config.os.environ,
+            {"PRETTY_LISTENER_DATA_DIR": "/tmp/isolated-pretty-listener"},
+            clear=True,
+        ):
+            self.assertEqual(
+                Path("/tmp/isolated-pretty-listener"),
+                config.data_dir(),
+            )
+
     def test_available_memory_dispatches_to_windows_helper(self) -> None:
         with (
             mock.patch.object(config.sys, "platform", "win32"),
             mock.patch.object(config, "_windows_available_memory_mb", return_value=1234),
         ):
             self.assertEqual(1234, config.available_memory_mb())
+
+    def test_macos_available_memory_parses_vm_stat(self) -> None:
+        output = """Mach Virtual Memory Statistics: (page size of 4096 bytes)\nPages free: 1000.\nPages inactive: 2000.\nPages speculative: 500.\n"""
+        completed = mock.Mock(returncode=0, stdout=output)
+        with mock.patch.object(config.subprocess, "run", return_value=completed):
+            self.assertEqual(13, config._macos_available_memory_mb())
 
 
 if __name__ == "__main__":

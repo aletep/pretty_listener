@@ -20,6 +20,27 @@ class FakeAudioBackend:
 
 @unittest.skipIf(importlib.util.find_spec("PySide6") is None, "PySide6 is not installed")
 class UiSmokeTest(unittest.TestCase):
+    def test_main_window_uses_branded_application_icon(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtWidgets import QApplication
+
+        from pretty_listener.storage import TranscriptRepository
+        from pretty_listener.ui import MainWindow
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": temp_dir}):
+                repository = TranscriptRepository(Path(temp_dir) / "ui.sqlite3")
+                window = MainWindow(
+                    repository=repository,
+                    audio_backend=FakeAudioBackend(),
+                )
+                try:
+                    app.processEvents()
+                    self.assertFalse(window.windowIcon().isNull())
+                finally:
+                    window.close()
+
     def test_summary_backend_choices_show_ollama_only_when_available(self) -> None:
         from pretty_listener.summary import SUMMARY_BACKEND_OLLAMA
         from pretty_listener.ui import MainWindow

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import ctypes
 import os
+import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -90,6 +92,8 @@ def unsafe_transcription_workers_allowed() -> bool:
 def available_memory_mb() -> int | None:
     if sys.platform.startswith("win"):
         return _windows_available_memory_mb()
+    if sys.platform == "darwin":
+        return _macos_available_memory_mb()
     return _linux_available_memory_mb()
 
 
@@ -131,6 +135,35 @@ def _windows_available_memory_mb() -> int | None:
     if not success:
         return None
     return max(0, int(status.ullAvailPhys // (1024 * 1024)))
+
+
+def _macos_available_memory_mb() -> int | None:
+    try:
+        completed = subprocess.run(
+            ["vm_stat"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    page_size_match = re.search(r"page size of (\d+) bytes", completed.stdout)
+    if page_size_match is None:
+        return None
+    page_size = int(page_size_match.group(1))
+    page_counts: dict[str, int] = {}
+    for line in completed.stdout.splitlines():
+        match = re.match(r"([^:]+):\s+(\d+)\.", line.strip())
+        if match is not None:
+            page_counts[match.group(1)] = int(match.group(2))
+    available_pages = sum(
+        page_counts.get(name, 0)
+        for name in ("Pages free", "Pages inactive", "Pages speculative")
+    )
+    return max(0, available_pages * page_size // (1024 * 1024))
 
 
 def transcription_model_memory_mb(model_size: str | None) -> int:
@@ -214,10 +247,15 @@ TRANSCRIPTION_WORKERS = transcription_worker_count()
 
 
 def data_dir() -> Path:
+    override = os.environ.get("PRETTY_LISTENER_DATA_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
     if sys.platform.startswith("win"):
         base = os.environ.get("LOCALAPPDATA")
         root = Path(base) if base else Path.home() / "AppData" / "Local"
         return root / APP_NAME
+    if sys.platform == "darwin":
+        return Path.home() / "Library" / "Application Support" / APP_NAME
     base = os.environ.get("XDG_DATA_HOME")
     if base:
         root = Path(base)

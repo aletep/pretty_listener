@@ -5,6 +5,7 @@ import types
 import unittest
 from unittest import mock
 
+from pretty_listener import audio_macos as audio_macos_module
 from pretty_listener.audio import (
     CaptureDevice,
     LinuxPulseAudioBackend,
@@ -16,6 +17,12 @@ from pretty_listener.audio import (
     create_audio_backend,
     diff_worker_sets,
     parse_pulseaudio_sources,
+)
+from pretty_listener.audio_macos import (
+    MAC_SYSTEM_AUDIO_KEY,
+    MacOSAudioBackend,
+    ScreenCaptureKitBridge,
+    build_macos_capture_devices,
 )
 
 
@@ -260,7 +267,147 @@ class WindowsWasapiTest(unittest.TestCase):
     def test_audio_backend_factory(self) -> None:
         self.assertIsInstance(create_audio_backend("linux"), LinuxPulseAudioBackend)
         self.assertIsInstance(create_audio_backend("win32"), WindowsWasapiBackend)
-        self.assertIsInstance(create_audio_backend("darwin"), UnsupportedAudioBackend)
+        self.assertIsInstance(create_audio_backend("darwin"), MacOSAudioBackend)
+
+
+class FakeMacMicrophoneProvider:
+    def __init__(self, snapshots: list[list[dict[str, object]]]) -> None:
+        self.snapshots = snapshots
+
+    def list_microphones(self) -> list[dict[str, object]]:
+        if len(self.snapshots) > 1:
+            return self.snapshots.pop(0)
+        return self.snapshots[0]
+
+    def open_recorder(self, *args: object, **kwargs: object) -> object:
+        raise AssertionError("recorder is not used by reconciliation tests")
+
+
+class FakeMacWorker(FakeWorker):
+    def start(self) -> None:
+        return
+
+
+class MacAudioTest(unittest.TestCase):
+    def test_macos_device_classification_includes_system_audio(self) -> None:
+        devices = build_macos_capture_devices(
+            [{"id": "mic-id", "name": "Studio Mic"}]
+        )
+
+        mic = next(device for device in devices.values() if device.source == "self")
+        self.assertEqual("mic-id", mic.backend_id)
+        self.assertEqual("coreaudio", mic.backend)
+        self.assertIn(MAC_SYSTEM_AUDIO_KEY, devices)
+        self.assertEqual("remote", devices[MAC_SYSTEM_AUDIO_KEY].source)
+
+    def test_macos_reconcile_adds_and_removes_microphones(self) -> None:
+        provider = FakeMacMicrophoneProvider(
+            [
+                [{"id": "first", "name": "First"}],
+                [{"id": "second", "name": "Second"}],
+            ]
+        )
+        backend = MacOSAudioBackend(microphone_provider=provider)
+        backend._on_batch = lambda batch: None
+
+        def start_fake(device: CaptureDevice) -> None:
+            backend._workers[device.name] = FakeMacWorker(device)
+
+        backend._start_worker = start_fake  # type: ignore[method-assign]
+        backend._reconcile_once()
+        first_name = next(name for name in backend._workers if ":first:" in name)
+        first_worker = backend._workers[first_name]
+        backend._reconcile_once()
+
+        self.assertTrue(first_worker.stopped)
+        self.assertNotIn(first_name, backend._workers)
+        self.assertTrue(any(":second:" in name for name in backend._workers))
+        self.assertIn(MAC_SYSTEM_AUDIO_KEY, backend._workers)
+
+    def test_screencapturekit_registers_audio_output_type(self) -> None:
+        class FakeNSObject:
+            @classmethod
+            def alloc(cls):  # type: ignore[no-untyped-def]
+                return cls()
+
+            def init(self):  # type: ignore[no-untyped-def]
+                return self
+
+        class FakeContent:
+            def displays(self) -> list[object]:
+                return [object()]
+
+        class FakeShareableContent:
+            @staticmethod
+            def getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
+                excluding_desktop: bool,
+                on_screen_only: bool,
+                completion,
+            ) -> None:  # type: ignore[no-untyped-def]
+                completion(FakeContent(), None)
+
+        class FakeContentFilter(FakeNSObject):
+            def initWithDisplay_excludingWindows_(
+                self, display: object, windows: list[object]
+            ) -> "FakeContentFilter":
+                return self
+
+        class FakeConfiguration(FakeNSObject):
+            def __getattr__(self, name: str):  # type: ignore[no-untyped-def]
+                if name.startswith("set") and name.endswith("_"):
+                    return lambda value: None
+                raise AttributeError(name)
+
+        class FakeStream(FakeNSObject):
+            latest: "FakeStream | None" = None
+
+            def initWithFilter_configuration_delegate_(
+                self, content_filter: object, configuration: object, delegate: object
+            ) -> "FakeStream":
+                type(self).latest = self
+                self.output_type = None
+                return self
+
+            def addStreamOutput_type_sampleHandlerQueue_error_(
+                self,
+                delegate: object,
+                output_type: int,
+                sample_queue: object,
+                error: object,
+            ) -> bool:
+                self.output_type = output_type
+                return True
+
+            def startCaptureWithCompletionHandler_(self, completion) -> None:  # type: ignore[no-untyped-def]
+                completion(None)
+
+            def stopCaptureWithCompletionHandler_(self, completion) -> None:  # type: ignore[no-untyped-def]
+                completion(None)
+
+        fake_screencapturekit = types.SimpleNamespace(
+            SCStreamOutputTypeAudio=7,
+            SCShareableContent=FakeShareableContent,
+            SCContentFilter=FakeContentFilter,
+            SCStreamConfiguration=FakeConfiguration,
+            SCStream=FakeStream,
+        )
+        fake_modules = {
+            "CoreAudio": types.SimpleNamespace(),
+            "CoreMedia": types.SimpleNamespace(),
+            "Foundation": types.SimpleNamespace(NSObject=FakeNSObject),
+            "objc": types.SimpleNamespace(super=super),
+            "ScreenCaptureKit": fake_screencapturekit,
+        }
+        bridge = ScreenCaptureKitBridge()
+        with (
+            mock.patch.dict(sys.modules, fake_modules),
+            mock.patch.object(audio_macos_module, "_SCREEN_CAPTURE_OUTPUT_CLASS", None),
+        ):
+            bridge.start(lambda *args: None)
+
+        self.assertIsNotNone(FakeStream.latest)
+        self.assertEqual(7, FakeStream.latest.output_type)
+        bridge.stop()
 
 
 class PcmFrameNormalizerTest(unittest.TestCase):

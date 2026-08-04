@@ -50,6 +50,7 @@ class CaptureDevice:
     name: str
     source: Source
     index: int | None = None
+    backend_id: str | None = None
     sample_rate: int | None = None
     channels: int | None = None
     is_loopback: bool = False
@@ -142,6 +143,10 @@ def create_audio_backend(platform_name: str | None = None) -> AudioBackend:
         return LinuxPulseAudioBackend()
     if platform_value.startswith("win"):
         return WindowsWasapiBackend()
+    if platform_value == "darwin":
+        from .audio_macos import MacOSAudioBackend
+
+        return MacOSAudioBackend()
     return UnsupportedAudioBackend(platform_value)
 
 

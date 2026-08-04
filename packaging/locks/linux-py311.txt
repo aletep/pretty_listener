@@ -1,0 +1,21 @@
+# Release constraints for Python 3.11. Refresh deliberately and test AppImage + deb.
+PySide6==6.11.1
+faster-whisper==1.2.1
+ctranslate2==4.7.2
+av==17.0.1
+hf-xet==1.5.0
+huggingface-hub==1.17.0
+httpx==0.28.1
+llama-cpp-python==0.3.25
+numpy==2.2.6
+onnxruntime==1.23.2
+python-docx==1.2.0
+reportlab==4.5.1
+socksio==1.0.0
+webrtcvad==2.0.10
+certifi==2026.5.20
+PyInstaller==6.11.1
+pyinstaller-hooks-contrib==2025.0
+pytest==8.3.5
+Pillow==11.1.0
+dulwich==0.22.7

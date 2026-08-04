@@ -1,6 +1,10 @@
 # Pretty Listener
 
-Pretty Listener is a desktop app that listens to microphone input and system output in parallel, detects speech segments, recognizes them locally with Whisper, stores transcript rows in SQLite, and displays the conversation as a chat. Linux uses PulseAudio/PipeWire through the PulseAudio interface; Windows 10/11 uses WASAPI capture.
+<p align="center">
+  <img src="packaging/assets/pretty-listener-256.png" width="128" height="128" alt="Pretty Listener logo">
+</p>
+
+Pretty Listener is a desktop app that listens to microphone input and system output in parallel, detects speech segments, recognizes them locally with Whisper, stores transcript rows in SQLite, and displays the conversation as a chat. Linux uses PulseAudio/PipeWire through the PulseAudio interface; Windows 10/11 uses WASAPI capture; macOS 13+ uses CoreAudio for microphones and ScreenCaptureKit for system audio.
 
 ## What MVP Does
 
@@ -146,6 +150,25 @@ stored under:
 %LOCALAPPDATA%\Pretty Listener\
 ```
 
+## macOS Prerequisites
+
+Use macOS 13 or newer and Python 3.10+ for development. Install the native audio
+dependencies with the macOS extra:
+
+```bash
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -e ".[macos]"
+```
+
+On first live capture, allow Pretty Listener under `System Settings -> Privacy &
+Security -> Microphone` and `Screen & System Audio Recording`. Microphones continue
+to work if system-audio permission is denied. App data is stored under:
+
+```text
+~/Library/Application Support/Pretty Listener/
+```
+
 Run it:
 
 ```bash
@@ -223,6 +246,81 @@ The core unit tests avoid GUI and Whisper dependencies:
 
 ```bash
 PYTHONPATH=src python -m unittest discover -s tests
+```
+
+The executable entrypoint also exposes package diagnostics that never downloads a
+model:
+
+```bash
+pretty-listener --version
+pretty-listener --self-test --data-dir /tmp/pretty-listener-self-test
+```
+
+## Production Releases
+
+Release payloads use Python 3.11 and PyInstaller. PyInstaller is not a cross-compiler,
+so each build must run natively on its target OS. The release is unsigned: Windows may
+show SmartScreen, and macOS Gatekeeper may require the user to explicitly open the app.
+The macOS bundle receives only an ad-hoc signature and is not notarized.
+
+The tracked icon master is used for the Qt window, taskbar/dock, README, installers,
+desktop entry, and application bundles. To refresh its derived formats after replacing
+the master, run:
+
+```bash
+python packaging/prepare_icons.py \
+  --source packaging/assets/pretty-listener-1024.png \
+  --destination packaging/assets
+```
+
+Release builders generate their own icon copies under `.build/` and do not modify the
+tracked assets. Place `ffmpeg`/`ffprobe` under the target path documented in
+`packaging/vendor/README.md`, then replace the placeholders in
+`packaging/ffmpeg-manifest.json` with the exact archive URLs, source URL, build
+configuration, and SHA-256 values. A release build deliberately stops if the manifest
+or extracted binaries do not match. Models are never bundled.
+
+Run the native builders from a clean working tree:
+
+```powershell
+# Windows x64, from PowerShell with Python 3.11 and Inno Setup 6
+packaging\build-windows.ps1
+```
+
+```bash
+# Linux x86_64; Docker builds inside fixed Ubuntu 22.04
+packaging/build-linux.sh
+
+# macOS: run on each native architecture
+packaging/build-macos.sh arm64
+packaging/build-macos.sh x86_64
+```
+
+The Linux AppImage build additionally needs the pinned `linuxdeploy` executable
+described in `packaging/vendor/README.md`. Each builder runs the complete test suite,
+builds the platform payload, and executes packaged `--self-test` from the finished
+setup/deb/AppImage/dmg or standalone executable. Linux package tests run Qt through
+the real `xcb` plugin under Xvfb. Artifacts and visible `self-test-*.json` reports are
+placed in `dist/release/<version>/`.
+
+After copying all native artifacts and `self-test-*.json` reports into the same release
+directory, finalize it:
+
+```bash
+packaging/finalize-release.sh
+```
+
+The finalizer requires all six artifacts and six successful frozen self-test reports,
+then writes `SHA256SUMS` and `release-manifest.json`. The manifest also records the
+verified FFmpeg binary/source URLs and hashes. The expected distributable files are:
+
+```text
+PrettyListener-<version>-windows-x64-setup.exe
+PrettyListener-<version>-windows-x64.exe
+pretty-listener_<version>_amd64.deb
+PrettyListener-<version>-x86_64.AppImage
+PrettyListener-<version>-macos-arm64.dmg
+PrettyListener-<version>-macos-x86_64.dmg
 ```
 
 ## Data

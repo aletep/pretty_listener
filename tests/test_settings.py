@@ -12,6 +12,7 @@ from pretty_listener.settings import (
     ChatExportSettings,
     DEVICE_AUTO,
     DEVICE_CUDA,
+    DEVICE_METAL,
     LANGUAGE_ENGLISH,
     LANGUAGE_FRENCH,
     LANGUAGE_GERMAN,
@@ -240,6 +241,15 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(SUMMARY_MODEL_AUTO, summary.model_name)
         self.assertEqual(SUMMARY_BACKEND_AUTO, summary.backend)
         self.assertEqual(DEVICE_AUTO, summary.device_mode)
+        self.assertIsNone(summary.device_index)
+
+    def test_summary_settings_accept_metal_without_device_index(self) -> None:
+        summary = SummarySettings(
+            device_mode=DEVICE_METAL,
+            device_index=3,
+        ).normalized()
+
+        self.assertEqual(DEVICE_METAL, summary.device_mode)
         self.assertIsNone(summary.device_index)
 
     def test_summary_settings_ignore_non_gguf_local_model_path(self) -> None:

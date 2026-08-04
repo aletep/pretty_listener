@@ -10,8 +10,10 @@ from pathlib import Path
 from unittest import mock
 from urllib import error
 
+from pretty_listener import summary as summary_module
 from pretty_listener.model_download import ModelDownloadProgress, ModelDownloadResult
 from pretty_listener.models import Utterance
+from pretty_listener.runtime import BuildCapabilities
 from pretty_listener.summary import (
     BuiltinGgufSummaryService,
     DEFAULT_SUMMARY_MODEL,
@@ -475,7 +477,18 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("altask", weak)
 
     def test_hardware_warning_for_14b_on_small_gpu(self) -> None:
-        with mock.patch("pretty_listener.summary._selected_cuda_vram_mb", return_value=8_192):
+        capabilities = BuildCapabilities(
+            platform="linux",
+            architecture="x86_64",
+            audio_backend="PulseAudio",
+            builtin_summary_accelerator="cuda",
+            bundled_ffmpeg=True,
+            bundled_ffprobe=True,
+        )
+        with (
+            mock.patch.object(summary_module, "build_capabilities", return_value=capabilities),
+            mock.patch("pretty_listener.summary._selected_cuda_vram_mb", return_value=8_192),
+        ):
             estimate = estimate_summary_hardware(
                 "qwen3:14b-q4_K_M",
                 "cuda",
@@ -483,6 +496,50 @@ class SummaryTest(unittest.TestCase):
             )
 
         self.assertIsNotNone(estimate.warning)
+
+    def test_builtin_summary_runtime_respects_packaged_capabilities(self) -> None:
+        cpu_build = BuildCapabilities(
+            platform="windows",
+            architecture="x86_64",
+            audio_backend="WASAPI",
+            builtin_summary_accelerator="cpu",
+            bundled_ffmpeg=True,
+            bundled_ffprobe=True,
+        )
+        metal_build = BuildCapabilities(
+            platform="macos",
+            architecture="arm64",
+            audio_backend="CoreAudio + ScreenCaptureKit",
+            builtin_summary_accelerator="metal",
+            bundled_ffmpeg=True,
+            bundled_ffprobe=True,
+        )
+
+        with mock.patch.object(
+            summary_module, "build_capabilities", return_value=cpu_build
+        ):
+            self.assertEqual(
+                "cpu",
+                summary_module._summary_runtime_for_device("auto", None)[
+                    "device_mode"
+                ],
+            )
+            self.assertEqual(
+                "cpu",
+                summary_module._summary_runtime_for_device("cuda", 0)[
+                    "device_mode"
+                ],
+            )
+
+        with mock.patch.object(
+            summary_module, "build_capabilities", return_value=metal_build
+        ):
+            self.assertEqual(
+                "metal",
+                summary_module._summary_runtime_for_device("auto", None)[
+                    "device_mode"
+                ],
+            )
 
     def test_auto_recommendation_uses_strongest_safe_gpu_tier(self) -> None:
         with mock.patch("pretty_listener.summary._best_cuda_vram_mb", return_value=16_384):
