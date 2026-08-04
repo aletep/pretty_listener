@@ -1,0 +1,54 @@
+{
+  "realm": "pretty-listener",
+  "enabled": true,
+  "displayName": "Pretty Listener",
+  "registrationAllowed": true,
+  "loginWithEmailAllowed": true,
+  "duplicateEmailsAllowed": false,
+  "resetPasswordAllowed": true,
+  "roles": {
+    "realm": [
+      {"name": "user", "description": "Pretty Listener user"},
+      {"name": "support", "description": "Support operator"},
+      {"name": "platform_admin", "description": "Platform administrator"}
+    ]
+  },
+  "defaultRole": {
+    "name": "default-roles-pretty-listener",
+    "composite": true,
+    "composites": {"realm": ["user"]}
+  },
+  "clients": [
+    {
+      "clientId": "pretty-listener-api",
+      "name": "Pretty Listener API",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "bearerOnly": true
+    },
+    {
+      "clientId": "pretty-listener-desktop",
+      "name": "Pretty Listener Desktop",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["pretty-listener://auth/callback", "http://127.0.0.1/*"],
+      "attributes": {"pkce.code.challenge.method": "S256"}
+    },
+    {
+      "clientId": "pretty-listener-web",
+      "name": "Pretty Listener Web",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://localhost:3000/*"],
+      "webOrigins": ["http://localhost:3000"],
+      "attributes": {"pkce.code.challenge.method": "S256"}
+    }
+  ]
+}
+

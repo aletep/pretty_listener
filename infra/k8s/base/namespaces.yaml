@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pretty-listener-system
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pretty-listener-data
+---
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: pretty-listener-app
+

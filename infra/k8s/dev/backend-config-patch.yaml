@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pretty-listener-backend
+  namespace: pretty-listener-app
+data:
+  ENVIRONMENT: development
+  AUTH_MODE: development
+  AUTH_ISSUER: http://localhost:8080/realms/pretty-listener
+  AUTH_JWKS_URL: http://keycloak.pretty-listener-system.svc.cluster.local:8080/realms/pretty-listener/protocol/openid-connect/certs
+  S3_PUBLIC_ENDPOINT_URL: http://localhost:9000
+

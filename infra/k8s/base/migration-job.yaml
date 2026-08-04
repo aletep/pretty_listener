@@ -1,0 +1,32 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: pretty-listener-migrate
+  namespace: pretty-listener-app
+spec:
+  backoffLimit: 5
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: pretty-listener-migrate
+    spec:
+      restartPolicy: OnFailure
+      serviceAccountName: pretty-listener-api
+      containers:
+        - name: migrate
+          image: ghcr.io/example/pretty-listener-backend:latest
+          command: ["alembic", "-c", "/app/alembic.ini", "upgrade", "head"]
+          envFrom:
+            - configMapRef:
+                name: pretty-listener-backend
+            - secretRef:
+                name: pretty-listener-secrets
+          resources:
+            requests:
+              cpu: 50m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+
