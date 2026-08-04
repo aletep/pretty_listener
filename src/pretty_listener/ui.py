@@ -11,7 +11,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
-from .audio import LinuxPulseAudioBackend
+from .audio import AudioBackend, create_audio_backend
 from .chat_model import ChatTranscript, alignment_for_source
 from .chat_export import ChatExporter
 from .config import (
@@ -28,6 +28,13 @@ from .config import (
     unsafe_transcription_workers_allowed,
 )
 from .diagnostics import get_logger
+from .i18n import InterfaceTranslator, resolve_interface_language
+from .model_download import (
+    DownloadCancelled,
+    ModelDownloadProgress,
+    ModelDownloadResult,
+    ModelDownloadService,
+)
 from .media_import import (
     MediaFileAnalysis,
     MediaFileTranscription,
@@ -49,32 +56,87 @@ from .models import (
     TranscriptionResult,
     Utterance,
 )
-from .speaker_turns import SpeakerTurnCoalescer
+from .speaker_turns import SpeakerTurnCoalescer, split_long_turns
 from .settings import (
     ChatExportSettings,
     DEVICE_AUTO,
     DEVICE_CPU,
     DEVICE_CUDA,
+    ModelDownloadSettings,
+    SummarySettings,
     TranscriptionSettings,
+    MIN_DIALOG_SIDEBAR_WIDTH,
+    LANGUAGE_ENGLISH,
+    LANGUAGE_FRENCH,
+    LANGUAGE_GERMAN,
+    LANGUAGE_ITALIAN,
+    LANGUAGE_PORTUGUESE,
+    LANGUAGE_RUSSIAN,
+    LANGUAGE_SPANISH,
+    LANGUAGE_SYSTEM,
+    THEME_BLACK,
+    THEME_BLUE,
+    THEME_SYSTEM,
+    THEME_WHITE,
     cpu_worker_limit,
     load_chat_export_settings,
+    load_model_download_settings,
+    load_summary_settings,
     load_transcription_settings,
+    load_ui_settings,
     save_chat_export_settings,
+    save_model_download_settings,
+    save_summary_settings,
     save_transcription_settings,
+    save_ui_settings,
 )
 from .storage import TranscriptRepository
+from .summary import (
+    BuiltinGgufSummaryService,
+    DialogSummaryService,
+    OllamaService,
+    OpenAICompatibleSummaryService,
+    SUMMARY_BACKEND_AUTO,
+    SUMMARY_BACKEND_API,
+    SUMMARY_BACKEND_BUILTIN_GGUF,
+    SUMMARY_BACKEND_OLLAMA,
+    SUMMARY_PROMPT_VERSION,
+    SUMMARY_MODEL_AUTO,
+    SummaryApiProfile,
+    SummaryProgress,
+    estimate_summary_hardware,
+    ollama_command_available,
+    ollama_is_available,
+    ollama_options_for_device,
+    ollama_service_available,
+    recommend_summary_model,
+    resolve_summary_backend,
+    summary_api_model_spec,
+    summary_api_provider_by_id,
+    summary_api_provider_specs,
+    summary_model_by_name,
+    summary_model_manual_download_url,
+    summary_model_ollama_tag,
+    summary_model_is_selected,
+    summary_model_specs,
+)
 from .transcription import (
     TranscriptionService,
     WhisperRuntime,
     list_whisper_devices,
     resolve_whisper_runtime,
     turns_to_assignment_results,
+    whisper_model_cached_path,
+    whisper_model_download_request,
+    whisper_model_is_cached,
 )
 
 
 def _import_qt():
     try:
-        from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal, Slot
+        from PySide6.QtCore import QEvent, QLocale, QObject, Qt, QTimer, Signal, Slot
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
         from PySide6.QtWidgets import (
             QAbstractItemView,
             QApplication,
@@ -92,11 +154,13 @@ def _import_qt():
             QListWidgetItem,
             QMainWindow,
             QMessageBox,
+            QPlainTextEdit,
             QProgressBar,
             QPushButton,
             QScrollArea,
             QSizePolicy,
             QSpinBox,
+            QSplitter,
             QTableWidget,
             QTableWidgetItem,
             QTabWidget,
@@ -109,9 +173,12 @@ def _import_qt():
         ) from exc
     return {
         "QEvent": QEvent,
+        "QLocale": QLocale,
         "QObject": QObject,
         "Qt": Qt,
         "QTimer": QTimer,
+        "QUrl": QUrl,
+        "QDesktopServices": QDesktopServices,
         "Signal": Signal,
         "Slot": Slot,
         "QAbstractItemView": QAbstractItemView,
@@ -130,11 +197,13 @@ def _import_qt():
         "QListWidgetItem": QListWidgetItem,
         "QMainWindow": QMainWindow,
         "QMessageBox": QMessageBox,
+        "QPlainTextEdit": QPlainTextEdit,
         "QProgressBar": QProgressBar,
         "QPushButton": QPushButton,
         "QScrollArea": QScrollArea,
         "QSizePolicy": QSizePolicy,
         "QSpinBox": QSpinBox,
+        "QSplitter": QSplitter,
         "QTableWidget": QTableWidget,
         "QTableWidgetItem": QTableWidgetItem,
         "QTabWidget": QTabWidget,
@@ -145,9 +214,12 @@ def _import_qt():
 
 qt = _import_qt()
 QEvent = qt["QEvent"]
+QLocale = qt["QLocale"]
 QObject = qt["QObject"]
 Qt = qt["Qt"]
 QTimer = qt["QTimer"]
+QUrl = qt["QUrl"]
+QDesktopServices = qt["QDesktopServices"]
 Signal = qt["Signal"]
 Slot = qt["Slot"]
 QAbstractItemView = qt["QAbstractItemView"]
@@ -166,11 +238,13 @@ QListWidget = qt["QListWidget"]
 QListWidgetItem = qt["QListWidgetItem"]
 QMainWindow = qt["QMainWindow"]
 QMessageBox = qt["QMessageBox"]
+QPlainTextEdit = qt["QPlainTextEdit"]
 QProgressBar = qt["QProgressBar"]
 QPushButton = qt["QPushButton"]
 QScrollArea = qt["QScrollArea"]
 QSizePolicy = qt["QSizePolicy"]
 QSpinBox = qt["QSpinBox"]
+QSplitter = qt["QSplitter"]
 QTableWidget = qt["QTableWidget"]
 QTableWidgetItem = qt["QTableWidgetItem"]
 QTabWidget = qt["QTabWidget"]
@@ -178,9 +252,8 @@ QVBoxLayout = qt["QVBoxLayout"]
 QWidget = qt["QWidget"]
 
 POPUP_MIN_WIDTH = 540
-POPUP_MIN_HEIGHT = 300
 POPUP_MESSAGE_STYLE = (
-    "QLabel{min-width: 360px; max-width: 560px; min-height: 80px;} "
+    "QLabel{min-width: 360px; max-width: 560px;} "
     "QPushButton{min-width: 96px; padding: 8px 14px;}"
 )
 logger = get_logger()
@@ -200,6 +273,11 @@ class AppSignals(QObject):
     media_import_failed = Signal(object)
     model_load_ready = Signal(object)
     model_load_failed = Signal(str)
+    summary_ready = Signal(object)
+    summary_failed = Signal(object)
+    summary_progress = Signal(object)
+    summary_model_ready = Signal(str)
+    summary_model_failed = Signal(str)
     processing_failed = Signal(object)
     status_changed = Signal(str)
 
@@ -229,6 +307,9 @@ class MediaImportTelemetry:
     empty_turns: int = 0
     failed_turns: int = 0
     saved_turns: int = 0
+    oom_events: int = 0
+    max_reached_workers: int = 1
+    stable_workers: int = 1
 
 
 @dataclass(frozen=True)
@@ -244,17 +325,35 @@ def recognition_dialog_title(base_name: str, recognized_at: datetime | None = No
     return f"{clean_name} · {stamp}"
 
 
+def _localized_speaker_name(
+    value: str,
+    translate: Callable[[str], str],
+) -> str:
+    prefix = "Собеседник_"
+    if value.startswith(prefix):
+        return f"{translate('Собеседник')}_{value.removeprefix(prefix)}"
+    return value
+
+
 class Bubble(QWidget):
-    def __init__(self, utterance: Utterance) -> None:
+    def __init__(
+        self,
+        utterance: Utterance,
+        translate: Callable[[str], str] | None = None,
+    ) -> None:
         super().__init__()
         self.utterance = utterance
+        translate = translate or (lambda value: value)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 6, 10, 6)
         layout.setSpacing(4)
 
-        who = "Я" if utterance.source == "self" else (
-            utterance.speaker_display_name or "Собеседник"
-        )
+        who = translate("Я")
+        if utterance.source != "self":
+            who = _localized_speaker_name(
+                utterance.speaker_display_name or translate("Собеседник"),
+                translate,
+            )
         stamp = datetime.fromtimestamp(utterance.started_at).strftime("%H:%M:%S")
         language = f" · {utterance.language}" if utterance.language else ""
 
@@ -345,7 +444,7 @@ class MainWindow(QMainWindow):
     def __init__(
         self,
         repository: TranscriptRepository,
-        audio_backend: LinuxPulseAudioBackend,
+        audio_backend: AudioBackend,
         database_file: Path | None = None,
     ) -> None:
         super().__init__()
@@ -356,11 +455,32 @@ class MainWindow(QMainWindow):
         self.signals = AppSignals()
         self.transcription_settings = load_transcription_settings()
         self.chat_export_settings = load_chat_export_settings()
+        self.model_download_settings = load_model_download_settings()
+        self.summary_settings = load_summary_settings()
+        self.ui_settings = load_ui_settings()
+        self._interface_language = resolve_interface_language(
+            self.ui_settings.language_mode,
+            QLocale.system().name(),
+        )
+        self._translator = InterfaceTranslator(self._interface_language)
+        if (
+            resolve_summary_backend(self.summary_settings.backend) == SUMMARY_BACKEND_OLLAMA
+            and not ollama_service_available()
+        ):
+            self.summary_settings = replace(
+                self.summary_settings,
+                backend=SUMMARY_BACKEND_BUILTIN_GGUF,
+            ).normalized()
+            save_summary_settings(self.summary_settings)
         self.chat_exporter = ChatExporter()
+        self.summary_service = DialogSummaryService(self._new_summary_backend())
+        self._summary_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self._whisper_runtime_model = self.transcription_settings.model_size
         self._whisper_runtime = self._resolve_runtime_for_settings(
             self.transcription_settings.model_size
         )
+        self._whisper_model_path: str | None = None
+        self._whisper_model_path_model: str | None = None
         self.transcription = self._new_transcription_service(
             self.transcription_settings.model_size
         )
@@ -370,6 +490,23 @@ class MainWindow(QMainWindow):
         self._listening = False
         self._importing_media = False
         self._model_loading = False
+        self.model_download_service = ModelDownloadService()
+        self._active_model_download_job_id: str | None = None
+        self._pending_stt_download: tuple[
+            str,
+            WhisperRuntime,
+            tuple[str, str, str, int],
+        ] | None = None
+        self._summary_running = False
+        self._summary_model_loading = False
+        self._pending_summary_model_pull: str | None = None
+        self._summary_started_at: float | None = None
+        self._summary_source_count = 0
+        self._summary_created_at: float | None = None
+        self._summary_job_id: str | None = None
+        self._summary_future: concurrent.futures.Future[str] | None = None
+        self._summary_model_future: concurrent.futures.Future[str] | None = None
+        self._stopped_summary_job_ids: set[str] = set()
         self._pending_after_model_load: Callable[[], None] | None = None
         self._model_load_key: tuple[str, str, str, int] | None = None
         self._model_load_started_at: float | None = None
@@ -398,6 +535,7 @@ class MainWindow(QMainWindow):
         self._media_current_duration_seconds = 0.0
         self._media_current_turn_total = 0
         self._media_current_turn_done = 0
+        self._media_current_temp_audio_path: Path | None = None
         self._media_import_completed_weight = 0.0
         self._media_import_total_weight = 0.0
         self._media_import_item_by_job: dict[str, MediaImportQueueItem] = {}
@@ -409,11 +547,23 @@ class MainWindow(QMainWindow):
             self._whisper_runtime,
             self.transcription_settings.worker_limit,
         )
+        self._media_import_adaptive_limit = 1
+        self._media_import_last_stable_worker_limit = 1
+        self._media_import_max_reached_workers = 1
+        self._media_import_oom_events = 0
+        self._media_import_memory_warning_shown = False
         self._media_import_warmed_turn_slots = 0
         self._processing_jobs: dict[str, ProcessingProgress] = {}
         self._job_dialog_ids: dict[str, int] = {}
         self._job_speaker_assignments: dict[str, dict[int, int | None]] = {}
+        self._job_provisional_speaker_clusters: dict[str, set[int]] = {}
         self._pending_turn_results: dict[str, list[TranscribedTurnResult]] = {}
+        self._ordered_turn_results: dict[
+            str, dict[int, TranscribedTurnResult]
+        ] = {}
+        self._ordered_turn_terminal: dict[str, set[int]] = {}
+        self._next_turn_index_by_job: dict[str, int] = {}
+        self._job_turn_totals: dict[str, int] = {}
         self._streamed_job_ids: set[str] = set()
         self._inserted_turn_keys: set[tuple[str, int]] = set()
         self._job_sources: dict[str, Source] = {}
@@ -426,7 +576,9 @@ class MainWindow(QMainWindow):
         self._chat_search_matches: list[ChatSearchMatch] = []
         self._chat_search_index = -1
         self._applying_theme = False
-        self._dark_theme: bool | None = None
+        self._applied_theme_mode: str | None = None
+        self._restoring_sidebar_width = False
+        self._desired_sidebar_width = self.ui_settings.dialog_sidebar_width
 
         self.setWindowTitle(APP_NAME)
         self.resize(900, 720)
@@ -438,12 +590,12 @@ class MainWindow(QMainWindow):
         root = QWidget()
         root_layout = QHBoxLayout(root)
         root_layout.setContentsMargins(16, 12, 16, 16)
-        root_layout.setSpacing(12)
+        root_layout.setSpacing(0)
 
-        dialog_panel = QWidget()
-        dialog_panel.setObjectName("dialogPanel")
-        dialog_panel.setFixedWidth(300)
-        dialog_layout = QVBoxLayout(dialog_panel)
+        self.dialog_panel = QWidget()
+        self.dialog_panel.setObjectName("dialogPanel")
+        self.dialog_panel.setMinimumWidth(MIN_DIALOG_SIDEBAR_WIDTH)
+        dialog_layout = QVBoxLayout(self.dialog_panel)
         dialog_layout.setContentsMargins(12, 12, 12, 12)
         dialog_layout.setSpacing(10)
         dialog_title = QLabel("Диалоги")
@@ -477,23 +629,22 @@ class MainWindow(QMainWindow):
         self.dialog_list.setSelectionMode(QAbstractItemView.SingleSelection)
         dialog_layout.addWidget(self.dialog_list, 1)
         dialog_layout.addLayout(second_dialog_buttons)
-        root_layout.addWidget(dialog_panel)
 
-        main_panel = QWidget()
-        main_panel.setObjectName("mainPanel")
-        main_layout = QVBoxLayout(main_panel)
+        self.main_panel = QWidget()
+        self.main_panel.setObjectName("mainPanel")
+        main_layout = QVBoxLayout(self.main_panel)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(10)
 
         toolbar = QHBoxLayout()
         toolbar.setSpacing(8)
-        self.start_button = QPushButton("●")
+        self.start_button = QPushButton("● Старт")
         self.start_button.setObjectName("startButton")
         self.start_button.setToolTip("Start / продолжить")
-        self.pause_button = QPushButton("Ⅱ")
+        self.pause_button = QPushButton("Ⅱ Пауза")
         self.pause_button.setObjectName("pauseButton")
         self.pause_button.setToolTip("Пауза импорта")
-        self.stop_button = QPushButton("■")
+        self.stop_button = QPushButton("■ Стоп")
         self.stop_button.setObjectName("stopButton")
         self.stop_button.setToolTip("Stop")
         self.pause_button.setEnabled(False)
@@ -518,7 +669,7 @@ class MainWindow(QMainWindow):
         self.settings_button.setObjectName("settingsButton")
         self.settings_button.setToolTip("Настройки")
         self.settings_button.setMinimumSize(46, 38)
-        self.status_label = QLabel("Idle")
+        self.status_label = QLabel("Ожидание")
         self.status_label.setObjectName("statusLabel")
         self.status_label.setMinimumWidth(0)
         self.status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -535,8 +686,8 @@ class MainWindow(QMainWindow):
 
         meters = QHBoxLayout()
         meters.setSpacing(10)
-        self.input_meter = self._make_meter("Input", "inputMeter")
-        self.output_meter = self._make_meter("Output", "outputMeter")
+        self.input_meter = self._make_meter("Вход", "inputMeter")
+        self.output_meter = self._make_meter("Выход", "outputMeter")
         meter_divider = QWidget()
         meter_divider.setObjectName("meterDivider")
         meter_divider.setFixedWidth(1)
@@ -565,15 +716,19 @@ class MainWindow(QMainWindow):
         self.speakers_tab_button.setObjectName("tabSwitchButton")
         self.download_tab_button = QPushButton("Скачивание")
         self.download_tab_button.setObjectName("tabSwitchButton")
+        self.summary_tab_button = QPushButton("Саммери")
+        self.summary_tab_button.setObjectName("tabSwitchButton")
         for button in (
             self.chat_tab_button,
             self.speakers_tab_button,
             self.download_tab_button,
+            self.summary_tab_button,
         ):
             button.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
         navigation_layout.addWidget(self.chat_tab_button)
         navigation_layout.addWidget(self.speakers_tab_button)
         navigation_layout.addWidget(self.download_tab_button)
+        navigation_layout.addWidget(self.summary_tab_button)
 
         chat_tab = QWidget()
         chat_tab_layout = QVBoxLayout(chat_tab)
@@ -595,10 +750,10 @@ class MainWindow(QMainWindow):
         self.chat_search_input.setPlaceholderText("Поиск в чате")
         self.chat_search_input.setMinimumWidth(0)
         self.chat_search_input.setMaximumWidth(9999)
-        self.chat_search_input.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.chat_search_input.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.chat_search_count_label = QLabel("0/0")
         self.chat_search_count_label.setObjectName("chatSearchCount")
-        self.chat_search_count_label.setMinimumWidth(38)
+        self.chat_search_count_label.setFixedWidth(38)
         self.chat_search_count_label.setAlignment(Qt.AlignCenter)
         self.chat_search_previous_button = QPushButton("↑")
         self.chat_search_previous_button.setObjectName("searchNavButton")
@@ -626,6 +781,7 @@ class MainWindow(QMainWindow):
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setObjectName("chatScroll")
         self.chat_widget = QWidget()
+        self.chat_widget.setObjectName("chatWidget")
         self.chat_layout = QVBoxLayout(self.chat_widget)
         self.chat_layout.setContentsMargins(8, 8, 8, 8)
         self.chat_layout.setSpacing(8)
@@ -723,29 +879,214 @@ class MainWindow(QMainWindow):
         download_layout.addLayout(export_actions)
         download_layout.addStretch(1)
 
+        summary_tab = QWidget()
+        summary_layout = QVBoxLayout(summary_tab)
+        summary_layout.setContentsMargins(8, 8, 8, 8)
+        summary_layout.setSpacing(10)
+        summary_actions = QHBoxLayout()
+        summary_actions.setSpacing(8)
+        self.prepare_summary_button = QPushButton("Подготовить саммери")
+        self.prepare_summary_button.setObjectName("summaryButton")
+        self.prepare_summary_button.setToolTip(
+            "Собрать структурное саммери текущего диалога"
+        )
+        self.summary_version_combo = QComboBox()
+        self.summary_version_combo.setObjectName("summaryVersionCombo")
+        self.summary_version_combo.setMinimumWidth(0)
+        self.summary_version_combo.setSizePolicy(
+            QSizePolicy.Expanding,
+            QSizePolicy.Fixed,
+        )
+        summary_actions.addWidget(self.prepare_summary_button)
+        summary_actions.addWidget(self.summary_version_combo, 1)
+        summary_layout.addLayout(summary_actions)
+
+        self.summary_progress = QProgressBar()
+        self.summary_progress.setObjectName("summaryProgress")
+        self.summary_progress.setRange(0, 100)
+        self.summary_progress.setValue(0)
+        self.summary_progress.setFormat("Саммери: idle")
+        summary_layout.addWidget(self.summary_progress)
+
+        self.summary_text = QPlainTextEdit()
+        self.summary_text.setObjectName("summaryText")
+        self.summary_text.setReadOnly(True)
+        self.summary_text.setPlaceholderText("Здесь появится саммери выбранного диалога")
+        summary_layout.addWidget(self.summary_text, 1)
+
         self.tabs.addTab(chat_tab, "Чат")
         self.tabs.addTab(speakers_tab, "Собеседники")
         self.tabs.addTab(download_tab, "Скачивание")
+        self.tabs.addTab(summary_tab, "Саммери")
         main_layout.addWidget(self.tabs, 1)
-        root_layout.addWidget(main_panel, 1)
+
+        self.main_splitter = QSplitter(Qt.Horizontal)
+        self.main_splitter.setObjectName("mainSplitter")
+        self.main_splitter.setChildrenCollapsible(False)
+        self.main_splitter.setHandleWidth(10)
+        self.main_splitter.addWidget(self.dialog_panel)
+        self.main_splitter.addWidget(self.main_panel)
+        self.main_splitter.setStretchFactor(0, 0)
+        self.main_splitter.setStretchFactor(1, 1)
+        root_layout.addWidget(self.main_splitter, 1)
+
+        self._sidebar_width_save_timer = QTimer(self)
+        self._sidebar_width_save_timer.setSingleShot(True)
+        self._sidebar_width_save_timer.setInterval(250)
 
         self.setCentralWidget(root)
         self._load_export_settings_to_controls()
         self._refresh_tab_switch_buttons()
         self._refresh_settings_summary()
+        self._localize_widget_tree(self)
         self._apply_theme()
+        self._configure_splitter_sizes()
+
+    def _t(self, value: str) -> str:
+        return self._translator.text(value)
+
+    def _localize_widget_tree(self, root: QWidget) -> None:
+        widgets = [root, *root.findChildren(QWidget)]
+        for widget in widgets:
+            tooltip = widget.toolTip()
+            translated_tooltip = self._t(tooltip)
+            if translated_tooltip != tooltip:
+                widget.setToolTip(translated_tooltip)
+            if isinstance(widget, QLabel):
+                text = widget.text()
+                translated = self._t(text)
+                if translated != text:
+                    widget.setText(translated)
+            elif isinstance(widget, (QPushButton, QCheckBox)):
+                text = widget.text()
+                translated = self._t(text)
+                if translated != text:
+                    widget.setText(translated)
+            if isinstance(widget, QLineEdit):
+                placeholder = widget.placeholderText()
+                translated = self._t(placeholder)
+                if translated != placeholder:
+                    widget.setPlaceholderText(translated)
+            elif isinstance(widget, QPlainTextEdit):
+                placeholder = widget.placeholderText()
+                translated = self._t(placeholder)
+                if translated != placeholder:
+                    widget.setPlaceholderText(translated)
+            elif isinstance(widget, QProgressBar):
+                value = widget.format()
+                translated = self._t(value)
+                if translated != value:
+                    widget.setFormat(translated)
+            elif isinstance(widget, QComboBox):
+                signals_were_blocked = widget.blockSignals(True)
+                try:
+                    for index in range(widget.count()):
+                        text = widget.itemText(index)
+                        translated = self._t(text)
+                        if translated != text:
+                            widget.setItemText(index, translated)
+                finally:
+                    widget.blockSignals(signals_were_blocked)
+            elif isinstance(widget, QTabWidget):
+                for index in range(widget.count()):
+                    text = widget.tabText(index)
+                    translated = self._t(text)
+                    if translated != text:
+                        widget.setTabText(index, translated)
+            elif isinstance(widget, QTableWidget):
+                for column in range(widget.columnCount()):
+                    item = widget.horizontalHeaderItem(column)
+                    if item is not None:
+                        text = item.text()
+                        translated = self._t(text)
+                        if translated != text:
+                            item.setText(translated)
+        title = root.windowTitle()
+        translated_title = self._t(title)
+        if translated_title != title:
+            root.setWindowTitle(translated_title)
+
+    def _configure_splitter_sizes(self) -> None:
+        search_fixed_width = (
+            self.chat_search_count_label.width()
+            + self.chat_search_previous_button.width()
+            + self.chat_search_next_button.width()
+            + (3 * 6)
+        )
+        self.chat_search_widget.setMinimumWidth(search_fixed_width)
+
+        tab_buttons = (
+            self.chat_tab_button,
+            self.speakers_tab_button,
+            self.download_tab_button,
+            self.summary_tab_button,
+        )
+        fixed_navigation_width = sum(
+            max(button.minimumWidth(), button.sizeHint().width())
+            for button in tab_buttons
+        )
+        fixed_navigation_width += search_fixed_width + (4 * 6)
+        self.main_panel.setMinimumWidth(fixed_navigation_width)
+
+        self._restore_sidebar_width()
+        QTimer.singleShot(0, self._restore_sidebar_width)
+
+    def _restore_sidebar_width(self) -> None:
+        available_width = self.main_splitter.width() - self.main_splitter.handleWidth()
+        if available_width <= 0:
+            return
+        maximum_sidebar_width = max(
+            MIN_DIALOG_SIDEBAR_WIDTH,
+            available_width - self.main_panel.minimumWidth(),
+        )
+        sidebar_width = min(
+            self._desired_sidebar_width,
+            maximum_sidebar_width,
+        )
+        right_width = max(1, available_width - sidebar_width)
+        self._restoring_sidebar_width = True
+        try:
+            self.main_splitter.setSizes([sidebar_width, right_width])
+        finally:
+            self._restoring_sidebar_width = False
+
+    def _schedule_sidebar_width_save(self, *_args: object) -> None:
+        if self._restoring_sidebar_width:
+            return
+        sizes = self.main_splitter.sizes()
+        if sizes:
+            self._desired_sidebar_width = max(
+                MIN_DIALOG_SIDEBAR_WIDTH,
+                sizes[0],
+            )
+        self._sidebar_width_save_timer.start()
+
+    def _persist_sidebar_width(self) -> None:
+        sidebar_width = self._desired_sidebar_width
+        if sidebar_width == self.ui_settings.dialog_sidebar_width:
+            return
+        self.ui_settings = replace(
+            self.ui_settings,
+            dialog_sidebar_width=sidebar_width,
+        ).normalized()
+        try:
+            save_ui_settings(self.ui_settings)
+        except OSError:
+            logger.exception("failed to persist dialog sidebar width")
 
     def _apply_theme(self) -> None:
         palette = QApplication.palette()
         window_color = palette.window().color()
-        is_dark = window_color.value() < 128
+        theme_mode = self.ui_settings.theme_mode
+        if theme_mode == THEME_SYSTEM:
+            theme_mode = THEME_BLUE if window_color.value() < 128 else THEME_WHITE
         if self._applying_theme:
             return
-        if self._dark_theme == is_dark and self.styleSheet():
+        if self._applied_theme_mode == theme_mode and self.styleSheet():
             return
-        colors = self._theme_colors(is_dark)
+        colors = self._theme_colors(theme_mode)
         self._applying_theme = True
-        self._dark_theme = is_dark
+        self._applied_theme_mode = theme_mode
         try:
             self.setStyleSheet(
                 f"""
@@ -769,6 +1110,21 @@ class MainWindow(QMainWindow):
             #mainPanel {{
                 background: transparent;
             }}
+            QSplitter#mainSplitter::handle:horizontal {{
+                background: transparent;
+                margin: 4px 3px;
+                border-radius: 2px;
+            }}
+            QSplitter#mainSplitter::handle:horizontal:hover {{
+                background: {colors["border"]};
+            }}
+            QScrollArea#settingsScrollArea {{
+                border: none;
+                background: {colors["panel"]};
+            }}
+            #settingsContent {{
+                background: {colors["panel"]};
+            }}
             #sectionTitle {{
                 color: {colors["text"]};
                 font-size: 16px;
@@ -790,21 +1146,21 @@ class MainWindow(QMainWindow):
             }}
             QPushButton#startButton {{
                 color: {colors["record"]};
-                font-size: 18px;
-                font-weight: 700;
-                min-width: 36px;
+                font-size: 15px;
+                font-weight: 400;
+                min-width: 86px;
             }}
             QPushButton#pauseButton {{
                 color: {colors["pause"]};
-                font-size: 16px;
-                font-weight: 700;
-                min-width: 36px;
+                font-size: 15px;
+                font-weight: 400;
+                min-width: 86px;
             }}
             QPushButton#stopButton {{
                 color: {colors["record"]};
-                font-size: 14px;
-                font-weight: 700;
-                min-width: 36px;
+                font-size: 15px;
+                font-weight: 400;
+                min-width: 86px;
             }}
             QPushButton#settingsButton {{
                 min-width: 46px;
@@ -878,6 +1234,15 @@ class MainWindow(QMainWindow):
             }}
             QLineEdit#chatSearchInput[searchState="miss"] {{
                 border-color: {colors["pause"]};
+            }}
+            QPlainTextEdit {{
+                border: 1px solid {colors["border"]};
+                border-radius: 8px;
+                background: {colors["panel"]};
+                color: {colors["text"]};
+                padding: 10px;
+                selection-background-color: {colors["selection"]};
+                selection-color: {colors["text"]};
             }}
             QComboBox QAbstractItemView {{
                 background: {colors["panel"]};
@@ -984,12 +1349,19 @@ class MainWindow(QMainWindow):
                 border-radius: 6px;
                 background: {colors["muted"]};
             }}
+            QProgressBar#summaryProgress::chunk {{
+                border-radius: 6px;
+                background: {colors["accent"]};
+            }}
             #meterDivider {{
                 background: {colors["border"]};
             }}
             #chatScroll {{
                 border: 1px solid {colors["border"]};
                 border-radius: 8px;
+                background: {colors["panel"]};
+            }}
+            #chatWidget {{
                 background: {colors["panel"]};
             }}
             #remoteBubble, #selfBubble {{
@@ -1017,8 +1389,8 @@ class MainWindow(QMainWindow):
             self._applying_theme = False
 
     @staticmethod
-    def _theme_colors(is_dark: bool) -> dict[str, str]:
-        if is_dark:
+    def _theme_colors(theme_mode: str) -> dict[str, str]:
+        if theme_mode == THEME_BLUE:
             return {
                 "app_bg": "#111827",
                 "panel": "#18202d",
@@ -1040,6 +1412,29 @@ class MainWindow(QMainWindow):
                 "remote_border": "#334155",
                 "self_bubble": "#163827",
                 "self_border": "#256d46",
+            }
+        if theme_mode == THEME_BLACK:
+            return {
+                "app_bg": "#090909",
+                "panel": "#121212",
+                "control": "#1b1b1b",
+                "control_hover": "#252525",
+                "disabled": "#151515",
+                "border": "#363636",
+                "subtle": "#242424",
+                "text": "#f1f1f1",
+                "muted_text": "#aaaaaa",
+                "muted": "#747474",
+                "selection": "#294765",
+                "progress_bg": "#0c0c0c",
+                "input": "#3b82f6",
+                "record": "#ef5350",
+                "pause": "#e6b422",
+                "accent": "#7c8cff",
+                "remote_bubble": "#1c1c1c",
+                "remote_border": "#383838",
+                "self_bubble": "#123524",
+                "self_border": "#23633f",
             }
         return {
             "app_bg": "#f6f7f9",
@@ -1073,7 +1468,14 @@ class MainWindow(QMainWindow):
         if event.type() in palette_events:
             self._apply_theme()
 
+    def resizeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        super().resizeEvent(event)
+        if hasattr(self, "main_splitter"):
+            QTimer.singleShot(0, self._restore_sidebar_width)
+
     def _connect_signals(self) -> None:
+        self.main_splitter.splitterMoved.connect(self._schedule_sidebar_width_save)
+        self._sidebar_width_save_timer.timeout.connect(self._persist_sidebar_width)
         self.start_button.clicked.connect(self._start_or_resume)
         self.pause_button.clicked.connect(self._pause_current_work)
         self.stop_button.clicked.connect(self._stop_current_work)
@@ -1085,9 +1487,14 @@ class MainWindow(QMainWindow):
         self.model_combo.currentTextChanged.connect(self._model_changed)
         self.settings_button.clicked.connect(self._open_settings_dialog)
         self.export_save_button.clicked.connect(self._export_active_dialog)
+        self.prepare_summary_button.clicked.connect(self._prepare_dialog_summary)
+        self.summary_version_combo.currentIndexChanged.connect(
+            lambda *_: self._summary_version_changed()
+        )
         self.chat_tab_button.clicked.connect(lambda: self.tabs.setCurrentIndex(0))
         self.speakers_tab_button.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
         self.download_tab_button.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
+        self.summary_tab_button.clicked.connect(lambda: self.tabs.setCurrentIndex(3))
         self.tabs.currentChanged.connect(self._refresh_tab_switch_buttons)
         self.chat_search_input.textChanged.connect(self._on_chat_search_text_changed)
         self.chat_search_input.returnPressed.connect(self._go_to_next_chat_search_match)
@@ -1116,6 +1523,11 @@ class MainWindow(QMainWindow):
         self.signals.media_import_failed.connect(self._on_media_import_failed)
         self.signals.model_load_ready.connect(self._on_model_load_ready)
         self.signals.model_load_failed.connect(self._on_model_load_failed)
+        self.signals.summary_ready.connect(self._on_summary_ready)
+        self.signals.summary_failed.connect(self._on_summary_failed)
+        self.signals.summary_progress.connect(self._on_summary_progress)
+        self.signals.summary_model_ready.connect(self._on_summary_model_ready)
+        self.signals.summary_model_failed.connect(self._on_summary_model_failed)
         self.signals.processing_failed.connect(self._on_processing_failed)
         self.signals.status_changed.connect(self._set_status)
         self.rename_speaker_button.clicked.connect(self._rename_selected_speaker)
@@ -1143,6 +1555,7 @@ class MainWindow(QMainWindow):
             self.chat_tab_button,
             self.speakers_tab_button,
             self.download_tab_button,
+            self.summary_tab_button,
         )
         for index, button in enumerate(buttons):
             button.setProperty("active", index == current_index)
@@ -1186,7 +1599,7 @@ class MainWindow(QMainWindow):
         self._update_start_enabled()
 
     def _dialog_label(self, dialog) -> str:
-        details = f"{dialog.utterance_count} фраз"
+        details = self._t(f"{dialog.utterance_count} фраз")
         if dialog.last_utterance_at is not None:
             details = (
                 f"{details} · "
@@ -1199,11 +1612,13 @@ class MainWindow(QMainWindow):
         if self._active_dialog_id is None:
             self.chat.load([])
             self._rebuild_chat_search(reset_index=True)
+            self._load_summary_versions()
             self._update_start_enabled()
             return
         self.chat.load(self.repository.list_utterances(self._active_dialog_id))
         for utterance in self.chat.utterances:
             self._append_bubble(utterance, refresh_search=False)
+        self._load_summary_versions()
         self._rebuild_chat_search(reset_index=True)
         if self._chat_search_matches:
             self._scroll_to_active_chat_search_match()
@@ -1345,18 +1760,18 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             logger.exception("failed to start listening")
             self._show_critical(str(exc))
-            self.transcription.stop(wait=False)
+            self._stop_worker_service(self.transcription, force=True)
             return
         self._listening = True
         self._refresh_transport_state()
-        self._set_status("Listening")
+        self._set_status("Прослушивание")
 
     @Slot()
     def stop_listening(self) -> None:
         if not self._listening:
             return
         self.audio_backend.stop()
-        self.transcription.stop(wait=False)
+        self._stop_worker_service(self.transcription, force=True)
         self.transcription = self._new_transcription_service(self.model_combo.currentText())
         self._preloaded_model_keys.clear()
         self._clear_processing_jobs(kind="live_batch")
@@ -1448,7 +1863,7 @@ class MainWindow(QMainWindow):
         turns = self._coalesce_speaker_turns(job_id, turns)
         if not turns:
             self._finish_processing_job(job_id)
-            self._set_status("Listening" if self._listening else "Idle")
+            self._set_status("Прослушивание" if self._listening else "Ожидание")
             return
         total_turns = len(turns)
         self._live_turn_total_by_job[job_id] = total_turns
@@ -1491,21 +1906,17 @@ class MainWindow(QMainWindow):
         future: concurrent.futures.Future[TranscriptionResult],
         key: tuple[str, int],
     ) -> None:
-        if key not in self._live_active_turns:
-            return
         try:
             result = future.result()
         except Exception as exc:
             logger.exception("live turn future failed key=%s", key)
-            self._live_active_turns.discard(key)
-            self.signals.processing_failed.emit((key[0], str(exc)))
-            self.signals.transcription_failed.emit(str(exc))
+            self.signals.live_turn_ready.emit((key, None, str(exc)))
         else:
             self.signals.live_turn_ready.emit((key, result))
 
     @Slot(object)
     def _on_live_turn_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
-        key, result = payload
+        key, result, *error_parts = payload
         if key not in self._live_active_turns:
             return
         self._live_active_turns.discard(key)
@@ -1513,7 +1924,7 @@ class MainWindow(QMainWindow):
         job_id, turn_index = key
         dialog_id = self._job_dialog_ids.get(job_id)
         total_turns = self._live_turn_total_by_job.get(job_id, 1)
-        if dialog_id is not None and key not in self._inserted_turn_keys and result.text:
+        if result is not None and dialog_id is not None:
             self._handle_transcribed_turn(
                 TranscribedTurnResult(
                     job_id=job_id,
@@ -1524,11 +1935,19 @@ class MainWindow(QMainWindow):
                     total_turns=total_turns,
                 )
             )
+        else:
+            self._mark_turn_terminal(job_id, turn_index, total_turns)
+            if error_parts:
+                message = str(error_parts[0])
+                self._mark_job_failed(job_id, message)
+                self.signals.transcription_failed.emit(message)
         done_count = self._live_turn_done_by_job.get(job_id, 0) + 1
         self._live_turn_done_by_job[job_id] = done_count
         if done_count >= total_turns:
+            if dialog_id is not None:
+                self._finalize_dialog_speakers(dialog_id, job_id)
             self._finish_processing_job(job_id)
-            self._set_status("Listening" if self._listening else "Idle")
+            self._set_status("Прослушивание" if self._listening else "Ожидание")
 
     @Slot(object)
     def _on_activity_changed(self, activity: ActivityUpdate) -> None:
@@ -1561,14 +1980,14 @@ class MainWindow(QMainWindow):
             job_id = None
         if job_id is not None and job_id in self._streamed_job_ids:
             self._finish_processing_job(job_id)
-            self._set_status("Listening" if self._listening else "Idle")
+            self._set_status("Прослушивание" if self._listening else "Ожидание")
             return
         results = output if isinstance(output, list) else [output]
         results = [result for result in results if result.text]
         if not results:
             if job_id is not None:
                 self._finish_processing_job(job_id)
-            self._set_status("Listening" if self._listening else "Idle")
+            self._set_status("Прослушивание" if self._listening else "Ожидание")
             return
         if len(results) > 1 or any(result.local_cluster_id is not None for result in results):
             utterances = self.repository.insert_media_results(results, dialog_id)
@@ -1583,7 +2002,7 @@ class MainWindow(QMainWindow):
         self._load_speakers()
         if job_id is not None:
             self._finish_processing_job(job_id)
-        self._set_status("Listening" if self._listening else "Idle")
+        self._set_status("Прослушивание" if self._listening else "Ожидание")
 
     @Slot(str)
     def _on_transcription_failed(self, message: str) -> None:
@@ -1648,7 +2067,7 @@ class MainWindow(QMainWindow):
 
     @Slot(str)
     def _set_status(self, message: str) -> None:
-        self.status_label.setText(message)
+        self.status_label.setText(self._t(message))
 
     def _show_info(self, message: str) -> None:
         self._show_message(QMessageBox.Information, message)
@@ -1668,7 +2087,7 @@ class MainWindow(QMainWindow):
         buttons.button(QDialogButtonBox.Ok).setText("OK")
         buttons.accepted.connect(dialog.accept)
         layout.addWidget(buttons)
-        dialog.exec()
+        self._exec_popup(dialog)
 
     def _confirm(self, message: str) -> bool:
         dialog = self._make_popup_dialog()
@@ -1682,7 +2101,7 @@ class MainWindow(QMainWindow):
         yes_button.clicked.connect(dialog.accept)
         no_button.clicked.connect(dialog.reject)
         layout.addWidget(buttons)
-        return bool(dialog.exec())
+        return bool(self._exec_popup(dialog))
 
     def _get_text(self, label: str, text: str = "") -> tuple[str, bool]:
         dialog = self._make_popup_dialog()
@@ -1698,7 +2117,7 @@ class MainWindow(QMainWindow):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        ok = bool(dialog.exec())
+        ok = bool(self._exec_popup(dialog))
         return line_edit.text(), ok
 
     def _get_item(self, label: str, choices: list[str]) -> tuple[str, bool]:
@@ -1706,7 +2125,8 @@ class MainWindow(QMainWindow):
         layout = self._make_popup_layout(dialog)
         layout.addWidget(self._make_popup_label(label))
         combo = QComboBox()
-        combo.addItems(choices)
+        for choice in choices:
+            combo.addItem(self._t(choice), choice)
         combo.setEditable(False)
         layout.addWidget(combo)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
@@ -1715,24 +2135,37 @@ class MainWindow(QMainWindow):
         buttons.accepted.connect(dialog.accept)
         buttons.rejected.connect(dialog.reject)
         layout.addWidget(buttons)
-        ok = bool(dialog.exec())
-        return combo.currentText(), ok
+        ok = bool(self._exec_popup(dialog))
+        return str(combo.currentData()), ok
 
     def _make_popup_dialog(self) -> QDialog:
         dialog = QDialog(self)
         dialog.setWindowTitle(APP_NAME)
         dialog.setModal(True)
-        dialog.setMinimumSize(POPUP_MIN_WIDTH, POPUP_MIN_HEIGHT)
-        dialog.resize(POPUP_MIN_WIDTH, POPUP_MIN_HEIGHT)
+        dialog.setMinimumWidth(POPUP_MIN_WIDTH)
         dialog.setStyleSheet(self.styleSheet() + POPUP_MESSAGE_STYLE)
         return dialog
 
     @staticmethod
     def _make_popup_layout(dialog: QDialog) -> QVBoxLayout:
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
-        return layout
+        root_layout = QVBoxLayout(dialog)
+        root_layout.setContentsMargins(18, 18, 18, 18)
+        root_layout.setSpacing(14)
+        return root_layout
+
+    def _exec_popup(self, dialog: QDialog) -> int:
+        self._localize_widget_tree(dialog)
+        MainWindow._fit_popup_to_content(dialog)
+        return dialog.exec()
+
+    @staticmethod
+    def _fit_popup_to_content(dialog: QDialog) -> None:
+        layout = dialog.layout()
+        if layout is not None:
+            layout.activate()
+        dialog.adjustSize()
+        hint = dialog.sizeHint()
+        dialog.resize(max(POPUP_MIN_WIDTH, hint.width()), hint.height())
 
     @staticmethod
     def _make_popup_label(message: str) -> QLabel:
@@ -1744,7 +2177,13 @@ class MainWindow(QMainWindow):
 
     def _ui_state(self) -> str:
         if self._model_loading:
+            if self._active_model_download_job_id is not None:
+                return "model_downloading"
             return "model_loading"
+        if self._summary_model_loading:
+            return "summary_model_loading"
+        if self._summary_running:
+            return "summary_running"
         if self._listening:
             return "listening"
         if self._importing_media and self._import_stop_requested:
@@ -1776,8 +2215,22 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _stop_current_work(self) -> None:
+        if self._active_model_download_job_id is not None:
+            self.model_download_service.cancel(self._active_model_download_job_id)
+            self._active_model_download_job_id = None
+            self._pending_stt_download = None
+            self._pending_after_model_load = None
+            self._finish_model_load_ui()
+            self._set_status("Загрузка модели остановлена; прогресс сохранён")
+            return
         if self._listening:
             self.stop_listening()
+            return
+        if self._summary_running:
+            self._request_stop_summary()
+            return
+        if self._summary_model_loading:
+            self._request_stop_summary_model_download()
             return
         if self._importing_media:
             self._request_stop_media_import()
@@ -1789,16 +2242,32 @@ class MainWindow(QMainWindow):
         state = self._ui_state()
         has_dialog = self._active_dialog_id is not None
         idle = state == "idle"
+        content_available = state in {
+            "idle",
+            "model_downloading",
+            "summary_model_loading",
+        }
         self.start_button.setEnabled(
             (idle and has_dialog) or state == "import_paused"
         )
         self.pause_button.setEnabled(state == "import_running")
-        self.stop_button.setEnabled(state in {"listening", "import_running", "import_paused"})
+        self.stop_button.setEnabled(
+            state
+            in {
+                "listening",
+                "import_running",
+                "import_paused",
+                "summary_running",
+                "model_downloading",
+                "summary_model_loading",
+            }
+        )
         self.recognize_button.setEnabled(idle)
         self.new_dialog_button.setEnabled(idle)
         self.rename_dialog_button.setEnabled(idle and has_dialog)
         self.delete_dialog_button.setEnabled(idle and has_dialog)
-        self._refresh_export_controls(idle, has_dialog)
+        self._refresh_export_controls(content_available, has_dialog)
+        self._refresh_summary_controls(idle, has_dialog)
         self.model_combo.setEnabled(idle)
         self.settings_button.setEnabled(idle)
         self.rename_speaker_button.setEnabled(idle)
@@ -1806,13 +2275,19 @@ class MainWindow(QMainWindow):
         self.delete_speaker_button.setEnabled(idle)
         self.refresh_speakers_button.setEnabled(not self._model_loading)
         if state == "import_paused":
-            self.start_button.setToolTip("Продолжить распознавание файла")
+            self.start_button.setToolTip(self._t("Продолжить распознавание файла"))
         elif idle:
-            self.start_button.setToolTip("Начать live-запись")
-        elif state == "model_loading":
-            self.start_button.setToolTip("Модель загружается")
+            self.start_button.setToolTip(self._t("Начать live-запись"))
+        elif state in {"model_loading", "model_downloading"}:
+            self.start_button.setToolTip(self._t("Модель загружается"))
+        elif state in {"summary_running", "summary_model_loading"}:
+            self.start_button.setToolTip(self._t("AI / Саммери выполняется"))
+            self.stop_button.setToolTip(self._t("Остановить подготовку саммери"))
         else:
-            self.start_button.setToolTip("Start недоступен во время текущей операции")
+            self.start_button.setToolTip(
+                self._t("Start недоступен во время текущей операции")
+            )
+            self.stop_button.setToolTip("Stop")
 
     @Slot()
     def _open_settings_dialog(self) -> None:
@@ -1823,15 +2298,61 @@ class MainWindow(QMainWindow):
         dialog = QDialog(self)
         dialog.setWindowTitle("Настройки")
         dialog.setModal(True)
-        dialog.setMinimumSize(620, 420)
-        dialog.resize(680, 460)
+        dialog.setMinimumSize(700, 640)
+        dialog.resize(760, 700)
         dialog.setStyleSheet(self.styleSheet())
 
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(18, 18, 18, 18)
-        layout.setSpacing(14)
+        root_layout = QVBoxLayout(dialog)
+        root_layout.setContentsMargins(18, 18, 18, 18)
+        root_layout.setSpacing(14)
 
-        title = QLabel("Настройки транскрибации")
+        settings_scroll = QScrollArea()
+        settings_scroll.setObjectName("settingsScrollArea")
+        settings_scroll.setWidgetResizable(True)
+        settings_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        settings_content = QWidget()
+        settings_content.setObjectName("settingsContent")
+        layout = QVBoxLayout(settings_content)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(14)
+        settings_scroll.setWidget(settings_content)
+        root_layout.addWidget(settings_scroll, 1)
+
+        interface_title = QLabel("Интерфейс")
+        interface_title.setObjectName("sectionTitle")
+        layout.addWidget(interface_title)
+        interface_form = QFormLayout()
+        interface_form.setLabelAlignment(Qt.AlignLeft)
+        interface_form.setFormAlignment(Qt.AlignTop)
+        interface_form.setHorizontalSpacing(18)
+        interface_form.setVerticalSpacing(12)
+        interface_theme_combo = QComboBox()
+        interface_theme_combo.setObjectName("interfaceThemeCombo")
+        interface_theme_combo.addItem("Системный", THEME_SYSTEM)
+        interface_theme_combo.addItem("Белый", THEME_WHITE)
+        interface_theme_combo.addItem("Синий", THEME_BLUE)
+        interface_theme_combo.addItem("Чёрный", THEME_BLACK)
+        theme_index = interface_theme_combo.findData(self.ui_settings.theme_mode)
+        interface_theme_combo.setCurrentIndex(max(0, theme_index))
+        interface_language_combo = QComboBox()
+        interface_language_combo.setObjectName("interfaceLanguageCombo")
+        interface_language_combo.addItem("Системный", LANGUAGE_SYSTEM)
+        interface_language_combo.addItem("Русский", LANGUAGE_RUSSIAN)
+        interface_language_combo.addItem("English", LANGUAGE_ENGLISH)
+        interface_language_combo.addItem("Deutsch", LANGUAGE_GERMAN)
+        interface_language_combo.addItem("Français", LANGUAGE_FRENCH)
+        interface_language_combo.addItem("Italiano", LANGUAGE_ITALIAN)
+        interface_language_combo.addItem("Español", LANGUAGE_SPANISH)
+        interface_language_combo.addItem("Português", LANGUAGE_PORTUGUESE)
+        language_index = interface_language_combo.findData(
+            self.ui_settings.language_mode
+        )
+        interface_language_combo.setCurrentIndex(max(0, language_index))
+        interface_form.addRow("Цвет интерфейса", interface_theme_combo)
+        interface_form.addRow("Язык интерфейса", interface_language_combo)
+        layout.addLayout(interface_form)
+
+        title = QLabel("Распознавание речи")
         title.setObjectName("sectionTitle")
         layout.addWidget(title)
 
@@ -1884,12 +2405,12 @@ class MainWindow(QMainWindow):
         warning_value.setObjectName("settingsWarning")
         warning_value.setWordWrap(True)
 
-        form.addRow("Модель", model_combo)
-        form.addRow("Устройство", device_combo)
-        form.addRow("Процессы", workers_spin)
-        form.addRow("Backend", runtime_value)
-        form.addRow("Расчёт", recommendation_value)
-        form.addRow("Память", memory_value)
+        form.addRow("Модель STT", model_combo)
+        form.addRow("Железо STT", device_combo)
+        form.addRow("Процессы STT", workers_spin)
+        form.addRow("Backend STT", runtime_value)
+        form.addRow("Расчёт STT", recommendation_value)
+        form.addRow("Память STT", memory_value)
         form.addRow("", warning_value)
         layout.addLayout(form)
 
@@ -1901,15 +2422,252 @@ class MainWindow(QMainWindow):
         hint.setWordWrap(True)
         layout.addWidget(hint)
 
+        download_title = QLabel("Загрузка моделей")
+        download_title.setObjectName("sectionTitle")
+        layout.addWidget(download_title)
+        download_form = QFormLayout()
+        download_form.setLabelAlignment(Qt.AlignLeft)
+        download_form.setFormAlignment(Qt.AlignTop)
+        download_form.setHorizontalSpacing(18)
+        download_form.setVerticalSpacing(12)
+        download_route_combo = QComboBox()
+        download_route_combo.setObjectName("hfRouteCombo")
+        download_route_combo.addItem("Авто: проверить proxy и direct", "auto")
+        download_route_combo.addItem("Системный proxy", "proxy")
+        download_route_combo.addItem("Прямое подключение", "direct")
+        route_index = download_route_combo.findData(
+            self.model_download_settings.route_mode
+        )
+        download_route_combo.setCurrentIndex(max(0, route_index))
+        download_profile_combo = QComboBox()
+        download_profile_combo.setObjectName("hfDownloadProfileCombo")
+        download_profile_combo.addItem("Максимум скорости", "maximum")
+        download_profile_combo.addItem("Баланс", "balanced")
+        download_profile_combo.addItem("Стабильный", "stable")
+        profile_index = download_profile_combo.findData(
+            self.model_download_settings.profile
+        )
+        download_profile_combo.setCurrentIndex(max(0, profile_index))
+        download_form.addRow("Маршрут Hugging Face", download_route_combo)
+        download_form.addRow("Профиль", download_profile_combo)
+        layout.addLayout(download_form)
+        download_hint = QLabel(
+            "Авто сравнивает proxy и прямое подключение на коротком диапазоне. "
+            "Загрузка идёт через Xet; при зависании приложение продолжает через "
+            "параллельный HTTP Range и сохраняет partial между запусками."
+        )
+        download_hint.setObjectName("settingsHint")
+        download_hint.setWordWrap(True)
+        layout.addWidget(download_hint)
+
+        summary_title = QLabel("AI / Саммери")
+        summary_title.setObjectName("sectionTitle")
+        layout.addWidget(summary_title)
+
+        ollama_available = ollama_is_available()
+        ollama_cli_available = ollama_command_available()
+        summary_tabs = QTabWidget()
+        summary_tabs.setObjectName("settingsInnerTabs")
+        summary_models_tab = QWidget()
+        summary_models_layout = QVBoxLayout(summary_models_tab)
+        summary_models_layout.setContentsMargins(0, 8, 0, 0)
+        summary_models_layout.setSpacing(12)
+        summary_api_tab = QWidget()
+        summary_api_layout = QVBoxLayout(summary_api_tab)
+        summary_api_layout.setContentsMargins(0, 8, 0, 0)
+        summary_api_layout.setSpacing(12)
+        summary_tabs.addTab(summary_models_tab, "Модели")
+        summary_tabs.addTab(summary_api_tab, "API")
+        summary_tabs.setCurrentIndex(
+            1
+            if resolve_summary_backend(self.summary_settings.backend) == SUMMARY_BACKEND_API
+            else 0
+        )
+        layout.addWidget(summary_tabs)
+
+        summary_form = QFormLayout()
+        summary_form.setLabelAlignment(Qt.AlignLeft)
+        summary_form.setFormAlignment(Qt.AlignTop)
+        summary_form.setHorizontalSpacing(18)
+        summary_form.setVerticalSpacing(12)
+
+        summary_model_combo = QComboBox()
+        summary_model_combo.addItem("Авто (подобрать при подготовке)    —", SUMMARY_MODEL_AUTO)
+        for spec in summary_model_specs():
+            summary_model_combo.addItem(spec.combo_label, spec.name)
+            row = summary_model_combo.count() - 1
+            summary_model_combo.setItemData(
+                row,
+                f"{spec.name} · примерно {self._format_size_mb(spec.estimated_memory_mb)}",
+                Qt.ToolTipRole,
+            )
+        summary_model_index = summary_model_combo.findData(
+            self.summary_settings.model_name
+        )
+        summary_model_combo.setCurrentIndex(max(0, summary_model_index))
+
+        summary_device_combo = QComboBox()
+        for choice in device_choices:
+            summary_device_combo.addItem(choice.label, choice.id)
+            row = summary_device_combo.count() - 1
+            summary_device_combo.setItemData(row, choice.reason, Qt.ToolTipRole)
+            if not choice.enabled:
+                try:
+                    item = summary_device_combo.model().item(row)
+                    item.setEnabled(False)
+                except AttributeError:
+                    pass
+        summary_device_index = summary_device_combo.findData(
+            self._settings_device_id(self.summary_settings)
+        )
+        if summary_device_index < 0:
+            summary_device_index = summary_device_combo.findData("auto")
+        summary_device_combo.setCurrentIndex(max(0, summary_device_index))
+
+        summary_gguf_path_edit = QLineEdit(self.summary_settings.local_gguf_path or "")
+        summary_gguf_path_edit.setPlaceholderText("Не выбран")
+        summary_gguf_path_edit.setMinimumWidth(0)
+        summary_gguf_path_edit.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        summary_gguf_path_edit.setToolTip(
+            "Путь к внешнему .gguf. Файл не копируется в каталог приложения."
+        )
+        choose_summary_gguf_button = QPushButton("Выбрать...")
+        choose_summary_gguf_button.setToolTip("Выбрать скачанный вручную GGUF-файл")
+        clear_summary_gguf_button = QPushButton("Сбросить")
+        clear_summary_gguf_button.setToolTip("Не использовать внешний GGUF-файл")
+        summary_gguf_widget = QWidget()
+        summary_gguf_layout = QHBoxLayout(summary_gguf_widget)
+        summary_gguf_layout.setContentsMargins(0, 0, 0, 0)
+        summary_gguf_layout.setSpacing(8)
+        summary_gguf_layout.addWidget(summary_gguf_path_edit, 1)
+        summary_gguf_layout.addWidget(choose_summary_gguf_button)
+        summary_gguf_layout.addWidget(clear_summary_gguf_button)
+
+        summary_download_widget = QWidget()
+        summary_download_layout = QHBoxLayout(summary_download_widget)
+        summary_download_layout.setContentsMargins(0, 0, 0, 0)
+        summary_download_layout.setSpacing(8)
+        summary_ollama_download_button = QPushButton("Скачать через Ollama")
+        summary_ollama_download_button.setToolTip(
+            "Закрыть настройки и выполнить `ollama pull` для выбранной модели"
+        )
+        summary_open_model_button = QPushButton("Открыть GGUF")
+        summary_open_model_button.setToolTip(
+            "Открыть прямую ссылку GGUF, если она известна; иначе страницу модели"
+        )
+        summary_copy_model_url_button = QPushButton("Копировать URL")
+        summary_copy_model_url_button.setToolTip(
+            "Скопировать прямую ссылку GGUF, если она известна; иначе страницу модели"
+        )
+        if ollama_available:
+            summary_download_layout.addWidget(summary_ollama_download_button)
+        else:
+            summary_ollama_download_button.setVisible(False)
+        summary_download_layout.addWidget(summary_open_model_button)
+        summary_download_layout.addWidget(summary_copy_model_url_button)
+        summary_download_layout.addStretch(1)
+
+        summary_backend_value = QLabel("")
+        summary_backend_value.setObjectName("settingsHint")
+        summary_memory_value = QLabel("")
+        summary_memory_value.setObjectName("settingsHint")
+        summary_warning_value = QLabel("")
+        summary_warning_value.setObjectName("settingsWarning")
+        summary_warning_value.setWordWrap(True)
+
+        summary_form.addRow("Модель AI", summary_model_combo)
+        summary_form.addRow("Загрузка AI", summary_download_widget)
+        summary_form.addRow("Железо AI", summary_device_combo)
+        summary_form.addRow("Локальный GGUF", summary_gguf_widget)
+        summary_form.addRow("Оценка", summary_backend_value)
+        summary_form.addRow("Память", summary_memory_value)
+        summary_form.addRow("", summary_warning_value)
+        summary_models_layout.addLayout(summary_form)
+
+        summary_hint_text = (
+            "Основной путь: встроенный GGUF или скачанный вручную `.gguf` в поле "
+            "`Локальный GGUF`. Встроенная загрузка использует Xet и автоматически "
+            "переходит на возобновляемый HTTP Range при сетевых проблемах."
+        )
+        if ollama_available:
+            summary_hint_text += " Ollama обнаружен, поэтому доступна кнопка `Скачать через Ollama`."
+        summary_hint = QLabel(summary_hint_text)
+        summary_hint.setObjectName("settingsHint")
+        summary_hint.setWordWrap(True)
+        summary_models_layout.addWidget(summary_hint)
+
+        api_profiles = {
+            provider: profile.normalized()
+            for provider, profile in (
+                self.summary_settings.api_profiles or {}
+            ).items()
+        }
+        for provider_spec in summary_api_provider_specs():
+            api_profiles.setdefault(
+                provider_spec.provider_id,
+                SummaryApiProfile(provider=provider_spec.provider_id).normalized(),
+            )
+        active_api_provider = {"id": self.summary_settings.api_provider}
+        api_form = QFormLayout()
+        api_form.setLabelAlignment(Qt.AlignLeft)
+        api_form.setFormAlignment(Qt.AlignTop)
+        api_form.setHorizontalSpacing(18)
+        api_form.setVerticalSpacing(12)
+        api_provider_combo = QComboBox()
+        for provider_spec in summary_api_provider_specs():
+            api_provider_combo.addItem(provider_spec.label, provider_spec.provider_id)
+        api_provider_index = api_provider_combo.findData(self.summary_settings.api_provider)
+        api_provider_combo.setCurrentIndex(max(0, api_provider_index))
+        api_model_edit = QLineEdit()
+        api_base_url_edit = QLineEdit()
+        api_key_edit = QLineEdit()
+        api_key_edit.setEchoMode(QLineEdit.Password)
+        api_key_edit.setPlaceholderText("sk-...")
+        api_context_spin = QSpinBox()
+        api_context_spin.setRange(8_000, 240_000)
+        api_context_spin.setSingleStep(4_000)
+        api_test_button = QPushButton("Проверить API")
+        api_privacy_hint = QLabel(
+            "API backend отправляет текст выбранного диалога внешнему провайдеру. "
+            "Ключ хранится локально в settings.json."
+        )
+        api_privacy_hint.setObjectName("settingsHint")
+        api_privacy_hint.setWordWrap(True)
+        api_warning_value = QLabel("")
+        api_warning_value.setObjectName("settingsWarning")
+        api_warning_value.setWordWrap(True)
+        api_form.addRow("Provider", api_provider_combo)
+        api_form.addRow("Model", api_model_edit)
+        api_form.addRow("Base URL", api_base_url_edit)
+        api_form.addRow("API key", api_key_edit)
+        api_form.addRow("Context budget", api_context_spin)
+        api_form.addRow("", api_test_button)
+        api_form.addRow("", api_warning_value)
+        summary_api_layout.addLayout(api_form)
+        summary_api_layout.addWidget(api_privacy_hint)
+
         buttons = QDialogButtonBox(QDialogButtonBox.Apply | QDialogButtonBox.Cancel)
         apply_button = buttons.button(QDialogButtonBox.Apply)
         apply_button.setText("Применить")
         buttons.button(QDialogButtonBox.Cancel).setText("Отмена")
-        layout.addWidget(buttons)
+        root_layout.addWidget(buttons)
 
         def selected_device_choice():
             choice_id = device_combo.currentData()
             return choices_by_id.get(str(choice_id))
+
+        def selected_summary_device_choice():
+            choice_id = summary_device_combo.currentData()
+            return choices_by_id.get(str(choice_id))
+
+        def selected_summary_spec_for_actions():
+            choice = selected_summary_device_choice()
+            device_mode = choice.device_mode if choice is not None else DEVICE_AUTO
+            device_index = choice.device_index if choice is not None else None
+            model_name = str(summary_model_combo.currentData())
+            if summary_model_is_selected(model_name):
+                return summary_model_by_name(model_name), False
+            return recommend_summary_model(device_mode, device_index).spec, True
 
         def selected_runtime() -> WhisperRuntime:
             choice = selected_device_choice()
@@ -1938,7 +2696,7 @@ class MainWindow(QMainWindow):
             runtime_value.setText(runtime.label)
             runtime_value.setToolTip(runtime.reason)
             recommendation_value.setText(
-                f"рекомендуется {recommended} · будет использовано {effective}"
+                f"рекомендуется {recommended} · целевой максимум {effective} · adaptive 1→{effective}"
             )
             memory_value.setText(
                 f"примерно {self._format_size_mb(transcription_model_memory_mb(model) * chosen)} RAM "
@@ -1947,16 +2705,231 @@ class MainWindow(QMainWindow):
             if chosen > recommended:
                 warning_value.setText(
                     "Вы выбрали больше процессов, чем рекомендует RAM guard. "
-                    f"Обычный запуск будет ограничен до {effective}; "
-                    "при небезопасном режиме возможен OOM."
+                    "Импорт начнёт с 1 worker и будет повышать лимит постепенно. "
+                    "При OOM приложение откатится к последнему стабильному лимиту."
                 )
             else:
                 warning_value.setText("")
+            self._localize_widget_tree(dialog)
+
+        def refresh_summary_preview() -> None:
+            if summary_tabs.currentIndex() == 1:
+                profile = api_profile_from_controls()
+                provider = summary_api_provider_by_id(profile.provider)
+                summary_backend_value.setText(
+                    f"API · {provider.label} · {profile.model}"
+                )
+                summary_memory_value.setText(
+                    f"context budget: {profile.context_budget_chars} символов"
+                )
+                if not profile.api_key:
+                    summary_warning_value.setText("Для API-саммери нужен API key.")
+                else:
+                    summary_warning_value.setText("")
+                self._localize_widget_tree(dialog)
+                return
+            choice = selected_summary_device_choice()
+            device_mode = choice.device_mode if choice is not None else DEVICE_AUTO
+            device_index = choice.device_index if choice is not None else None
+            effective_backend = SUMMARY_BACKEND_BUILTIN_GGUF
+            model_name = str(summary_model_combo.currentData())
+            recommendation = None
+            if summary_model_is_selected(model_name):
+                spec = summary_model_by_name(model_name)
+            else:
+                recommendation = recommend_summary_model(device_mode, device_index)
+                spec = recommendation.spec
+            estimate = estimate_summary_hardware(
+                spec.name,
+                device_mode,
+                device_index,
+                stt_runtime_label=selected_runtime().label,
+            )
+            backend_label = self._summary_backend_label(effective_backend)
+            if recommendation is None:
+                summary_backend_value.setText(f"{backend_label} · {estimate.label}")
+            else:
+                summary_backend_value.setText(
+                    f"{backend_label} · {estimate.label} · будет выбрана {spec.label}"
+                )
+            summary_memory_value.setText(
+                f"примерно {self._format_size_mb(spec.estimated_memory_mb)} RAM/VRAM"
+            )
+            if recommendation is not None:
+                summary_warning_value.setText(
+                    f"Авто-подбор: {recommendation.reason}."
+                    + (f"\n{estimate.warning}" if estimate.warning else "")
+                )
+            else:
+                summary_warning_value.setText(estimate.warning or "")
+            local_path = summary_gguf_path_edit.text().strip()
+            if local_path:
+                extra = ""
+                if Path(local_path).suffix.lower() != ".gguf":
+                    extra = "Локальный файл должен иметь расширение .gguf."
+                elif effective_backend == SUMMARY_BACKEND_OLLAMA:
+                    extra = "Локальный GGUF используется только со встроенным backend, не с Ollama."
+                else:
+                    extra = "Будет использован внешний GGUF без копирования в приложение."
+                current_warning = summary_warning_value.text().strip()
+                summary_warning_value.setText(
+                    f"{current_warning}\n{extra}".strip()
+                )
+            self._localize_widget_tree(dialog)
+
+        def choose_summary_gguf() -> None:
+            selected_path, _ = QFileDialog.getOpenFileName(
+                dialog,
+                self._t("Выбрать GGUF-модель"),
+                summary_gguf_path_edit.text().strip() or "",
+                "GGUF models (*.gguf *.GGUF)",
+            )
+            if selected_path:
+                summary_gguf_path_edit.setText(selected_path)
+                refresh_summary_preview()
+
+        def clear_summary_gguf() -> None:
+            summary_gguf_path_edit.clear()
+            refresh_summary_preview()
+
+        def save_current_api_profile() -> None:
+            provider = summary_api_provider_by_id(active_api_provider["id"]).provider_id
+            api_profiles[provider] = SummaryApiProfile(
+                provider=provider,
+                base_url=api_base_url_edit.text(),
+                model=api_model_edit.text(),
+                api_key=api_key_edit.text(),
+                context_budget_chars=api_context_spin.value(),
+            ).normalized()
+
+        def load_api_profile(provider_id: str) -> None:
+            provider = summary_api_provider_by_id(provider_id).provider_id
+            profile = api_profiles[provider].normalized()
+            active_api_provider["id"] = provider
+            api_model_edit.setText(profile.model)
+            api_base_url_edit.setText(profile.base_url)
+            api_key_edit.setText(profile.api_key)
+            api_context_spin.setValue(profile.context_budget_chars)
+            api_test_button.setEnabled(bool(profile.api_key.strip()))
+            api_warning_value.setText("")
+
+        def api_profile_from_controls() -> SummaryApiProfile:
+            provider = summary_api_provider_by_id(active_api_provider["id"]).provider_id
+            return SummaryApiProfile(
+                provider=provider,
+                base_url=api_base_url_edit.text(),
+                model=api_model_edit.text(),
+                api_key=api_key_edit.text(),
+                context_budget_chars=api_context_spin.value(),
+            ).normalized()
+
+        def open_summary_model_url() -> None:
+            spec, _ = selected_summary_spec_for_actions()
+            QDesktopServices.openUrl(QUrl(summary_model_manual_download_url(spec.name)))
+
+        def copy_summary_model_url() -> None:
+            spec, _ = selected_summary_spec_for_actions()
+            url = summary_model_manual_download_url(spec.name)
+            QApplication.clipboard().setText(url)
+            summary_warning_value.setText(self._t(f"Ссылка скопирована:\n{url}"))
+
+        def on_api_provider_changed() -> None:
+            save_current_api_profile()
+            provider = str(api_provider_combo.currentData())
+            load_api_profile(provider)
+            refresh_summary_preview()
+
+        def refresh_api_test_button() -> None:
+            api_test_button.setEnabled(bool(api_key_edit.text().strip()))
+            refresh_summary_preview()
+
+        def test_summary_api() -> None:
+            save_current_api_profile()
+            profile = api_profile_from_controls()
+            if not profile.api_key:
+                api_warning_value.setText(self._t("Укажите API key."))
+                return
+            try:
+                result = OpenAICompatibleSummaryService(profile, timeout=20).test_connection()
+            except Exception as exc:
+                api_warning_value.setText(self._t(f"API ошибка: {exc}"))
+                return
+            api_warning_value.setText(self._t(f"API отвечает: {result[:120]}"))
+
+        def download_summary_with_ollama() -> None:
+            if self._is_busy():
+                self._show_info("Остановите текущую операцию перед загрузкой AI-модели.")
+                return
+            if not ollama_available:
+                self._show_warning("Ollama не найден на компьютере.")
+                return
+            summary_choice = selected_summary_device_choice()
+            if summary_choice is None or not summary_choice.enabled:
+                self._show_warning("Выбранное AI-устройство не поддерживается.")
+                return
+            spec, was_auto = selected_summary_spec_for_actions()
+            tag = summary_model_ollama_tag(spec.name)
+            download_method = (
+                f"Будет запущена команда:\nollama pull {tag}"
+                if ollama_cli_available
+                else f"Будет выполнена загрузка через Ollama REST API:\n{tag}"
+            )
+            auto_text = (
+                "Модель AI не выбрана, поэтому будет использована рекомендация.\n\n"
+                if was_auto
+                else ""
+            )
+            if not self._confirm(
+                f"{auto_text}"
+                f"{download_method}\n\n"
+                "После загрузки backend саммери будет переключён на Ollama. "
+                "Для генерации саммери сервис Ollama должен отвечать."
+            ):
+                return
+            summary_settings = SummarySettings(
+                backend=SUMMARY_BACKEND_OLLAMA,
+                model_name=spec.name,
+                device_mode=summary_choice.device_mode,
+                device_index=summary_choice.device_index,
+                local_gguf_path=None,
+            ).normalized()
+            self._apply_summary_settings(summary_settings)
+            dialog.accept()
+            QTimer.singleShot(
+                0,
+                lambda model=spec.name: self._begin_summary_model_pull(
+                    model,
+                    force_ollama_cli=ollama_cli_available,
+                ),
+            )
 
         model_combo.currentTextChanged.connect(lambda *_: refresh_preview(True))
         device_combo.currentIndexChanged.connect(lambda *_: refresh_preview(True))
         workers_spin.valueChanged.connect(lambda *_: refresh_preview(False))
+        model_combo.currentTextChanged.connect(lambda *_: refresh_summary_preview())
+        device_combo.currentIndexChanged.connect(lambda *_: refresh_summary_preview())
+        summary_model_combo.currentIndexChanged.connect(
+            lambda *_: refresh_summary_preview()
+        )
+        summary_tabs.currentChanged.connect(lambda *_: refresh_summary_preview())
+        summary_device_combo.currentIndexChanged.connect(
+            lambda *_: refresh_summary_preview()
+        )
+        summary_gguf_path_edit.textChanged.connect(lambda *_: refresh_summary_preview())
+        api_provider_combo.currentIndexChanged.connect(lambda *_: on_api_provider_changed())
+        api_model_edit.textChanged.connect(lambda *_: refresh_summary_preview())
+        api_base_url_edit.textChanged.connect(lambda *_: refresh_summary_preview())
+        api_key_edit.textChanged.connect(lambda *_: refresh_api_test_button())
+        api_context_spin.valueChanged.connect(lambda *_: refresh_summary_preview())
+        api_test_button.clicked.connect(test_summary_api)
+        choose_summary_gguf_button.clicked.connect(choose_summary_gguf)
+        clear_summary_gguf_button.clicked.connect(clear_summary_gguf)
+        summary_open_model_button.clicked.connect(open_summary_model_url)
+        summary_copy_model_url_button.clicked.connect(copy_summary_model_url)
+        summary_ollama_download_button.clicked.connect(download_summary_with_ollama)
+        load_api_profile(active_api_provider["id"])
         refresh_preview(False)
+        refresh_summary_preview()
 
         def apply_settings() -> None:
             if self._is_busy():
@@ -1965,6 +2938,10 @@ class MainWindow(QMainWindow):
             choice = selected_device_choice()
             if choice is None or not choice.enabled:
                 self._show_warning("Выбранное устройство не поддерживается.")
+                return
+            summary_choice = selected_summary_device_choice()
+            if summary_choice is None or not summary_choice.enabled:
+                self._show_warning("Выбранное AI-устройство не поддерживается.")
                 return
             runtime = selected_runtime()
             model = model_combo.currentText()
@@ -1975,17 +2952,88 @@ class MainWindow(QMainWindow):
                 "Применить настройки?"
             ):
                 return
+            save_current_api_profile()
+            summary_backend = (
+                SUMMARY_BACKEND_API
+                if summary_tabs.currentIndex() == 1
+                else SUMMARY_BACKEND_BUILTIN_GGUF
+            )
+            selected_summary_model_name = str(summary_model_combo.currentData())
+            if summary_backend != SUMMARY_BACKEND_API and summary_model_is_selected(
+                selected_summary_model_name
+            ):
+                summary_spec = summary_model_by_name(selected_summary_model_name)
+                summary_estimate = estimate_summary_hardware(
+                    summary_spec.name,
+                    summary_choice.device_mode,
+                    summary_choice.device_index,
+                    stt_runtime_label=runtime.label,
+                )
+                if summary_estimate.warning and not self._confirm(
+                    "Выбранная AI-модель может быть тяжёлой для текущего железа.\n\n"
+                    f"{summary_estimate.warning}\n\n"
+                    "Применить настройки?"
+                ):
+                    return
+            else:
+                summary_spec = None
+            summary_local_gguf_path = summary_gguf_path_edit.text().strip() or None
+            if summary_backend != SUMMARY_BACKEND_API and summary_local_gguf_path:
+                gguf_path = Path(summary_local_gguf_path).expanduser()
+                if gguf_path.suffix.lower() != ".gguf":
+                    self._show_warning("Выбранный AI-файл должен иметь расширение .gguf.")
+                    return
+                if not gguf_path.is_file():
+                    self._show_warning(
+                        "Выбранный локальный GGUF-файл не найден.\n"
+                        "Выберите существующий файл или сбросьте поле."
+                    )
+                    return
             settings = TranscriptionSettings(
                 model_size=model,
                 device_mode=choice.device_mode,
                 device_index=choice.device_index,
                 worker_limit=workers_spin.value(),
             ).normalized()
+            download_settings = ModelDownloadSettings(
+                route_mode=str(download_route_combo.currentData()),
+                profile=str(download_profile_combo.currentData()),
+            ).normalized()
+            summary_settings = SummarySettings(
+                backend=summary_backend,
+                model_name=(
+                    summary_spec.name
+                    if summary_spec is not None
+                    else SUMMARY_MODEL_AUTO
+                ),
+                device_mode=summary_choice.device_mode,
+                device_index=summary_choice.device_index,
+                local_gguf_path=summary_local_gguf_path,
+                api_provider=summary_api_provider_by_id(
+                    active_api_provider["id"]
+                ).provider_id,
+                api_profiles=api_profiles,
+            ).normalized()
+            ui_settings = replace(
+                self.ui_settings,
+                theme_mode=str(interface_theme_combo.currentData()),
+                language_mode=str(interface_language_combo.currentData()),
+            ).normalized()
+            language_changed = (
+                ui_settings.language_mode != self.ui_settings.language_mode
+            )
             old_key = self._model_key(
                 self.transcription_settings.model_size,
                 self._whisper_runtime,
             )
+            old_summary_model = self.summary_settings.model_name
+            self.model_download_settings = download_settings
+            save_model_download_settings(download_settings)
+            self.ui_settings = ui_settings
+            save_ui_settings(ui_settings)
+            self._apply_theme()
             self._apply_transcription_settings(settings)
+            self._apply_summary_settings(summary_settings)
             runtime = self._runtime_for_model(settings.model_size)
             new_key = self._model_key(settings.model_size, runtime)
             preload_now = (
@@ -1997,17 +3045,43 @@ class MainWindow(QMainWindow):
                     "предварительной подготовки модели",
                 )
             )
+            preload_summary_now = (
+                summary_backend != SUMMARY_BACKEND_API
+                and
+                summary_spec is not None
+                and
+                summary_settings.model_name != old_summary_model
+                and not summary_settings.local_gguf_path
+                and self._confirm_summary_model_load(summary_settings.model_name)
+            )
             dialog.accept()
             if preload_now:
+                if preload_summary_now:
+                    self._pending_summary_model_pull = summary_settings.model_name
                 QTimer.singleShot(
                     0,
                     lambda model=settings.model_size, runtime=runtime, key=new_key: (
                         self._begin_model_load(model, runtime, key)
                     ),
                 )
+            elif preload_summary_now:
+                QTimer.singleShot(
+                    0,
+                    lambda model=summary_settings.model_name: self._begin_summary_model_pull(
+                        model
+                    ),
+                )
+            if language_changed:
+                QTimer.singleShot(
+                    0,
+                    lambda: self._show_info(
+                        "Язык интерфейса изменится после перезапуска Pretty Listener."
+                    ),
+                )
 
         buttons.rejected.connect(dialog.reject)
         apply_button.clicked.connect(apply_settings)
+        self._localize_widget_tree(dialog)
         dialog.exec()
 
     def _load_export_settings_to_controls(self) -> None:
@@ -2054,9 +3128,13 @@ class MainWindow(QMainWindow):
     def _refresh_export_controls(self, idle: bool, has_dialog: bool) -> None:
         active_dialog = self._active_dialog_summary()
         if active_dialog is None:
-            self.export_dialog_label.setText("Выберите диалог для экспорта")
+            self.export_dialog_label.setText(
+                self._t("Выберите диалог для экспорта")
+            )
         else:
-            self.export_dialog_label.setText(f"Диалог: {active_dialog.title}")
+            self.export_dialog_label.setText(
+                self._t(f"Диалог: {active_dialog.title}")
+            )
         has_formats = bool(self._selected_export_formats())
         self.export_save_button.setEnabled(idle and has_dialog and has_formats)
         self.export_time_combo.setEnabled(idle)
@@ -2064,9 +3142,380 @@ class MainWindow(QMainWindow):
         for checkbox in self.export_format_checkboxes.values():
             checkbox.setEnabled(idle)
 
+    def _refresh_summary_controls(self, idle: bool, has_dialog: bool) -> None:
+        if not hasattr(self, "prepare_summary_button"):
+            return
+        self.prepare_summary_button.setEnabled(idle and has_dialog)
+        self.summary_version_combo.setEnabled(has_dialog and not self._summary_running)
+
+    def _load_summary_versions(self, select_summary_id: int | None = None) -> None:
+        if not hasattr(self, "summary_version_combo"):
+            return
+        self.summary_version_combo.blockSignals(True)
+        self.summary_version_combo.clear()
+        if self._active_dialog_id is None:
+            self.summary_text.clear()
+            self.summary_version_combo.addItem(
+                self._t("Нет выбранного диалога"),
+                None,
+            )
+            self.summary_version_combo.blockSignals(False)
+            self._refresh_transport_state()
+            return
+        summaries = self.repository.list_dialog_summaries(self._active_dialog_id)
+        if not summaries:
+            self.summary_text.clear()
+            self.summary_version_combo.addItem(
+                self._t("Саммери ещё не подготовлено"),
+                None,
+            )
+            self.summary_version_combo.blockSignals(False)
+            self._refresh_transport_state()
+            return
+        selected_index = 0
+        for index, summary in enumerate(summaries):
+            label = (
+                f"{datetime.fromtimestamp(summary.completed_at).strftime('%d.%m %H:%M')} "
+                f"· {summary.model_label} · {summary.source_utterance_count} фраз"
+            )
+            self.summary_version_combo.addItem(self._t(label), summary.id)
+            if summary.id == select_summary_id:
+                selected_index = index
+        self.summary_version_combo.setCurrentIndex(selected_index)
+        self.summary_version_combo.blockSignals(False)
+        self._show_selected_summary_version()
+        self._refresh_transport_state()
+
+    @Slot()
+    def _summary_version_changed(self) -> None:
+        self._show_selected_summary_version()
+
+    def _show_selected_summary_version(self) -> None:
+        if self._active_dialog_id is None:
+            self.summary_text.clear()
+            return
+        summary_id = self.summary_version_combo.currentData()
+        for summary in self.repository.list_dialog_summaries(self._active_dialog_id):
+            if summary.id == summary_id:
+                self.summary_text.setPlainText(summary.summary_text)
+                return
+        latest = self.repository.get_latest_dialog_summary(self._active_dialog_id)
+        self.summary_text.setPlainText("" if latest is None else latest.summary_text)
+
+    @Slot()
+    def _prepare_dialog_summary(self) -> None:
+        if self._is_busy():
+            self._show_info("Остановите текущую операцию перед подготовкой саммери.")
+            return
+        dialog = self._active_dialog_summary()
+        if dialog is None:
+            self._show_info("Выберите диалог для саммери.")
+            return
+        utterances = self.repository.list_utterances(dialog.id)
+        if not utterances:
+            self._show_info("В выбранном диалоге пока нет фраз.")
+            return
+        spec = self._summary_model_for_prepare()
+        if spec is None:
+            return
+        if self._effective_summary_backend() != SUMMARY_BACKEND_API:
+            estimate = estimate_summary_hardware(
+                spec.name,
+                self.summary_settings.device_mode,
+                self.summary_settings.device_index,
+                stt_runtime_label=self._whisper_runtime.label,
+            )
+            if estimate.warning and not self._confirm(
+                "Выбранная AI-модель может быть тяжёлой для текущего железа.\n\n"
+                f"{estimate.warning}\n\n"
+                "Запустить подготовку саммери?"
+            ):
+                return
+        hf_fallback_hint = (
+            "При желании модель можно скачать самостоятельно и выбрать в поле `Локальный GGUF`."
+        )
+        if ollama_is_available():
+            hf_fallback_hint = (
+                "Также можно скачать модель самостоятельно и выбрать её в поле "
+                "`Локальный GGUF`, либо нажать `Скачать через Ollama` в настройках."
+            )
+        if self._summary_hf_download_needed(spec.name) and not self._confirm(
+            "Для встроенного GGUF backend модель нужно скачать через Hugging Face.\n\n"
+            "Загрузка использует быстрый Xet и при зависании продолжится через "
+            "возобновляемый HTTP Range. Остановка сохранит уже скачанные блоки.\n\n"
+            f"{hf_fallback_hint}\n\n"
+            "Продолжить загрузку через Hugging Face?"
+        ):
+            return
+        self._summary_running = True
+        self._summary_started_at = time.monotonic()
+        self._summary_created_at = time.time()
+        self._summary_source_count = len(utterances)
+        job_id = uuid.uuid4().hex
+        self._summary_job_id = job_id
+        self._summary_future = None
+        self.summary_progress.setRange(0, 100)
+        self.summary_progress.setValue(0)
+        self.summary_progress.setFormat(self._t("Саммери: подготовка"))
+        self.summary_text.setPlainText(self._t("Готовлю саммери..."))
+        self._set_status(f"Саммери: {spec.label}")
+        self._refresh_transport_state()
+        options = self._summary_generation_options()
+
+        def run_summary() -> str:
+            def emit_progress(progress: SummaryProgress) -> None:
+                self.signals.summary_progress.emit((job_id, progress))
+
+            return self.summary_service.prepare_summary(
+                utterances,
+                spec.name,
+                progress=emit_progress,
+                options=options,
+            )
+
+        future = self._summary_executor.submit(run_summary)
+        self._summary_future = future
+        future.add_done_callback(
+            lambda done, job_id=job_id, dialog_id=dialog.id, model=spec: self._on_summary_future_done(
+                done,
+                job_id,
+                dialog_id,
+                model.name,
+                model.label,
+                len(utterances),
+                self._summary_created_at or time.time(),
+            )
+        )
+
+    def _summary_model_for_prepare(self):
+        if self._effective_summary_backend() == SUMMARY_BACKEND_API:
+            profile = self.summary_settings.active_api_profile()
+            if not profile.api_key:
+                provider = summary_api_provider_by_id(profile.provider)
+                self._show_warning(f"Укажите API key для {provider.label} в настройках.")
+                return None
+            return summary_api_model_spec(profile)
+        if summary_model_is_selected(self.summary_settings.model_name):
+            return summary_model_by_name(self.summary_settings.model_name)
+        recommendation = recommend_summary_model(
+            self.summary_settings.device_mode,
+            self.summary_settings.device_index,
+        )
+        spec = recommendation.spec
+        backend_label = self._summary_backend_label(self._effective_summary_backend())
+        source_hint = (
+            f"Будет использован выбранный локальный GGUF:\n{self.summary_settings.local_gguf_path}"
+            if self.summary_settings.local_gguf_path
+            else (
+                "Для подготовки саммери нужно скачать эту модель через выбранный backend, "
+                "если её ещё нет локально."
+            )
+        )
+        if not self._confirm(
+            "Модель для саммери не выбрана.\n\n"
+            f"По текущему железу приложение рекомендует: {spec.label} ({spec.parameters}).\n"
+            f"Железо: {recommendation.hardware_label}.\n"
+            f"Backend: {backend_label}.\n"
+            f"Причина: {recommendation.reason}.\n\n"
+            f"{source_hint}\n\n"
+            "Начать подготовку саммери?"
+        ):
+            return None
+        self.summary_settings = replace(
+            self.summary_settings,
+            model_name=spec.name,
+        ).normalized()
+        save_summary_settings(self.summary_settings)
+        self._refresh_settings_summary()
+        return spec
+
+    def _summary_generation_options(self) -> dict[str, object]:
+        options: dict[str, object] = {
+            "temperature": 0.1,
+            "top_p": 0.8,
+            "repeat_penalty": 1.18,
+            "top_k": 40,
+            "stop": ["<|im_end|>", "<|endoftext|>"],
+            "max_tokens": 1400,
+        }
+        if self._effective_summary_backend() == SUMMARY_BACKEND_OLLAMA:
+            options.update(ollama_options_for_device(self.summary_settings.device_mode))
+        return options
+
+    def _on_summary_future_done(
+        self,
+        future: concurrent.futures.Future[str],
+        job_id: str,
+        dialog_id: int,
+        model_name: str,
+        model_label: str,
+        source_count: int,
+        created_at: float,
+    ) -> None:
+        try:
+            summary_text = future.result()
+        except Exception as exc:
+            logger.exception("dialog summary failed dialog_id=%s", dialog_id)
+            self.signals.summary_failed.emit((job_id, str(exc)))
+            return
+        self.signals.summary_ready.emit(
+            (
+                job_id,
+                dialog_id,
+                model_name,
+                model_label,
+                summary_text,
+                source_count,
+                created_at,
+                time.time(),
+            )
+        )
+
+    @Slot(object)
+    def _on_summary_progress(self, payload: object) -> None:
+        if (
+            isinstance(payload, tuple)
+            and len(payload) == 2
+            and isinstance(payload[1], SummaryProgress)
+        ):
+            job_id, progress = payload
+            if job_id != self._summary_job_id:
+                return
+        elif isinstance(payload, SummaryProgress):
+            progress = payload
+        else:
+            return
+        if not (self._summary_running or self._summary_model_loading):
+            return
+        if progress.percent is None:
+            if self._summary_running:
+                self.summary_progress.setRange(0, 100)
+            else:
+                self.summary_progress.setRange(0, 0)
+            self.summary_progress.setFormat(
+                self._t(f"Саммери: {progress.stage}")
+            )
+        else:
+            self.summary_progress.setRange(0, 100)
+            self.summary_progress.setValue(progress.progress_percent)
+            self.summary_progress.setFormat(
+                self._t(f"Саммери: {progress.stage} · {progress.progress_percent}%")
+            )
+        detail = f" · {progress.detail}" if progress.detail else ""
+        self._set_status(f"Саммери: {progress.stage}{detail}")
+
+    @Slot(object)
+    def _on_summary_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
+        (
+            job_id,
+            dialog_id,
+            model_name,
+            model_label,
+            summary_text,
+            source_count,
+            created_at,
+            completed_at,
+        ) = payload
+        if job_id in self._stopped_summary_job_ids or job_id != self._summary_job_id:
+            return
+        try:
+            summary = self.repository.insert_dialog_summary(
+                dialog_id=dialog_id,
+                model_name=model_name,
+                model_label=model_label,
+                prompt_version=SUMMARY_PROMPT_VERSION,
+                summary_text=summary_text,
+                source_utterance_count=source_count,
+                created_at=created_at,
+                completed_at=completed_at,
+            )
+        except Exception as exc:
+            logger.exception("failed to save dialog summary dialog_id=%s", dialog_id)
+            self._finish_summary_ui()
+            self._show_warning(f"Не удалось сохранить саммери:\n{exc}")
+            return
+        self._finish_summary_ui(done=True)
+        self._set_status("Саммери готово")
+        if dialog_id == self._active_dialog_id:
+            self._load_summary_versions(select_summary_id=summary.id)
+            self.tabs.setCurrentIndex(3)
+
+    @Slot(object)
+    def _on_summary_failed(self, payload: object) -> None:
+        if isinstance(payload, tuple) and len(payload) == 2:
+            job_id, raw_message = payload
+            if job_id in self._stopped_summary_job_ids or job_id != self._summary_job_id:
+                return
+            message = str(raw_message)
+        else:
+            message = str(payload)
+        self._finish_summary_ui()
+        self._show_selected_summary_version()
+        self._set_status("Ошибка саммери")
+        if self.summary_settings.backend == SUMMARY_BACKEND_OLLAMA and "Ollama не отвечает" in message:
+            self._apply_summary_settings(
+                replace(self.summary_settings, backend=SUMMARY_BACKEND_BUILTIN_GGUF)
+            )
+            self._show_warning(
+                "Ollama не отвечает. Приложение переключилось на встроенный GGUF backend.\n"
+                "Повторите подготовку саммери."
+            )
+            return
+        self._show_warning(f"Не удалось подготовить саммери:\n{message}")
+
+    def _request_stop_summary(self) -> None:
+        if not self._summary_running:
+            return
+        job_id = self._summary_job_id
+        if job_id:
+            self._stopped_summary_job_ids.add(job_id)
+            if len(self._stopped_summary_job_ids) > 50:
+                self._stopped_summary_job_ids = set(
+                    list(self._stopped_summary_job_ids)[-25:]
+                )
+        future = self._summary_future
+        if future is not None:
+            future.cancel()
+        self._set_status("Останавливаю саммери...")
+        try:
+            close = getattr(self.summary_service.backend, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            logger.exception("failed to stop summary backend")
+        try:
+            self._summary_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            logger.exception("failed to shutdown summary executor")
+        self._summary_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.summary_service = DialogSummaryService(self._new_summary_backend())
+        self._finish_summary_ui()
+        self.summary_text.setPlainText(self._t("Саммери остановлено."))
+        self._set_status("Саммери остановлено")
+
+    def _finish_summary_ui(self, done: bool = False) -> None:
+        self._summary_running = False
+        self._summary_model_loading = False
+        self._summary_started_at = None
+        self._summary_created_at = None
+        self._summary_source_count = 0
+        self._summary_job_id = None
+        self._summary_future = None
+        self._summary_model_future = None
+        self.summary_progress.setRange(0, 100)
+        self.summary_progress.setValue(100 if done else 0)
+        self.summary_progress.setFormat(
+            self._t("Саммери: готово" if done else "Саммери: idle")
+        )
+        self._refresh_transport_state()
+
     @Slot()
     def _export_active_dialog(self) -> None:
-        if self._is_busy():
+        if self._ui_state() not in {
+            "idle",
+            "model_downloading",
+            "summary_model_loading",
+        }:
             self._show_info("Остановите текущую операцию перед экспортом диалога.")
             return
         settings = self._export_settings_from_controls()
@@ -2079,7 +3528,11 @@ class MainWindow(QMainWindow):
         if dialog is None:
             self._show_info("Выберите диалог для экспорта.")
             return
-        selected_dir = QFileDialog.getExistingDirectory(self, "Куда сохранить чат", "")
+        selected_dir = QFileDialog.getExistingDirectory(
+            self,
+            self._t("Куда сохранить чат"),
+            "",
+        )
         if not selected_dir:
             return
         try:
@@ -2152,6 +3605,22 @@ class MainWindow(QMainWindow):
         labels = dict(MainWindow._export_format_choices())
         return labels.get(export_format, export_format)
 
+    @staticmethod
+    def _summary_backend_choices() -> list[tuple[str, str]]:
+        choices = [
+            (SUMMARY_BACKEND_BUILTIN_GGUF, "Встроенный GGUF / внешний файл"),
+            (SUMMARY_BACKEND_API, "API"),
+            (SUMMARY_BACKEND_AUTO, "Авто (встроенный GGUF)"),
+        ]
+        if ollama_is_available():
+            choices.append((SUMMARY_BACKEND_OLLAMA, "Ollama"))
+        return choices
+
+    @staticmethod
+    def _summary_backend_label(backend: str) -> str:
+        labels = dict(MainWindow._summary_backend_choices())
+        return labels.get(backend, backend)
+
     def _settings_device_id(self, settings: TranscriptionSettings) -> str:
         if settings.device_mode == DEVICE_CPU:
             return "cpu"
@@ -2208,6 +3677,9 @@ class MainWindow(QMainWindow):
             self._whisper_runtime,
         )
         self.transcription_settings = settings
+        if settings.model_size != self._whisper_model_path_model:
+            self._whisper_model_path = None
+            self._whisper_model_path_model = None
         save_transcription_settings(settings)
         self.model_combo.blockSignals(True)
         self.model_combo.setCurrentText(settings.model_size)
@@ -2217,8 +3689,8 @@ class MainWindow(QMainWindow):
         new_key = self._model_key(settings.model_size, self._whisper_runtime)
         if new_key != old_key:
             self._preloaded_model_keys.clear()
-        self.transcription.stop(wait=False)
-        self.media_import.stop(wait=False)
+        self._stop_worker_service(self.transcription, force=True)
+        self._stop_worker_service(self.media_import, force=True)
         self.transcription = self._new_transcription_service(settings.model_size)
         self.media_import = self._new_media_import_service(settings.model_size)
         self._refresh_settings_summary()
@@ -2231,10 +3703,34 @@ class MainWindow(QMainWindow):
             self.processing_progress.setRange(0, 100)
             self.processing_progress.setValue(0)
             self.processing_progress.setFormat(
-                f"Модель {settings.model_size}: ещё не загружалась"
+                self._t(f"Модель {settings.model_size}: ещё не загружалась")
             )
         else:
             self._set_status("Настройки применены")
+
+    def _apply_summary_settings(self, settings: SummarySettings) -> None:
+        if self._is_busy():
+            self._show_info("Настройки можно применять только когда приложение idle.")
+            return
+        normalized = settings.normalized()
+        if (
+            resolve_summary_backend(normalized.backend) == SUMMARY_BACKEND_OLLAMA
+            and not ollama_service_available()
+        ):
+            normalized = replace(
+                normalized,
+                backend=SUMMARY_BACKEND_BUILTIN_GGUF,
+            ).normalized()
+        self.summary_settings = normalized
+        save_summary_settings(self.summary_settings)
+        try:
+            close = getattr(self.summary_service.backend, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            logger.exception("failed to close previous summary backend")
+        self.summary_service = DialogSummaryService(self._new_summary_backend())
+        self._refresh_settings_summary()
 
     def _refresh_settings_summary(self) -> None:
         if not hasattr(self, "settings_summary_label"):
@@ -2242,29 +3738,68 @@ class MainWindow(QMainWindow):
         model = self.transcription_settings.model_size
         runtime = self._runtime_for_model(model)
         workers = self._effective_worker_count(model, runtime)
+        effective_summary_backend = self._effective_summary_backend()
+        if effective_summary_backend == SUMMARY_BACKEND_API:
+            summary_label = self.summary_settings.active_api_profile().display_label
+        elif summary_model_is_selected(self.summary_settings.model_name):
+            summary_label = summary_model_by_name(self.summary_settings.model_name).label
+        else:
+            recommendation = recommend_summary_model(
+                self.summary_settings.device_mode,
+                self.summary_settings.device_index,
+            )
+            summary_label = self._t(f"Авто → {recommendation.spec.label}")
+        backend_label = self._t(self._summary_backend_label(effective_summary_backend))
+        device_label = self._t(
+            self._settings_device_label(self.transcription_settings)
+        )
+        local_gguf_label = (
+            self._t(" · внешний GGUF")
+            if self.summary_settings.local_gguf_path
+            else ""
+        )
         text = (
-            f"{model} · {self._settings_device_label(self.transcription_settings)} "
-            f"· {runtime.label} · workers {workers}"
+            f"STT {model} · {device_label} "
+            f"· {runtime.label} · workers {workers} · AI {backend_label} · {summary_label}"
+            f"{local_gguf_label}"
         )
         self.settings_summary_label.setText(text)
+        local_path = (
+            f"\nLocal GGUF: {self.summary_settings.local_gguf_path}"
+            if self.summary_settings.local_gguf_path
+            else ""
+        )
         self.settings_summary_label.setToolTip(
             f"{runtime.reason}\nWorker limit: "
-            f"{self.transcription_settings.worker_limit or 'auto'}"
+            f"{self.transcription_settings.worker_limit or 'auto'}\n"
+            f"AI: {self.summary_settings.backend}/{self.summary_settings.model_name} · "
+            f"{self._settings_device_label(self.summary_settings)}"
+            f"\nDownloads: {self.model_download_settings.route_mode}/"
+            f"{self.model_download_settings.profile}"
+            f"{local_path}"
         )
         self.runtime_label.setText(runtime.label)
         self.runtime_label.setToolTip(runtime.reason)
+
+    def _effective_summary_backend(self, backend: str | None = None) -> str:
+        resolved = resolve_summary_backend(
+            backend if backend is not None else self.summary_settings.backend
+        )
+        if resolved == SUMMARY_BACKEND_OLLAMA and not ollama_service_available():
+            return SUMMARY_BACKEND_BUILTIN_GGUF
+        return resolved
 
     def _make_meter(self, label: str, object_name: str):
         meter = QProgressBar()
         meter.setObjectName(object_name)
         meter.setRange(0, 100)
         meter.setValue(0)
-        meter.setFormat(f"{label}: idle")
+        meter.setFormat(self._t(f"{label}: ожидание"))
         return meter
 
     def _refresh_activity_bars(self) -> None:
-        self._update_meter("self", self.input_meter, "Input")
-        self._update_meter("remote", self.output_meter, "Output")
+        self._update_meter("self", self.input_meter, "Вход")
+        self._update_meter("remote", self.output_meter, "Выход")
 
     def _update_meter(self, source: Source, meter, label: str) -> None:
         now = time.time()
@@ -2276,13 +3811,15 @@ class MainWindow(QMainWindow):
         ]
         if not self._listening or not updates:
             meter.setValue(0)
-            meter.setFormat(f"{label}: idle")
+            meter.setFormat(self._t(f"{label}: ожидание"))
             return
 
         if any(update.is_voice for update in updates):
             meter.setValue(0)
             confidence = max(update.speech_probability for update in updates)
-            meter.setFormat(f"{label}: voice {round(confidence * 100)}%")
+            meter.setFormat(
+                self._t(f"{label}: голос {round(confidence * 100)}%")
+            )
             return
 
         recording_updates = [update for update in updates if update.recording]
@@ -2291,13 +3828,16 @@ class MainWindow(QMainWindow):
             max_confidence = max(update.speech_probability for update in updates)
             meter.setValue(max(0, min(100, round(max_level * 100))))
             meter.setFormat(
-                f"{label}: listening {round(max_level * 100)}% / speech {round(max_confidence * 100)}%"
+                self._t(
+                    f"{label}: уровень {round(max_level * 100)}% / "
+                    f"речь {round(max_confidence * 100)}%"
+                )
             )
             return
 
         progress = max(update.progress_percent for update in recording_updates)
         meter.setValue(progress)
-        meter.setFormat(f"{label}: silence {progress}%")
+        meter.setFormat(self._t(f"{label}: тишина {progress}%"))
 
     def _load_speakers(self) -> None:
         speakers = self.repository.list_speakers()
@@ -2305,8 +3845,8 @@ class MainWindow(QMainWindow):
         for row_index, speaker in enumerate(speakers):
             values = [
                 str(speaker.id),
-                speaker.display_name,
-                speaker.canonical_display_name,
+                _localized_speaker_name(speaker.display_name, self._t),
+                _localized_speaker_name(speaker.canonical_display_name, self._t),
                 str(speaker.utterance_count),
                 str(speaker.voiceprint_count),
             ]
@@ -2323,7 +3863,7 @@ class MainWindow(QMainWindow):
             return
         title, ok = self._get_text(
             "Название диалога:",
-            text=f"Созвон {datetime.now().strftime('%d.%m %H:%M')}",
+            text=self._t(f"Созвон {datetime.now().strftime('%d.%m %H:%M')}"),
         )
         if not ok:
             return
@@ -2527,8 +4067,10 @@ class MainWindow(QMainWindow):
         self._media_current_duration_seconds = 0.0
         self._media_current_turn_total = 0
         self._media_current_turn_done = 0
+        self._cleanup_current_media_audio()
         self._runtime_for_model(self.model_combo.currentText())
         self._refresh_media_import_worker_limit(self.model_combo.currentText())
+        self._reset_media_adaptive_workers()
         self._media_import_warmed_turn_slots = 0
         self._media_import_completed_weight = 0.0
         self._media_import_total_weight = sum(
@@ -2548,13 +4090,14 @@ class MainWindow(QMainWindow):
         self._load_dialogs(select_dialog_id=select_dialog_id, load_chat=True)
         self._refresh_transport_state()
         logger.info(
-            "media import resources model=%s runtime=%s reason=%s cpu_count=%s available_memory_mb=%s workers=%s unsafe=%s files=%s",
+            "media import resources model=%s runtime=%s reason=%s cpu_count=%s available_memory_mb=%s target_workers=%s adaptive_limit=%s unsafe=%s files=%s",
             self.model_combo.currentText(),
             self._whisper_runtime.label,
             self._whisper_runtime.reason,
             os.cpu_count(),
             available_memory_mb(),
             self._media_import_max_inflight_turns,
+            self._media_import_adaptive_limit,
             unsafe_transcription_workers_allowed(),
             len(prepared_items),
         )
@@ -2591,7 +4134,7 @@ class MainWindow(QMainWindow):
             f"Импорт {current_index}/{self._media_import_total}: "
             f"{item.relative_path.name} · {self.model_combo.currentText()} "
             f"· {self._whisper_runtime.label} "
-            f"· workers {self._media_import_max_inflight_turns} · RAM guard"
+            f"· workers {self._media_import_adaptive_limit}→{self._media_import_max_inflight_turns} · adaptive"
         )
         self._update_media_import_progress("анализ голосов", item.relative_path.name)
         timeline_started_at = (
@@ -2642,11 +4185,26 @@ class MainWindow(QMainWindow):
     def _on_media_analysis_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
         self._drain_processing_events()
         item, analysis = payload
+        current = self._media_import_current_item
+        if (
+            current is None
+            or current.job_id is None
+            or item.job_id != current.job_id
+        ):
+            self._remove_temporary_audio_path(analysis.temporary_audio_path)
+            logger.info("ignoring orphan media analysis job_id=%s", item.job_id)
+            return
+        self._media_current_temp_audio_path = (
+            Path(analysis.temporary_audio_path)
+            if analysis.temporary_audio_path
+            else None
+        )
         self._media_import_warnings.extend(analysis.warnings)
         if self._import_stop_requested:
             self._finish_media_import(stopped=True)
             return
         if item.job_id is None:
+            self._cleanup_current_media_audio()
             self._media_import_done_count += 1
             self._submit_next_media_file()
             return
@@ -2692,25 +4250,46 @@ class MainWindow(QMainWindow):
     ) -> list[SpeakerTurn]:
         if job_id not in self._job_speaker_assignments:
             cluster_results = turns_to_assignment_results(turns)
-            self._job_speaker_assignments[job_id] = (
-                self.repository.assign_speaker_clusters(
+            if cluster_results:
+                plan = self.repository.plan_speaker_clusters(
                     cluster_results,
                     dialog_id=self._job_dialog_ids.get(job_id),
                 )
-                if cluster_results
-                else {}
-            )
+                self._job_speaker_assignments[job_id] = dict(plan.assignments)
+                self._job_provisional_speaker_clusters[job_id] = set(
+                    plan.provisional_cluster_ids
+                )
+            else:
+                self._job_speaker_assignments[job_id] = {}
+                self._job_provisional_speaker_clusters[job_id] = set()
         if len(turns) <= 1:
-            return turns
+            return split_long_turns(turns)
         assignments = self._job_speaker_assignments.get(job_id, {})
         dialog_id = self._job_dialog_ids.get(job_id)
-        return SpeakerTurnCoalescer().coalesce(
-            turns,
-            cluster_assignments=assignments,
-            speaker_profile_scores=lambda vector: self.repository.score_voiceprint_against_speakers(
-                vector,
-                dialog_id=dialog_id,
-            ),
+        vectors_by_key: dict[tuple[float, ...], list[float]] = {}
+        for turn in turns:
+            vector = turn.clustering_voiceprint or turn.speaker_voiceprint
+            if vector is None:
+                continue
+            key = tuple(round(value, 6) for value in vector)
+            vectors_by_key.setdefault(key, vector)
+        keys = list(vectors_by_key)
+        score_rows = self.repository.score_voiceprints_against_speakers(
+            [vectors_by_key[key] for key in keys],
+            dialog_id=dialog_id,
+        )
+        score_cache = dict(zip(keys, score_rows))
+
+        def profile_scores(vector: list[float]) -> list[tuple[int, float, bool]]:
+            key = tuple(round(value, 6) for value in vector)
+            return score_cache.get(key, [])
+
+        return split_long_turns(
+            SpeakerTurnCoalescer().coalesce(
+                turns,
+                cluster_assignments=assignments,
+                speaker_profile_scores=profile_scores,
+            )
         )
 
     def _submit_media_turns(self) -> None:
@@ -2724,26 +4303,24 @@ class MainWindow(QMainWindow):
             return
         while (
             self._media_turn_queue
-            and len(self._media_active_turns) < self._media_import_max_inflight_turns
+            and len(self._media_active_turns) < self._media_import_adaptive_limit
         ):
             next_active_count = len(self._media_active_turns) + 1
             memory_block_reason = self._media_submit_memory_block_reason(
                 next_active_count
             )
-            if memory_block_reason:
+            if memory_block_reason and not self._media_import_memory_warning_shown:
                 logger.warning(
-                    "media import paused by memory guard reason=%s active=%s warmed=%s max=%s available_memory_mb=%s",
+                    "media import continuing past soft memory guard reason=%s active=%s adaptive=%s target=%s available_memory_mb=%s",
                     memory_block_reason,
                     len(self._media_active_turns),
-                    self._media_import_warmed_turn_slots,
+                    self._media_import_adaptive_limit,
                     self._media_import_max_inflight_turns,
                     available_memory_mb(),
                 )
-                self._import_paused = True
-                self._media_import_pause_reason = memory_block_reason
-                self._set_status(memory_block_reason)
-                self._refresh_transport_state()
-                break
+                self._media_import_memory_warning_shown = True
+                self._media_import_warnings.append(memory_block_reason)
+                self._set_status(f"{memory_block_reason} Продолжаю adaptive ramp-up.")
             turn_item = self._media_turn_queue.pop(0)
             item = turn_item.media_item
             if item.job_id is None:
@@ -2774,6 +4351,10 @@ class MainWindow(QMainWindow):
                 self._media_import_warmed_turn_slots,
                 len(self._media_active_turns),
             )
+            self._media_import_max_reached_workers = max(
+                self._media_import_max_reached_workers,
+                len(self._media_active_turns),
+            )
             future.add_done_callback(
                 lambda done, queue_key=key: self._on_media_turn_future_done(
                     done,
@@ -2787,10 +4368,6 @@ class MainWindow(QMainWindow):
         future: concurrent.futures.Future[TranscriptionResult],
         key: tuple[str, int],
     ) -> None:
-        turn_item = self._media_active_turns.get(key)
-        if turn_item is None:
-            logger.info("ignoring orphan media turn future key=%s", key)
-            return
         try:
             result = future.result()
         except Exception as exc:
@@ -2814,19 +4391,19 @@ class MainWindow(QMainWindow):
             MediaImportTelemetry(),
         )
         telemetry.completed_turns += 1
-        if key not in self._inserted_turn_keys and result.text:
-            event = TranscribedTurnResult(
-                job_id=key[0],
-                dialog_id=turn_item.media_item.dialog_id,
-                result=result,
-                file_index=turn_item.file_index,
-                turn_index=turn_item.turn_index,
-                total_turns=turn_item.total_turns,
-            )
-            self._handle_transcribed_turn(event)
-        elif not result.text:
+        event = TranscribedTurnResult(
+            job_id=key[0],
+            dialog_id=turn_item.media_item.dialog_id,
+            result=result,
+            file_index=turn_item.file_index,
+            turn_index=turn_item.turn_index,
+            total_turns=turn_item.total_turns,
+        )
+        self._handle_transcribed_turn(event)
+        if not result.text:
             telemetry.empty_turns += 1
         self._media_current_turn_done += 1
+        self._record_media_turn_success()
         self._update_media_turn_progress(turn_item)
         if self._import_stop_requested:
             if not self._media_active_turns:
@@ -2837,6 +4414,34 @@ class MainWindow(QMainWindow):
             return
         self._submit_media_turns()
 
+    def _record_media_turn_success(self) -> None:
+        if not self._importing_media:
+            return
+        self._media_import_last_stable_worker_limit = max(
+            self._media_import_last_stable_worker_limit,
+            self._media_import_adaptive_limit,
+        )
+        if self._media_import_adaptive_limit >= self._media_import_max_inflight_turns:
+            return
+        previous = self._media_import_adaptive_limit
+        self._media_import_adaptive_limit += 1
+        self._media_import_max_reached_workers = max(
+            self._media_import_max_reached_workers,
+            self._media_import_adaptive_limit,
+        )
+        self._set_status(
+            f"Adaptive workers: {previous}→{self._media_import_adaptive_limit} "
+            f"из {self._media_import_max_inflight_turns}"
+        )
+        logger.info(
+            "media adaptive workers increased previous=%s current=%s target=%s stable=%s available_memory_mb=%s",
+            previous,
+            self._media_import_adaptive_limit,
+            self._media_import_max_inflight_turns,
+            self._media_import_last_stable_worker_limit,
+            available_memory_mb(),
+        )
+
     @Slot(object)
     def _on_media_turn_failed(self, payload) -> None:  # type: ignore[no-untyped-def]
         key, message, *rest = payload
@@ -2845,26 +4450,25 @@ class MainWindow(QMainWindow):
         if turn_item is None:
             logger.info("ignoring orphan media turn failure key=%s message=%s", key, message)
             return
+        if fatal:
+            self._handle_media_turn_memory_failure(key, turn_item, str(message))
+            return
         telemetry = self._media_telemetry_by_job.setdefault(
             key[0],
             MediaImportTelemetry(),
         )
         telemetry.completed_turns += 1
         telemetry.failed_turns += 1
+        self._mark_turn_terminal(
+            key[0],
+            turn_item.turn_index,
+            turn_item.total_turns,
+        )
         self._media_current_turn_done += 1
         self._media_import_warnings.append(
             f"{turn_item.media_item.relative_path.as_posix()} turn {turn_item.turn_index}: {message}"
         )
         self._update_media_turn_progress(turn_item)
-        if fatal:
-            logger.error(
-                "media import stopping after fatal turn failure key=%s message=%s",
-                key,
-                message,
-            )
-            self._import_stop_requested = True
-            self._media_turn_queue = []
-            self._media_import_stop_reason = "Недостаточно памяти, импорт остановлен"
         if self._import_stop_requested:
             if not self._media_active_turns:
                 self._finish_media_import(stopped=True)
@@ -2873,6 +4477,95 @@ class MainWindow(QMainWindow):
             self._complete_current_media_file()
             return
         self._submit_media_turns()
+
+    def _handle_media_turn_memory_failure(
+        self,
+        failed_key: tuple[str, int],
+        failed_turn_item: MediaTurnQueueItem,
+        message: str,
+    ) -> None:
+        telemetry = self._media_telemetry_by_job.setdefault(
+            failed_key[0],
+            MediaImportTelemetry(),
+        )
+        telemetry.oom_events += 1
+        self._media_import_oom_events += 1
+        self._media_import_warnings.append(
+            f"{failed_turn_item.media_item.relative_path.as_posix()} turn "
+            f"{failed_turn_item.turn_index}: RAM предел, повторю безопаснее"
+        )
+        if self._media_import_adaptive_limit <= 1:
+            logger.error(
+                "media import stopping after OOM at minimum workers key=%s message=%s",
+                failed_key,
+                message,
+            )
+            telemetry.failed_turns += 1
+            self._media_current_turn_done += 1
+            self._import_stop_requested = True
+            self._media_turn_queue = []
+            self._media_import_stop_reason = "Недостаточно памяти, импорт остановлен"
+            if not self._media_active_turns:
+                self._finish_media_import(stopped=True)
+            return
+
+        previous_limit = self._media_import_adaptive_limit
+        stable_limit = max(1, min(self._media_import_last_stable_worker_limit, previous_limit - 1))
+        self._media_import_adaptive_limit = stable_limit
+        self._media_import_max_inflight_turns = stable_limit
+        self._media_import_last_stable_worker_limit = stable_limit
+        telemetry.stable_workers = stable_limit
+        telemetry.max_reached_workers = max(
+            telemetry.max_reached_workers,
+            self._media_import_max_reached_workers,
+        )
+
+        requeue_items = [failed_turn_item]
+        requeue_items.extend(
+            item
+            for key, item in sorted(
+                self._media_active_turns.items(),
+                key=lambda entry: entry[0][1],
+            )
+            if key not in self._inserted_turn_keys
+        )
+        self._media_active_turns.clear()
+        requeue_items = sorted(
+            {
+                (item.media_item.job_id or "", item.turn_index): item
+                for item in requeue_items
+            }.values(),
+            key=lambda item: item.turn_index,
+        )
+        self._media_turn_queue = requeue_items + self._media_turn_queue
+        logger.error(
+            "media import OOM rollback previous_limit=%s stable_limit=%s requeued=%s message=%s available_memory_mb=%s",
+            previous_limit,
+            stable_limit,
+            len(requeue_items),
+            message,
+            available_memory_mb(),
+        )
+        self._set_status(
+            f"RAM предел найден: workers {stable_limit}, продолжаю безопасно"
+        )
+        self._restart_transcription_after_memory_failure()
+        self._refresh_transport_state()
+        self._submit_media_turns()
+
+    def _restart_transcription_after_memory_failure(self) -> None:
+        try:
+            self._stop_worker_service(self.transcription, force=True)
+        except Exception:
+            logger.exception("failed to stop broken transcription pool")
+        self.transcription = self._new_transcription_service(self.model_combo.currentText())
+        try:
+            self.transcription.start()
+        except Exception as exc:
+            logger.exception("failed to restart transcription pool after memory failure")
+            self._import_stop_requested = True
+            self._media_turn_queue = []
+            self._media_import_stop_reason = self._memory_failure_message(exc)
 
     def _update_media_turn_progress(self, turn_item: MediaTurnQueueItem) -> None:
         telemetry = self._media_telemetry_by_job.get(
@@ -2898,14 +4591,7 @@ class MainWindow(QMainWindow):
         self._media_import_completed_weight += self._media_item_weight(item)
         if self._media_import_single_dialog:
             self._media_import_timeline_offset += self._media_current_duration_seconds
-        try:
-            self.repository.assign_residual_unknown_speakers(item.dialog_id)
-        except Exception:
-            logger.exception(
-                "residual speaker repair failed dialog_id=%s job_id=%s",
-                item.dialog_id,
-                item.job_id,
-            )
+        self._finalize_dialog_speakers(item.dialog_id, item.job_id)
         telemetry = (
             self._media_telemetry_by_job.get(item.job_id)
             if item.job_id is not None
@@ -2927,8 +4613,17 @@ class MainWindow(QMainWindow):
                 len(remote),
                 unknown_count,
             )
+            logger.info(
+                "media adaptive summary job_id=%s target_workers=%s max_reached=%s stable=%s oom_events=%s",
+                item.job_id,
+                self._media_import_max_inflight_turns,
+                max(telemetry.max_reached_workers, self._media_import_max_reached_workers),
+                max(telemetry.stable_workers, self._media_import_last_stable_worker_limit),
+                telemetry.oom_events,
+            )
         if item.job_id is not None:
             self._finish_processing_job(item.job_id)
+        self._cleanup_current_media_audio()
         self._media_turn_queue = []
         self._media_active_turns = {}
         self._media_import_current_item = None
@@ -2938,6 +4633,23 @@ class MainWindow(QMainWindow):
         self._load_dialogs(select_dialog_id=self._active_dialog_id, load_chat=False)
         self._load_speakers()
         self._submit_next_media_file()
+
+    def _finalize_dialog_speakers(
+        self,
+        dialog_id: int,
+        job_id: str | None,
+    ) -> None:
+        try:
+            changed = self.repository.finalize_dialog_speakers(dialog_id)
+        except Exception:
+            logger.exception(
+                "final speaker repair failed dialog_id=%s job_id=%s",
+                dialog_id,
+                job_id,
+            )
+            return
+        if changed and dialog_id == self._active_dialog_id:
+            self._load_dialog_history()
 
     def _resume_media_import(self) -> None:
         if not self._importing_media:
@@ -2973,14 +4685,15 @@ class MainWindow(QMainWindow):
     def _finish_media_import(self, stopped: bool = False) -> None:
         warnings = list(self._media_import_warnings)
         stop_reason = self._media_import_stop_reason
-        self.media_import.stop(wait=False)
+        self._stop_worker_service(self.media_import, force=True)
         self.media_import = self._new_media_import_service(self.model_combo.currentText())
         if self._importing_media and not self._listening:
-            self.transcription.stop(wait=False)
+            self._stop_worker_service(self.transcription, force=True)
             self.transcription = self._new_transcription_service(
                 self.model_combo.currentText()
             )
             self._preloaded_model_keys.clear()
+        self._cleanup_current_media_audio()
         self._clear_processing_jobs(kind="media_import")
         self._media_import_queue = []
         self._media_turn_queue = []
@@ -3003,6 +4716,11 @@ class MainWindow(QMainWindow):
         self._media_import_item_by_job.clear()
         self._media_telemetry_by_job.clear()
         self._media_import_warmed_turn_slots = 0
+        self._media_import_adaptive_limit = 1
+        self._media_import_last_stable_worker_limit = 1
+        self._media_import_max_reached_workers = 1
+        self._media_import_oom_events = 0
+        self._media_import_memory_warning_shown = False
         self._refresh_transport_state()
         self._load_dialogs(select_dialog_id=self._active_dialog_id, load_chat=False)
         self._load_speakers()
@@ -3024,21 +4742,33 @@ class MainWindow(QMainWindow):
         self.media_import_progress.setValue(
             100 if not stopped else self.media_import_progress.value()
         )
-        self.media_import_progress.setFormat(
-            progress_text
-        )
+        self.media_import_progress.setFormat(self._t(progress_text))
         self.media_import_progress.hide()
         if warnings and not stopped:
             shown = "\n".join(warnings[:8])
             extra = "" if len(warnings) <= 8 else f"\n...и еще {len(warnings) - 8}"
             self._show_warning(f"Импорт завершен с предупреждениями:\n{shown}{extra}")
 
+    def _cleanup_current_media_audio(self) -> None:
+        path = self._media_current_temp_audio_path
+        self._media_current_temp_audio_path = None
+        self._remove_temporary_audio_path(str(path) if path is not None else None)
+
+    @staticmethod
+    def _remove_temporary_audio_path(path: str | None) -> None:
+        if not path:
+            return
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            logger.exception("failed to remove temporary media audio path=%s", path)
+
     def _update_media_import_progress(
         self, stage: str, current_name: str | None = None
     ) -> None:
         if self._media_import_total <= 0:
             self.media_import_progress.setValue(0)
-            self.media_import_progress.setFormat("Распознавание: idle")
+            self.media_import_progress.setFormat(self._t("Распознавание: idle"))
             return
         progress = round(
             (self._media_import_done_count / self._media_import_total) * 100
@@ -3048,7 +4778,7 @@ class MainWindow(QMainWindow):
         name = f" · {current_name}" if current_name else ""
         self.media_import_progress.setValue(progress)
         self.media_import_progress.setFormat(
-            f"{stage} · {current_index}/{self._media_import_total}{name}"
+            self._t(f"{stage} · {current_index}/{self._media_import_total}{name}")
         )
 
     def _prepare_media_import_items(
@@ -3094,17 +4824,149 @@ class MainWindow(QMainWindow):
         download_mb = transcription_model_download_mb(model)
         memory_mb = transcription_model_memory_mb(model)
         workers = self._effective_worker_count(model, runtime)
-        message = (
-            f"Для {operation_label} будет загружена модель «{model}».\n\n"
-            f"Примерный размер скачивания: {self._format_size_mb(download_mb)}.\n"
-            f"Примерное потребление памяти на worker: {self._format_size_mb(memory_mb)}.\n"
-            f"Backend: {runtime.label}.\n"
-            f"Процессы: {workers}.\n\n"
-            "Если модель уже есть в локальном кэше, скачивание не повторится, "
-            "но загрузка в память всё равно может занять время.\n"
-            "Во время загрузки пользоваться программой не получится."
-        )
+        cached = whisper_model_is_cached(model)
+        if cached:
+            message = (
+                f"Для {operation_label} модель «{model}» уже найдена в локальном кэше.\n\n"
+                "Скачивание не потребуется, но модель нужно загрузить в память.\n"
+                f"Примерное потребление памяти на worker: {self._format_size_mb(memory_mb)}.\n"
+                f"Backend: {runtime.label}.\n"
+                f"Целевой максимум процессов: {workers}.\n\n"
+                "Во время загрузки модели в память Start и импорт недоступны."
+            )
+        else:
+            message = (
+                f"Для {operation_label} нужно скачать и загрузить модель «{model}».\n\n"
+                f"Примерный размер скачивания: {self._format_size_mb(download_mb)}.\n"
+                f"Примерное потребление памяти на worker: {self._format_size_mb(memory_mb)}.\n"
+                f"Backend: {runtime.label}.\n"
+                f"Целевой максимум процессов: {workers}.\n\n"
+                "Во время скачивания можно читать чаты, искать и экспортировать; "
+                "Start и импорт временно недоступны."
+            )
         return self._confirm(message)
+
+    def _summary_hf_download_needed(self, model_name: str) -> bool:
+        if self._effective_summary_backend() != SUMMARY_BACKEND_BUILTIN_GGUF:
+            return False
+        if self.summary_settings.local_gguf_path:
+            return False
+        spec = summary_model_by_name(model_name)
+        try:
+            checker = BuiltinGgufSummaryService(
+                device_mode=self.summary_settings.device_mode,
+                device_index=self.summary_settings.device_index,
+            )
+            return checker._find_local_model(spec) is None  # type: ignore[attr-defined]
+        except Exception:
+            return True
+
+    def _confirm_summary_model_load(self, model_name: str) -> bool:
+        spec = summary_model_by_name(model_name)
+        estimate = estimate_summary_hardware(
+            spec.name,
+            self.summary_settings.device_mode,
+            self.summary_settings.device_index,
+            stt_runtime_label=self._whisper_runtime.label,
+        )
+        backend_label = self._summary_backend_label(self._effective_summary_backend())
+        warning = f"\n\n{estimate.warning}" if estimate.warning else ""
+        hf_warning = ""
+        if self._summary_hf_download_needed(spec.name):
+            fallback_hint = "Также можно скачать `.gguf` самостоятельно и выбрать его в настройках."
+            if ollama_is_available():
+                fallback_hint = (
+                    "Можно скачать `.gguf` самостоятельно и выбрать его в настройках, "
+                    "либо использовать кнопку `Скачать через Ollama`."
+                )
+            hf_warning = (
+                "\n\nЗагрузка возобновляется после обрыва и автоматически переключается "
+                f"с Xet на HTTP Range при зависании. {fallback_hint}"
+            )
+        return self._confirm(
+            f"Будет загружена AI-модель «{spec.label}» ({spec.parameters}).\n\n"
+            f"Backend: {backend_label}.\n"
+            f"Оценка памяти: {self._format_size_mb(spec.estimated_memory_mb)}.\n"
+            "Во время загрузки можно читать чаты, искать и экспортировать."
+            f"{warning}{hf_warning}\n\n"
+            "Скачать сейчас?"
+        )
+
+    def _begin_summary_model_pull(
+        self,
+        model_name: str,
+        force_ollama_cli: bool = False,
+    ) -> None:
+        if self._is_busy():
+            return
+        spec = summary_model_by_name(model_name)
+        self._summary_model_loading = True
+        self._summary_started_at = time.monotonic()
+        self.summary_progress.setRange(0, 0)
+        self.summary_progress.setFormat(self._t(f"AI-модель: {spec.label}"))
+        mode = "через Ollama" if force_ollama_cli else ""
+        self._set_status(f"Скачивание AI-модели {mode}: {spec.label}".strip())
+        self._refresh_transport_state()
+
+        def pull_model() -> str:
+            if force_ollama_cli:
+                OllamaService().pull_model_cli(
+                    summary_model_ollama_tag(spec.name),
+                    progress=self.signals.summary_progress.emit,
+                )
+            else:
+                self.summary_service.ensure_model(
+                    spec.name,
+                    progress=self.signals.summary_progress.emit,
+                )
+            return spec.label
+
+        future = self._summary_executor.submit(pull_model)
+        self._summary_model_future = future
+        future.add_done_callback(self._on_summary_model_future_done)
+
+    def _on_summary_model_future_done(
+        self,
+        future: concurrent.futures.Future[str],
+    ) -> None:
+        if not self._summary_model_loading:
+            return
+        try:
+            label = future.result()
+        except Exception as exc:
+            logger.exception("summary model pull failed")
+            self.signals.summary_model_failed.emit(str(exc))
+            return
+        self.signals.summary_model_ready.emit(label)
+
+    @Slot(str)
+    def _on_summary_model_ready(self, label: str) -> None:
+        self._finish_summary_ui(done=True)
+        self._set_status(f"AI-модель готова: {label}")
+
+    @Slot(str)
+    def _on_summary_model_failed(self, message: str) -> None:
+        self._finish_summary_ui()
+        self._set_status("Ошибка загрузки AI-модели")
+        self._show_warning(f"Не удалось загрузить AI-модель:\n{message}")
+
+    def _request_stop_summary_model_download(self) -> None:
+        if not self._summary_model_loading:
+            return
+        try:
+            cancel = getattr(self.summary_service.backend, "cancel_download", None)
+            if callable(cancel):
+                cancel()
+            else:
+                close = getattr(self.summary_service.backend, "close", None)
+                if callable(close):
+                    close()
+        except Exception:
+            logger.exception("failed to cancel summary model download")
+        if self._summary_model_future is not None:
+            self._summary_model_future.cancel()
+        self._finish_summary_ui()
+        self._set_status("Загрузка AI-модели остановлена; прогресс сохранён")
 
     def _begin_model_load(
         self,
@@ -3123,17 +4985,60 @@ class MainWindow(QMainWindow):
         self._model_load_detail = ""
         self.processing_progress.setRange(0, 0)
         self.processing_progress.setFormat(
-            f"Скачивание/загрузка модели: {model} · {runtime.label}"
+            self._t(f"Скачивание/загрузка модели: {model} · {runtime.label}")
         )
         self.processing_detail_label.show()
         self._refresh_model_load_status()
         self.model_load_timer.start()
         self._refresh_transport_state()
         try:
-            self.transcription.stop(wait=False)
+            self._stop_worker_service(self.transcription, force=True)
             self._preloaded_model_keys.clear()
-            self.transcription = self._new_transcription_service(model)
-            future = self.transcription.submit_model_preload()
+            cached_path = whisper_model_cached_path(model)
+            if cached_path is not None:
+                self._handle_model_load_progress(
+                    ModelLoadProgress(
+                        model_size=model,
+                        stage="cached",
+                        downloaded_bytes=None,
+                        total_bytes=None,
+                        detail="Модель найдена в локальном кэше",
+                        updated_at=time.time(),
+                    )
+                )
+                self._start_model_preload(model, runtime, key, cached_path)
+                return
+            request_value = whisper_model_download_request(
+                model,
+                route_policy=self.model_download_settings.route_mode,
+                download_profile=self.model_download_settings.profile,
+                job_id=self._new_job_id("model-download"),
+            )
+            self._pending_stt_download = (model, runtime, key)
+            self._active_model_download_job_id = request_value.job_id
+            self.model_download_service.start(request_value)
+        except Exception as exc:
+            logger.exception("failed to start model download/preload")
+            self._finish_model_load_failed(str(exc))
+
+    def _start_model_preload(
+        self,
+        model: str,
+        runtime: WhisperRuntime,
+        key: tuple[str, str, str, int],
+        model_path: str,
+    ) -> None:
+        self._whisper_model_path = model_path
+        self._whisper_model_path_model = model
+        self._model_load_stage = "loading"
+        self._model_load_detail = "Модель скачана, faster-whisper загружает её в память."
+        self._refresh_model_load_status()
+        try:
+            self.transcription = self._new_transcription_service(
+                model,
+                model_path=model_path,
+            )
+            future = self.transcription.submit_model_preload(model_path)
         except Exception as exc:
             logger.exception("failed to submit model preload")
             self._finish_model_load_failed(str(exc))
@@ -3153,12 +5058,14 @@ class MainWindow(QMainWindow):
         elapsed = self._format_elapsed(elapsed_seconds)
         model = self._model_load_model or self.model_combo.currentText()
         runtime_label = self._model_load_runtime_label or self._whisper_runtime.label
-        stage_label = self._model_load_stage_label(self._model_load_stage)
+        stage_label = self._t(self._model_load_stage_label(self._model_load_stage))
         self._set_status(f"{stage_label} {model} · {elapsed}")
         self.setWindowTitle(f"{APP_NAME} · {stage_label.lower()} {model} · {elapsed}")
         if self._model_load_stage not in {"downloading", "downloaded", "cached"}:
             self.processing_progress.setRange(0, 0)
-            self.processing_progress.setFormat(f"{stage_label}: {model} · {elapsed}")
+            self.processing_progress.setFormat(
+                self._t(f"{stage_label}: {model} · {elapsed}")
+            )
         detail = self._model_load_detail or (
             f"Модель {model} готовится для {runtime_label}. "
             "Если её нет в локальном кэше, сейчас идёт скачивание; "
@@ -3174,7 +5081,7 @@ class MainWindow(QMainWindow):
                 " Уже больше 10 минут: проверьте терминал на ошибки HuggingFace/сети "
                 "или свободную память."
             )
-        self.processing_detail_label.setText(detail)
+        self.processing_detail_label.setText(self._t(detail))
 
     def _handle_model_load_progress(self, event: ModelLoadProgress) -> None:
         if not self._model_loading:
@@ -3183,23 +5090,43 @@ class MainWindow(QMainWindow):
         self._model_load_model = event.model_size
         self._model_load_downloaded_bytes = event.downloaded_bytes
         self._model_load_total_bytes = event.total_bytes
-        stage_label = self._model_load_stage_label(event.stage)
+        stage_label = self._t(self._model_load_stage_label(event.stage))
         if event.stage == "downloading" and event.total_bytes:
             percent = event.percent or 0
             self.processing_progress.setRange(0, 100)
             self.processing_progress.setValue(percent)
             self.processing_progress.setFormat(
-                f"Скачивание {event.model_size}: {percent}%"
+                self._t(f"Скачивание {event.model_size}: {percent}%")
             )
-            self._model_load_detail = (
+            detail_parts = [
                 f"{self._format_bytes(event.downloaded_bytes or 0)} / "
-                f"{self._format_bytes(event.total_bytes)} скачано. "
-                f"{event.detail or ''}"
-            ).strip()
+                f"{self._format_bytes(event.total_bytes)}",
+            ]
+            if event.engine:
+                detail_parts.append(event.engine.upper())
+            if event.route:
+                detail_parts.append(event.route)
+            if event.speed_bps:
+                detail_parts.append(f"{self._format_bytes(int(event.speed_bps))}/s")
+            if event.eta_seconds is not None:
+                detail_parts.append(
+                    f"осталось ~{self._format_elapsed(round(event.eta_seconds))}"
+                )
+            if event.retry_count:
+                detail_parts.append(f"повторы: {event.retry_count}")
+            if event.resumed_bytes:
+                detail_parts.append(
+                    f"продолжено с {self._format_bytes(event.resumed_bytes)}"
+                )
+            if event.detail:
+                detail_parts.append(event.detail)
+            self._model_load_detail = " · ".join(detail_parts)
         elif event.stage in {"downloaded", "cached"}:
             self.processing_progress.setRange(0, 100)
             self.processing_progress.setValue(100)
-            self.processing_progress.setFormat(f"{stage_label}: {event.model_size}")
+            self.processing_progress.setFormat(
+                self._t(f"{stage_label}: {event.model_size}")
+            )
             if event.total_bytes:
                 self._model_load_detail = (
                     f"{self._format_bytes(event.total_bytes)} готово. "
@@ -3211,20 +5138,32 @@ class MainWindow(QMainWindow):
                 )
         elif event.stage == "loading":
             self.processing_progress.setRange(0, 0)
-            self.processing_progress.setFormat(f"Загрузка в память: {event.model_size}")
+            self.processing_progress.setFormat(
+                self._t(f"Загрузка в память: {event.model_size}")
+            )
             self._model_load_detail = (
                 event.detail or "Модель скачана, faster-whisper загружает её в память."
             )
         else:
             self.processing_progress.setRange(0, 0)
-            self.processing_progress.setFormat(f"{stage_label}: {event.model_size}")
-            self._model_load_detail = event.detail or ""
+            self.processing_progress.setFormat(
+                self._t(f"{stage_label}: {event.model_size}")
+            )
+            details = [event.detail] if event.detail else []
+            if event.engine:
+                details.append(event.engine.upper())
+            if event.route:
+                details.append(event.route)
+            if event.retry_count:
+                details.append(f"повторы: {event.retry_count}")
+            self._model_load_detail = " · ".join(details)
         self._refresh_model_load_status()
 
     @staticmethod
     def _model_load_stage_label(stage: str) -> str:
         labels = {
             "checking": "Проверка кэша",
+            "fallback": "Переход на HTTP",
             "downloading": "Скачивание",
             "downloaded": "Скачано",
             "cached": "В кэше",
@@ -3279,8 +5218,17 @@ class MainWindow(QMainWindow):
         self._finish_model_load_ui()
         action = self._pending_after_model_load
         self._pending_after_model_load = None
+        pending_summary_model = self._pending_summary_model_pull
+        self._pending_summary_model_pull = None
         if action is None:
             self._set_status(f"Модель {model} готова")
+            if pending_summary_model:
+                QTimer.singleShot(
+                    0,
+                    lambda model_name=pending_summary_model: self._begin_summary_model_pull(
+                        model_name
+                    ),
+                )
             return
         if action is not None:
             try:
@@ -3296,7 +5244,8 @@ class MainWindow(QMainWindow):
     def _finish_model_load_failed(self, message: str) -> None:
         self._finish_model_load_ui()
         self._pending_after_model_load = None
-        self.transcription.stop(wait=False)
+        self._pending_summary_model_pull = None
+        self._stop_worker_service(self.transcription, force=True)
         self.transcription = self._new_transcription_service(self.model_combo.currentText())
         self._set_status("Ошибка загрузки модели")
         self._show_warning(f"Не удалось загрузить модель:\n{message}")
@@ -3304,6 +5253,8 @@ class MainWindow(QMainWindow):
     def _finish_model_load_ui(self) -> None:
         self.model_load_timer.stop()
         self._model_loading = False
+        self._active_model_download_job_id = None
+        self._pending_stt_download = None
         self._model_load_key = None
         self._model_load_started_at = None
         self._model_load_model = ""
@@ -3315,7 +5266,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(APP_NAME)
         self.processing_progress.setRange(0, 100)
         self.processing_progress.setValue(0)
-        self.processing_progress.setFormat("Обработка: idle")
+        self.processing_progress.setFormat(self._t("Обработка: idle"))
         self.processing_detail_label.clear()
         self.processing_detail_label.hide()
         self._refresh_transport_state()
@@ -3390,6 +5341,13 @@ class MainWindow(QMainWindow):
             self.transcription_settings.worker_limit,
         )
 
+    def _reset_media_adaptive_workers(self) -> None:
+        self._media_import_adaptive_limit = 1
+        self._media_import_last_stable_worker_limit = self._media_import_adaptive_limit
+        self._media_import_max_reached_workers = self._media_import_adaptive_limit
+        self._media_import_oom_events = 0
+        self._media_import_memory_warning_shown = False
+
     def _media_submit_memory_block_reason(self, next_active_count: int) -> str | None:
         if unsafe_transcription_workers_allowed():
             return None
@@ -3404,9 +5362,9 @@ class MainWindow(QMainWindow):
         if available >= required:
             return None
         return (
-            "Недостаточно памяти для нового worker: "
+            "RAM guard предупреждает: "
             f"{model_size} требует примерно {required} MB свободной RAM, "
-            f"доступно {available} MB. Освободите память и нажмите Start."
+            f"доступно {available} MB."
         )
 
     @staticmethod
@@ -3435,6 +5393,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _drain_processing_events(self) -> None:
+        self._drain_model_download_events()
         events: list[object] = []
         try:
             events.extend(self.transcription.drain_events())
@@ -3449,6 +5408,58 @@ class MainWindow(QMainWindow):
         if events:
             self._refresh_processing_progress()
 
+    def _drain_model_download_events(self) -> None:
+        try:
+            events = self.model_download_service.poll_events()
+        except Exception as exc:
+            logger.exception("failed to poll model download service")
+            self._finish_model_load_failed(str(exc))
+            return
+        for event in events:
+            if isinstance(event, ModelDownloadProgress):
+                if event.job_id != self._active_model_download_job_id:
+                    continue
+                self._handle_model_load_progress(
+                    ModelLoadProgress(
+                        model_size=self._model_load_model,
+                        stage=event.stage,
+                        downloaded_bytes=event.downloaded_bytes,
+                        total_bytes=event.total_bytes,
+                        detail=event.detail,
+                        updated_at=event.updated_at,
+                        speed_bps=event.speed_bps,
+                        eta_seconds=event.eta_seconds,
+                        route=event.route,
+                        engine=event.engine,
+                        retry_count=event.retry_count,
+                        resumed_bytes=event.resumed_bytes,
+                    )
+                )
+                continue
+            if isinstance(event, ModelDownloadResult):
+                if event.job_id != self._active_model_download_job_id:
+                    continue
+                pending = self._pending_stt_download
+                self._active_model_download_job_id = None
+                self._pending_stt_download = None
+                if pending is None:
+                    continue
+                model, runtime, key = pending
+                self._start_model_preload(model, runtime, key, event.path)
+                continue
+            if isinstance(event, DownloadCancelled):
+                if self._active_model_download_job_id is None:
+                    continue
+                self._active_model_download_job_id = None
+                self._pending_stt_download = None
+                self._finish_model_load_ui()
+                self._set_status("Загрузка модели остановлена; прогресс сохранён")
+                continue
+            if isinstance(event, Exception):
+                self._active_model_download_job_id = None
+                self._pending_stt_download = None
+                self._finish_model_load_failed(str(event))
+
     def _handle_processing_event(self, event: object) -> None:
         if isinstance(event, ModelLoadProgress):
             self._handle_model_load_progress(event)
@@ -3460,15 +5471,16 @@ class MainWindow(QMainWindow):
             return
         if isinstance(event, SpeakerAssignmentPlan):
             if event.job_id not in self._job_speaker_assignments:
-                self._job_speaker_assignments[event.job_id] = (
-                    self.repository.assign_speaker_clusters(
-                        event.cluster_results,
-                        dialog_id=event.dialog_id,
-                    )
+                plan = self.repository.plan_speaker_clusters(
+                    event.cluster_results,
+                    dialog_id=event.dialog_id,
+                )
+                self._job_speaker_assignments[event.job_id] = dict(plan.assignments)
+                self._job_provisional_speaker_clusters[event.job_id] = set(
+                    plan.provisional_cluster_ids
                 )
             for pending in self._pending_turn_results.pop(event.job_id, []):
                 self._handle_transcribed_turn(pending)
-            self._load_speakers()
             return
         if isinstance(event, TranscribedTurnResult):
             self._handle_transcribed_turn(event)
@@ -3492,14 +5504,66 @@ class MainWindow(QMainWindow):
         key = (event.job_id, event.turn_index)
         if key in self._inserted_turn_keys:
             return
+        buffered = self._ordered_turn_results.setdefault(event.job_id, {})
+        if event.turn_index in buffered:
+            return
+        buffered[event.turn_index] = event
+        self._job_turn_totals[event.job_id] = max(
+            event.total_turns,
+            self._job_turn_totals.get(event.job_id, 0),
+        )
+        self._flush_ordered_turn_results(event.job_id)
+
+    def _mark_turn_terminal(
+        self,
+        job_id: str,
+        turn_index: int,
+        total_turns: int,
+    ) -> None:
+        self._job_turn_totals[job_id] = max(
+            total_turns,
+            self._job_turn_totals.get(job_id, 0),
+        )
+        self._ordered_turn_terminal.setdefault(job_id, set()).add(turn_index)
+        self._inserted_turn_keys.add((job_id, turn_index))
+        self._flush_ordered_turn_results(job_id)
+
+    def _flush_ordered_turn_results(self, job_id: str) -> None:
+        next_index = self._next_turn_index_by_job.get(job_id, 1)
+        buffered = self._ordered_turn_results.setdefault(job_id, {})
+        terminal = self._ordered_turn_terminal.setdefault(job_id, set())
+        while True:
+            if next_index in terminal:
+                terminal.discard(next_index)
+                next_index += 1
+                continue
+            event = buffered.pop(next_index, None)
+            if event is None:
+                break
+            self._insert_transcribed_turn(event)
+            next_index += 1
+        self._next_turn_index_by_job[job_id] = next_index
+
+    def _insert_transcribed_turn(self, event: TranscribedTurnResult) -> None:
+        key = (event.job_id, event.turn_index)
+        if key in self._inserted_turn_keys:
+            return
         if not event.result.text:
             self._inserted_turn_keys.add(key)
             return
         speaker_id = event.result.assigned_speaker_id
         if event.result.local_cluster_id is not None:
-            speaker_id = self._job_speaker_assignments.get(event.job_id, {}).get(
-                event.result.local_cluster_id
+            cluster_id = event.result.local_cluster_id
+            assignments = self._job_speaker_assignments.setdefault(event.job_id, {})
+            speaker_id = assignments.get(cluster_id)
+            provisional = self._job_provisional_speaker_clusters.setdefault(
+                event.job_id,
+                set(),
             )
+            if speaker_id is None and cluster_id in provisional:
+                speaker_id = self.repository.create_speaker()
+                assignments[cluster_id] = speaker_id
+                provisional.discard(cluster_id)
         result = replace(event.result, assigned_speaker_id=speaker_id)
         previous_progress = self._processing_jobs.get(event.job_id)
         if previous_progress is not None:
@@ -3520,6 +5584,7 @@ class MainWindow(QMainWindow):
                 result,
                 event.dialog_id,
                 speaker_id=speaker_id,
+                run_repairs=False,
             )
         except Exception as exc:
             logger.exception(
@@ -3529,6 +5594,7 @@ class MainWindow(QMainWindow):
             )
             self._mark_job_failed(event.job_id, str(exc))
             self._show_warning(str(exc))
+            self._inserted_turn_keys.add(key)
             return
         self._inserted_turn_keys.add(key)
         telemetry = self._media_telemetry_by_job.get(event.job_id)
@@ -3538,9 +5604,9 @@ class MainWindow(QMainWindow):
             self.chat.append(utterance)
             self._append_bubble(utterance)
             self._scroll_to_bottom()
-        self._load_dialogs(select_dialog_id=self._active_dialog_id, load_chat=False)
-        self._load_speakers()
-        self._set_status("Listening" if self._listening else "Импорт идет")
+        if telemetry is None or telemetry.saved_turns % 10 == 0:
+            self._load_dialogs(select_dialog_id=self._active_dialog_id, load_chat=False)
+        self._set_status("Прослушивание" if self._listening else "Импорт идет")
 
     def _update_media_import_progress_from_event(
         self, progress: ProcessingProgress
@@ -3578,8 +5644,10 @@ class MainWindow(QMainWindow):
         detail = f" · {progress.detail}" if progress.detail else ""
         self.media_import_progress.setValue(value)
         self.media_import_progress.setFormat(
-            f"{self._stage_label(progress.stage)} · "
-            f"{current_index}/{self._media_import_total} · {name}{detail}"
+            self._t(
+                f"{self._stage_label(progress.stage)} · "
+                f"{current_index}/{self._media_import_total} · {name}{detail}"
+            )
         )
 
     def _finish_processing_job(self, job_id: str) -> None:
@@ -3587,9 +5655,15 @@ class MainWindow(QMainWindow):
         self._job_dialog_ids.pop(job_id, None)
         self._job_sources.pop(job_id, None)
         self._job_speaker_assignments.pop(job_id, None)
+        self._job_provisional_speaker_clusters.pop(job_id, None)
         self._pending_turn_results.pop(job_id, None)
+        self._ordered_turn_results.pop(job_id, None)
+        self._ordered_turn_terminal.pop(job_id, None)
+        self._next_turn_index_by_job.pop(job_id, None)
+        self._job_turn_totals.pop(job_id, None)
         self._media_import_item_by_job.pop(job_id, None)
         self._media_telemetry_by_job.pop(job_id, None)
+        self._streamed_job_ids.discard(job_id)
         self._inserted_turn_keys = {
             key for key in self._inserted_turn_keys if key[0] != job_id
         }
@@ -3612,9 +5686,15 @@ class MainWindow(QMainWindow):
             self._job_dialog_ids.pop(job_id, None)
             self._job_sources.pop(job_id, None)
             self._job_speaker_assignments.pop(job_id, None)
+            self._job_provisional_speaker_clusters.pop(job_id, None)
             self._pending_turn_results.pop(job_id, None)
+            self._ordered_turn_results.pop(job_id, None)
+            self._ordered_turn_terminal.pop(job_id, None)
+            self._next_turn_index_by_job.pop(job_id, None)
+            self._job_turn_totals.pop(job_id, None)
             self._media_import_item_by_job.pop(job_id, None)
             self._media_telemetry_by_job.pop(job_id, None)
+            self._streamed_job_ids.discard(job_id)
             self._inserted_turn_keys = {
                 key for key in self._inserted_turn_keys if key[0] != job_id
             }
@@ -3651,7 +5731,7 @@ class MainWindow(QMainWindow):
         ]
         if not active_jobs:
             self.processing_progress.setValue(0)
-            self.processing_progress.setFormat("Обработка: idle")
+            self.processing_progress.setFormat(self._t("Обработка: idle"))
             return
         if self._importing_media:
             media_jobs = [job for job in active_jobs if job.kind == "media_import"]
@@ -3670,9 +5750,16 @@ class MainWindow(QMainWindow):
         self.processing_progress.setValue(value)
         detail = f" · {selected.detail}" if selected.detail else ""
         queue_text = f" · очередь: {queue_count}" if queue_count > 1 else ""
+        worker_text = (
+            f" · workers {self._media_import_adaptive_limit}→{self._media_import_max_inflight_turns}"
+            if self._importing_media
+            else ""
+        )
         self.processing_progress.setFormat(
-            f"Обработка: {self._stage_label(selected.stage)} {value}%"
-            f" · {selected.label}{detail}{queue_text}"
+            self._t(
+                f"Обработка: {self._stage_label(selected.stage)} {value}%"
+                f" · {selected.label}{detail}{queue_text}{worker_text}"
+            )
         )
 
     @staticmethod
@@ -3851,14 +5938,25 @@ class MainWindow(QMainWindow):
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(0)
-        bubble = Bubble(utterance)
+        bubble = Bubble(utterance, self._t)
         if alignment_for_source(utterance.source) == "right":
             row_layout.addStretch(1)
             row_layout.addWidget(bubble)
         else:
             row_layout.addWidget(bubble)
             row_layout.addStretch(1)
-        self.chat_layout.insertWidget(self.chat_layout.count() - 1, row)
+        try:
+            chat_index = next(
+                index
+                for index, item in enumerate(self.chat.utterances)
+                if item.id == utterance.id
+            )
+        except StopIteration:
+            chat_index = self.chat_layout.count() - 1
+        self.chat_layout.insertWidget(
+            min(chat_index, self.chat_layout.count() - 1),
+            row,
+        )
         self._chat_bubbles_by_utterance_id[utterance.id] = bubble
         self._chat_rows_by_utterance_id[utterance.id] = row
         if refresh_search and self._chat_search_query:
@@ -3868,8 +5966,18 @@ class MainWindow(QMainWindow):
         bar = self.scroll_area.verticalScrollBar()
         bar.setValue(bar.maximum())
 
-    def _new_transcription_service(self, model_size: str) -> TranscriptionService:
+    def _new_transcription_service(
+        self,
+        model_size: str,
+        model_path: str | None = None,
+    ) -> TranscriptionService:
         runtime = self._runtime_for_model(model_size)
+        effective_model_path = model_path
+        if (
+            effective_model_path is None
+            and self._whisper_model_path_model == model_size
+        ):
+            effective_model_path = self._whisper_model_path
         return TranscriptionService(
             model_size=model_size,
             runtime=runtime,
@@ -3878,6 +5986,9 @@ class MainWindow(QMainWindow):
                 runtime,
                 self.transcription_settings.worker_limit,
             ),
+            download_route=self.model_download_settings.route_mode,
+            download_profile=self.model_download_settings.profile,
+            model_path=effective_model_path,
         )
 
     def _new_media_import_service(self, model_size: str) -> MediaImportService:
@@ -3887,10 +5998,50 @@ class MainWindow(QMainWindow):
             runtime=runtime,
         )
 
+    def _new_summary_backend(self):
+        settings = getattr(self, "summary_settings", SummarySettings())
+        backend = self._effective_summary_backend(settings.backend)
+        if backend == SUMMARY_BACKEND_API:
+            return OpenAICompatibleSummaryService(settings.active_api_profile())
+        if backend == SUMMARY_BACKEND_OLLAMA:
+            return OllamaService()
+        return BuiltinGgufSummaryService(
+            device_mode=settings.device_mode,
+            device_index=settings.device_index,
+            local_model_path=settings.local_gguf_path,
+            download_route=self.model_download_settings.route_mode,
+            download_profile=self.model_download_settings.profile,
+        )
+
+    @staticmethod
+    def _stop_worker_service(service: object, *, force: bool) -> None:
+        stop = getattr(service, "stop", None)
+        if not callable(stop):
+            return
+        if isinstance(service, (TranscriptionService, MediaImportService)):
+            stop(wait=False, force=force)
+        else:
+            # Test doubles and third-party service adapters may expose the
+            # older stop(wait) contract.
+            stop(wait=False)
+
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
+        persist_pending_sidebar_move = self._sidebar_width_save_timer.isActive()
+        self._sidebar_width_save_timer.stop()
+        if persist_pending_sidebar_move:
+            self._persist_sidebar_width()
         self.audio_backend.stop()
-        self.transcription.stop(wait=False)
-        self.media_import.stop(wait=False)
+        self.model_download_service.close()
+        self._stop_worker_service(self.transcription, force=True)
+        self._stop_worker_service(self.media_import, force=True)
+        self._cleanup_current_media_audio()
+        try:
+            close = getattr(self.summary_service.backend, "close", None)
+            if callable(close):
+                close()
+        except Exception:
+            logger.exception("failed to close summary backend")
+        self._summary_executor.shutdown(wait=False, cancel_futures=True)
         self.repository.close()
         super().closeEvent(event)
 
@@ -3898,6 +6049,6 @@ class MainWindow(QMainWindow):
 def run() -> int:
     app = QApplication([])
     repository = TranscriptRepository()
-    window = MainWindow(repository=repository, audio_backend=LinuxPulseAudioBackend())
+    window = MainWindow(repository=repository, audio_backend=create_audio_backend())
     window.show()
     return app.exec()

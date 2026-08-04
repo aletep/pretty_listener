@@ -11,6 +11,7 @@ from pretty_listener.segmentation import (
     SpeechDecision,
     normalized_pcm_rms,
 )
+from pretty_listener.speaker_turns import _find_speech_regions_with_detector
 from pretty_listener.config import (
     MIN_VOICE_RMS,
     SELF_VOICE_RMS_MARGIN,
@@ -74,6 +75,44 @@ class SequenceSpeechDetector:
 
 
 class AudioSegmenterTest(unittest.TestCase):
+    def test_offline_vad_ignores_single_silent_frame_inside_speech(self) -> None:
+        detector = SequenceSpeechDetector(
+            ([0.9] * 10) + [0.0] + ([0.9] * 10) + ([0.0] * 12)
+        )
+        frame_bytes = 16_000 * 30 // 1000 * 2
+        pcm = struct.pack("<h", 1_000) * (frame_bytes // 2) * 33
+
+        regions = _find_speech_regions_with_detector(pcm, 16_000, 2, detector)
+
+        self.assertEqual(1, len(regions))
+        self.assertLessEqual(regions[0][0], 0.15)
+        self.assertGreater(regions[0][1], 0.6)
+
+    def test_continuous_live_speech_is_flushed_at_max_segment_duration(self) -> None:
+        config = SegmenterConfig(
+            sample_rate=16_000,
+            frame_ms=30,
+            pre_roll_ms=30,
+            silence_end_ms=3_000,
+            start_voiced_frames=1,
+            max_segment_ms=120,
+        )
+        segmenter = AudioSegmenter(
+            "remote",
+            speech_detector=SequenceSpeechDetector([0.9] * 10),
+            config=config,
+        )
+        frame = pcm_frame(config, 2_000)
+
+        batches = [
+            segmenter.process_frame(frame, index * config.frame_seconds)
+            for index in range(4)
+        ]
+
+        completed = [batch for batch in batches if batch is not None]
+        self.assertEqual(1, len(completed))
+        self.assertEqual(120, completed[0].duration_ms)
+
     def test_silence_produces_no_batch(self) -> None:
         config = SegmenterConfig(
             sample_rate=16_000,

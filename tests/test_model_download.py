@@ -1,0 +1,334 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from unittest import mock
+
+from pretty_listener.model_download import (
+    DownloadCancelled,
+    ModelDownloadService,
+    ModelDownloadRequest,
+    RemoteFileInfo,
+    RouteProbeResult,
+    _partial_state_matches,
+    _redact_url_credentials,
+    _resolve_dynamic_request,
+    configure_huggingface_environment,
+    resumable_http_download,
+    select_network_route,
+)
+
+
+class RangeServer:
+    def __init__(self, payload: bytes, fail_range_requests: int = 0) -> None:
+        self.payload = payload
+        self.etag = hashlib.sha256(payload).hexdigest()
+        self.ranges: list[tuple[int, int]] = []
+        self.fail_range_requests = fail_range_requests
+        owner = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:  # noqa: N802
+                raw_range = self.headers.get("Range") or ""
+                match = re.fullmatch(r"bytes=(\d+)-(\d+)", raw_range)
+                if match is None:
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(owner.payload)))
+                    self.send_header("ETag", owner.etag)
+                    self.end_headers()
+                    self.wfile.write(owner.payload)
+                    return
+                start, end = (int(match.group(1)), int(match.group(2)))
+                end = min(end, len(owner.payload) - 1)
+                owner.ranges.append((start, end))
+                if owner.fail_range_requests > 0 and end > start:
+                    owner.fail_range_requests -= 1
+                    self.send_response(503)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                data = owner.payload[start : end + 1]
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Range", f"bytes {start}-{end}/{len(owner.payload)}")
+                self.send_header("ETag", owner.etag)
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        host, port = self.server.server_address
+        return f"http://{host}:{port}/model.bin"
+
+    def __enter__(self) -> "RangeServer":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+
+
+class ModelDownloadTest(unittest.TestCase):
+    def test_auto_route_chooses_faster_route(self) -> None:
+        def probe(route: str, url: str, token: str | None) -> RouteProbeResult:
+            speeds = {"proxy": (1_000_000, 2.0), "direct": (1_000_000, 1.0)}
+            downloaded, elapsed = speeds[route]
+            return RouteProbeResult(route, downloaded, elapsed)
+
+        with mock.patch.dict(
+            "os.environ",
+            {"HTTPS_PROXY": "http://127.0.0.1:1234"},
+            clear=True,
+        ):
+            route, results = select_network_route(
+                "https://example.test/model",
+                "auto",
+                probe=probe,
+            )
+
+        self.assertEqual("direct", route)
+        self.assertEqual(2, len(results))
+
+    def test_auto_route_prefers_proxy_when_difference_is_small(self) -> None:
+        def probe(route: str, url: str, token: str | None) -> RouteProbeResult:
+            elapsed = 1.0 if route == "proxy" else 0.95
+            return RouteProbeResult(route, 1_000_000, elapsed)
+
+        with mock.patch.dict(
+            "os.environ",
+            {"HTTPS_PROXY": "http://127.0.0.1:1234"},
+            clear=True,
+        ):
+            route, _ = select_network_route(
+                "https://example.test/model",
+                "auto",
+                probe=probe,
+            )
+
+        self.assertEqual("proxy", route)
+
+    def test_proxy_credentials_are_redacted_from_diagnostics(self) -> None:
+        message = "failed socks5://alice:secret@127.0.0.1:1080/path"
+
+        redacted = _redact_url_credentials(message)
+
+        self.assertNotIn("alice", redacted)
+        self.assertNotIn("secret", redacted)
+        self.assertIn("socks5://***@127.0.0.1", redacted)
+
+    def test_parallel_download_assembles_and_verifies_file(self) -> None:
+        payload = bytes(range(256)) * 4096
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(payload) as server:
+            destination = Path(temp_dir) / "model.bin"
+
+            resumed, sha256 = resumable_http_download(
+                server.url,
+                destination,
+                route="direct",
+                profile="maximum",
+                chunk_size=128 * 1024,
+            )
+
+            self.assertFalse(resumed)
+            self.assertEqual(server.etag, sha256)
+            self.assertEqual(payload, destination.read_bytes())
+            self.assertGreater(len(server.ranges), 2)
+            self.assertFalse(destination.with_name("model.bin.part").exists())
+            self.assertFalse(destination.with_name("model.bin.part.json").exists())
+
+    def test_cancel_preserves_partial_and_next_run_resumes(self) -> None:
+        payload = bytes(range(251)) * 6000
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(payload) as server:
+            destination = Path(temp_dir) / "model.bin"
+            cancel = threading.Event()
+
+            def progress(
+                downloaded: int,
+                total: int,
+                speed: float | None,
+                eta: float | None,
+                retries: int,
+                resumed_bytes: int,
+            ) -> None:
+                if downloaded >= 256 * 1024:
+                    cancel.set()
+
+            with self.assertRaises(DownloadCancelled):
+                resumable_http_download(
+                    server.url,
+                    destination,
+                    route="direct",
+                    profile="stable",
+                    progress=progress,
+                    cancel_event=cancel,
+                    chunk_size=128 * 1024,
+                )
+
+            partial = destination.with_name("model.bin.part")
+            sidecar = destination.with_name("model.bin.part.json")
+            self.assertTrue(partial.exists())
+            self.assertTrue(sidecar.exists())
+            completed_before = set(json.loads(sidecar.read_text())["completed"])
+            self.assertTrue(completed_before)
+            ranges_before = list(server.ranges)
+
+            resumed, _ = resumable_http_download(
+                server.url,
+                destination,
+                route="direct",
+                profile="maximum",
+                chunk_size=128 * 1024,
+            )
+
+            self.assertTrue(resumed)
+            self.assertEqual(payload, destination.read_bytes())
+            completed_starts = {index * 128 * 1024 for index in completed_before}
+            second_run_ranges = server.ranges[len(ranges_before) :]
+            downloaded_starts = {start for start, _ in second_run_ranges if start != 0}
+            self.assertTrue(completed_starts.isdisjoint(downloaded_starts))
+
+    def test_partial_state_rejects_changed_etag(self) -> None:
+        state = {
+            "version": 1,
+            "total_size": 100,
+            "etag": "old",
+            "chunk_size": 10,
+            "completed": [0],
+        }
+        info = RemoteFileInfo(100, "new", None, "https://example.test/model")
+
+        self.assertFalse(_partial_state_matches(state, info, 10))
+
+    def test_confirmed_hash_corruption_removes_incompatible_partial(self) -> None:
+        payload = b"valid-payload" * 4096
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(payload) as server:
+            destination = Path(temp_dir) / "model.bin"
+
+            with self.assertRaisesRegex(RuntimeError, "SHA-256"):
+                resumable_http_download(
+                    server.url,
+                    destination,
+                    route="direct",
+                    expected_sha256="0" * 64,
+                    chunk_size=128 * 1024,
+                )
+
+            self.assertFalse(destination.exists())
+            self.assertFalse(destination.with_name("model.bin.part").exists())
+            self.assertFalse(destination.with_name("model.bin.part.json").exists())
+
+    def test_request_defaults_match_fast_profile(self) -> None:
+        request = ModelDownloadRequest(
+            job_id="job",
+            model_kind="stt",
+            repo_id="owner/repo",
+            destination="models",
+        ).normalized()
+
+        self.assertEqual("auto", request.route_policy)
+        self.assertEqual("maximum", request.profile)
+
+    def test_dynamic_gguf_resolution_prefers_unsplit_q4_file(self) -> None:
+        request = ModelDownloadRequest(
+            job_id="summary",
+            model_kind="summary",
+            repo_id="owner/first",
+            repo_candidates=("owner/first", "owner/second"),
+            filename_regexes=(r"(?i).*q4[_-]k[_-]m.*\.gguf$",),
+            destination="models",
+        ).normalized()
+
+        with mock.patch(
+            "pretty_listener.model_download._matching_repo_files",
+            return_value=[
+                "model-q4_k_m-00001-of-00002.gguf",
+                "model-Q4_K_M.gguf",
+            ],
+        ):
+            resolved = _resolve_dynamic_request(request, "direct")
+
+        self.assertEqual(("model-Q4_K_M.gguf",), resolved.filenames)
+        self.assertEqual((), resolved.allow_patterns)
+
+    def test_route_is_retested_after_three_failed_rounds(self) -> None:
+        payload = b"network-recovery" * 4096
+        reselect = mock.Mock(return_value="direct")
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(
+            payload,
+            fail_range_requests=3,
+        ) as server:
+            destination = Path(temp_dir) / "model.bin"
+
+            with mock.patch("pretty_listener.model_download.get_logger"):
+                resumable_http_download(
+                    server.url,
+                    destination,
+                    route="direct",
+                    profile="stable",
+                    chunk_size=128 * 1024,
+                    route_reselector=reselect,
+                )
+
+            self.assertEqual(payload, destination.read_bytes())
+
+        reselect.assert_called_once_with()
+
+    def test_maximum_profile_enables_xet_high_performance(self) -> None:
+        with mock.patch.dict(
+            "os.environ",
+            {"HTTPS_PROXY": "http://proxy.test"},
+            clear=True,
+        ):
+            configure_huggingface_environment("direct", "maximum")
+
+            self.assertEqual("1", os.environ["HF_XET_HIGH_PERFORMANCE"])
+            self.assertEqual("32", os.environ["HF_XET_NUM_CONCURRENT_RANGE_GETS"])
+            self.assertEqual("60", os.environ["HF_HUB_DOWNLOAD_TIMEOUT"])
+            self.assertNotIn("HTTPS_PROXY", os.environ)
+
+    def test_stalled_xet_service_switches_to_http(self) -> None:
+        class FakeProcess:
+            def is_alive(self) -> bool:
+                return True
+
+        request_value = ModelDownloadRequest(
+            job_id="stalled",
+            model_kind="stt",
+            repo_id="owner/repo",
+            destination="models",
+        ).normalized()
+        service = ModelDownloadService(stall_seconds=0.01)
+        service._request = request_value  # type: ignore[attr-defined]
+        service._process = FakeProcess()  # type: ignore[assignment]
+        service._last_progress_at = time.monotonic() - 1  # type: ignore[attr-defined]
+
+        with (
+            mock.patch.object(service, "_terminate_process") as terminate,
+            mock.patch.object(service, "_start_process") as restart,
+        ):
+            events = service.poll_events()
+
+        terminate.assert_called_once_with()
+        restart.assert_called_once_with()
+        self.assertTrue(service._force_http)  # type: ignore[attr-defined]
+        self.assertEqual("fallback", events[0].stage)
+
+
+if __name__ == "__main__":
+    unittest.main()

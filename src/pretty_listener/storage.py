@@ -11,10 +11,16 @@ from typing import Iterable
 from .config import database_path
 from .models import (
     DialogSummary,
+    DialogSummaryResult,
+    SpeakerClusterPlan,
     SpeakerProfile,
     SpeakerSummary,
     TranscriptionResult,
     Utterance,
+)
+from .neural_voiceprint import (
+    WESPEAKER_EMBEDDING_MODEL,
+    WESPEAKER_EMBEDDING_VERSION,
 )
 from .voiceprint import (
     EMBEDDING_MODEL,
@@ -29,10 +35,13 @@ LEGACY_DIALOG_TITLE = "Старые записи"
 MEDIA_CLUSTER_SIMILARITY_THRESHOLD = 0.90
 MEDIA_KNOWN_SPEAKER_THRESHOLD = 0.92
 MEDIA_KNOWN_SPEAKER_MARGIN = 0.02
+NEURAL_KNOWN_SPEAKER_THRESHOLD = 0.74
+NEURAL_KNOWN_SPEAKER_MARGIN = 0.06
 MEDIA_MIN_CLUSTER_UTTERANCES = 3
 MEDIA_MIN_CLUSTER_SECONDS = 6.0
-STRONG_EXISTING_SPEAKER_THRESHOLD = 0.985
+STRONG_EXISTING_SPEAKER_THRESHOLD = 0.992
 DUPLICATE_SPEAKER_SIMILARITY_THRESHOLD = 0.99
+NEURAL_DUPLICATE_SPEAKER_SIMILARITY_THRESHOLD = 0.88
 SHORT_UNKNOWN_MAX_SECONDS = 3.0
 SHORT_CONTEXT_GAP_SECONDS = 2.0
 RESIDUAL_CONFIDENT_THRESHOLD = 0.965
@@ -128,6 +137,21 @@ class TranscriptRepository:
                 )
                 """
             )
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS dialog_summary (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dialog_id INTEGER NOT NULL REFERENCES dialog(id) ON DELETE CASCADE,
+                    model_name TEXT NOT NULL,
+                    model_label TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    summary_text TEXT NOT NULL,
+                    source_utterance_count INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    completed_at REAL NOT NULL
+                )
+                """
+            )
             self._ensure_column("utterances", "dialog_id", "INTEGER REFERENCES dialog(id)")
             self._ensure_column("utterances", "device_name", "TEXT")
             self._ensure_column("utterances", "speaker_id", "INTEGER REFERENCES speaker(id)")
@@ -160,6 +184,12 @@ class TranscriptRepository:
             )
             self._conn.execute(
                 """
+                CREATE INDEX IF NOT EXISTS idx_speaker_voiceprint_model_version_speaker
+                ON speaker_voiceprint(embedding_model, embedding_version, speaker_id)
+                """
+            )
+            self._conn.execute(
+                """
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_utterance_voiceprint_unique
                 ON utterance_voiceprint(utterance_id, embedding_model, embedding_version)
                 """
@@ -168,6 +198,12 @@ class TranscriptRepository:
                 """
                 CREATE INDEX IF NOT EXISTS idx_utterance_voiceprint_utterance_id
                 ON utterance_voiceprint(utterance_id)
+                """
+            )
+            self._conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS idx_dialog_summary_dialog_created
+                ON dialog_summary(dialog_id, created_at DESC, id DESC)
                 """
             )
             self._repair_speaker_duplicates_locked()
@@ -222,6 +258,10 @@ class TranscriptRepository:
                     f"DELETE FROM utterances WHERE id IN ({placeholders})",
                     utterance_ids,
                 )
+            self._conn.execute(
+                "DELETE FROM dialog_summary WHERE dialog_id = ?",
+                (dialog_id,),
+            )
             self._conn.execute("DELETE FROM dialog WHERE id = ?", (dialog_id,))
             self._cleanup_orphan_default_speakers_locked()
 
@@ -246,6 +286,106 @@ class TranscriptRepository:
                 """
             ).fetchall()
         return [self._row_to_dialog(row) for row in rows]
+
+    def insert_dialog_summary(
+        self,
+        dialog_id: int,
+        model_name: str,
+        model_label: str,
+        prompt_version: str,
+        summary_text: str,
+        source_utterance_count: int,
+        created_at: float | None = None,
+        completed_at: float | None = None,
+    ) -> DialogSummaryResult:
+        clean_summary = summary_text.strip()
+        if not clean_summary:
+            raise ValueError("Summary text cannot be empty.")
+        now = time.time()
+        started_at = now if created_at is None else created_at
+        finished_at = now if completed_at is None else completed_at
+        with self._lock, self._conn:
+            self._require_dialog_locked(dialog_id)
+            cursor = self._conn.execute(
+                """
+                INSERT INTO dialog_summary (
+                    dialog_id,
+                    model_name,
+                    model_label,
+                    prompt_version,
+                    summary_text,
+                    source_utterance_count,
+                    created_at,
+                    completed_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    dialog_id,
+                    model_name,
+                    model_label,
+                    prompt_version,
+                    clean_summary,
+                    int(source_utterance_count),
+                    float(started_at),
+                    float(finished_at),
+                ),
+            )
+            self._conn.execute(
+                "UPDATE dialog SET updated_at = ? WHERE id = ?",
+                (finished_at, dialog_id),
+            )
+            return self._get_dialog_summary_by_id_locked(int(cursor.lastrowid))
+
+    def list_dialog_summaries(self, dialog_id: int) -> list[DialogSummaryResult]:
+        with self._lock:
+            self._require_dialog_locked(dialog_id)
+            rows = self._conn.execute(
+                """
+                SELECT
+                    id,
+                    dialog_id,
+                    model_name,
+                    model_label,
+                    prompt_version,
+                    summary_text,
+                    source_utterance_count,
+                    created_at,
+                    completed_at
+                FROM dialog_summary
+                WHERE dialog_id = ?
+                ORDER BY created_at DESC, id DESC
+                """,
+                (dialog_id,),
+            ).fetchall()
+        return [self._row_to_dialog_summary(row) for row in rows]
+
+    def get_latest_dialog_summary(
+        self,
+        dialog_id: int,
+    ) -> DialogSummaryResult | None:
+        with self._lock:
+            self._require_dialog_locked(dialog_id)
+            row = self._conn.execute(
+                """
+                SELECT
+                    id,
+                    dialog_id,
+                    model_name,
+                    model_label,
+                    prompt_version,
+                    summary_text,
+                    source_utterance_count,
+                    created_at,
+                    completed_at
+                FROM dialog_summary
+                WHERE dialog_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT 1
+                """,
+                (dialog_id,),
+            ).fetchone()
+        return None if row is None else self._row_to_dialog_summary(row)
 
     def insert(self, result: TranscriptionResult, dialog_id: int) -> Utterance:
         with self._lock, self._conn:
@@ -283,29 +423,49 @@ class TranscriptRepository:
         cluster_results: Iterable[TranscriptionResult],
         dialog_id: int | None = None,
     ) -> dict[int, int | None]:
+        plan = self.plan_speaker_clusters(cluster_results, dialog_id=dialog_id)
+        assignments = dict(plan.assignments)
+        with self._lock, self._conn:
+            for cluster_id in plan.provisional_cluster_ids:
+                assignments[cluster_id] = self._create_speaker_locked()
+            self._repair_speaker_duplicates_locked()
+        return assignments
+
+    def plan_speaker_clusters(
+        self,
+        cluster_results: Iterable[TranscriptionResult],
+        dialog_id: int | None = None,
+    ) -> SpeakerClusterPlan:
         clean_results = [
             result
             for result in cluster_results
             if result.source == "remote"
             and result.local_cluster_id is not None
-            and result.speaker_voiceprint
+            and (result.speaker_voiceprint or result.clustering_voiceprint)
         ]
         if not clean_results:
-            return {}
+            return SpeakerClusterPlan(assignments={})
+        with self._lock:
+            assignments, provisional = self._plan_media_speaker_clusters_locked(
+                clean_results,
+                dialog_id,
+            )
+        return SpeakerClusterPlan(
+            assignments=assignments,
+            provisional_cluster_ids=frozenset(provisional),
+        )
+
+    def create_speaker(self) -> int:
         with self._lock, self._conn:
-            speaker_ids = self._assign_media_speakers_locked(clean_results, dialog_id)
-            self._repair_speaker_duplicates_locked()
-        assignments: dict[int, int | None] = {}
-        for result, speaker_id in zip(clean_results, speaker_ids):
-            if result.local_cluster_id is not None:
-                assignments[result.local_cluster_id] = speaker_id
-        return assignments
+            return self._create_speaker_locked()
 
     def insert_assigned_result(
         self,
         result: TranscriptionResult,
         dialog_id: int,
         speaker_id: int | None,
+        *,
+        run_repairs: bool = True,
     ) -> Utterance:
         with self._lock, self._conn:
             self._require_dialog_locked(dialog_id)
@@ -319,10 +479,25 @@ class TranscriptRepository:
                 dialog_id,
                 speaker_id=resolved_speaker_id,
             )
-            self._assign_short_unknown_speakers_locked(dialog_id)
-            self._assign_residual_unknown_speakers_locked(dialog_id)
-            self._repair_speaker_duplicates_locked()
+            if run_repairs:
+                self._assign_short_unknown_speakers_locked(dialog_id)
+                self._assign_residual_unknown_speakers_locked(dialog_id)
+                self._repair_speaker_duplicates_locked()
             return self._get_utterance_by_id_locked(utterance.id)
+
+    def finalize_dialog_speakers(self, dialog_id: int) -> int:
+        with self._lock, self._conn:
+            self._require_dialog_locked(dialog_id)
+            changed = self._assign_short_unknown_speakers_locked(dialog_id)
+            changed += self._assign_residual_unknown_speakers_locked(dialog_id)
+            changed += self._repair_speaker_duplicates_locked()
+            self._cleanup_orphan_default_speakers_locked()
+            if changed:
+                self._conn.execute(
+                    "UPDATE dialog SET updated_at = ? WHERE id = ?",
+                    (time.time(), dialog_id),
+                )
+            return changed
 
     def cleanup_orphan_default_speakers(self) -> None:
         with self._lock, self._conn:
@@ -352,10 +527,59 @@ class TranscriptRepository:
     ) -> list[tuple[int, float, bool]]:
         with self._lock:
             ranked = self._rank_speaker_scores_locked(vector, dialog_id=dialog_id)
+            if not ranked:
+                ranked = self._rank_speaker_scores_locked(
+                    vector,
+                    dialog_id=dialog_id,
+                    embedding_model=WESPEAKER_EMBEDDING_MODEL,
+                    embedding_version=WESPEAKER_EMBEDDING_VERSION,
+                )
         return [
             (profile.speaker_id, score, profile.is_stable)
             for profile, score, _ in ranked
         ]
+
+    def score_voiceprints_against_speakers(
+        self,
+        vectors: list[list[float]],
+        dialog_id: int | None = None,
+    ) -> list[list[tuple[int, float, bool]]]:
+        if not vectors:
+            return []
+        with self._lock:
+            current_dialog_speakers = (
+                self._dialog_canonical_speaker_ids_locked(dialog_id)
+                if dialog_id is not None
+                else set()
+            )
+            legacy_index = self._speaker_profile_index_locked(
+                EMBEDDING_MODEL,
+                EMBEDDING_VERSION,
+            )
+            neural_index = self._speaker_profile_index_locked(
+                WESPEAKER_EMBEDDING_MODEL,
+                WESPEAKER_EMBEDDING_VERSION,
+            )
+            ranked_vectors: list[list[tuple[int, float, bool]]] = []
+            for vector in vectors:
+                ranked = self._rank_speaker_scores_from_index(
+                    vector,
+                    *legacy_index,
+                    current_dialog_speakers=current_dialog_speakers,
+                )
+                if not ranked:
+                    ranked = self._rank_speaker_scores_from_index(
+                        vector,
+                        *neural_index,
+                        current_dialog_speakers=current_dialog_speakers,
+                    )
+                ranked_vectors.append(
+                    [
+                        (profile.speaker_id, score, profile.is_stable)
+                        for profile, score, _ in ranked
+                    ]
+                )
+            return ranked_vectors
 
     def repair_speaker_duplicates(self) -> int:
         with self._lock, self._conn:
@@ -674,6 +898,45 @@ class TranscriptRepository:
             last_utterance_at=None if last_utterance_at is None else float(last_utterance_at),
         )
 
+    @staticmethod
+    def _row_to_dialog_summary(row: sqlite3.Row) -> DialogSummaryResult:
+        return DialogSummaryResult(
+            id=int(row["id"]),
+            dialog_id=int(row["dialog_id"]),
+            model_name=row["model_name"],
+            model_label=row["model_label"],
+            prompt_version=row["prompt_version"],
+            summary_text=row["summary_text"],
+            source_utterance_count=int(row["source_utterance_count"]),
+            created_at=float(row["created_at"]),
+            completed_at=float(row["completed_at"]),
+        )
+
+    def _get_dialog_summary_by_id_locked(
+        self,
+        summary_id: int,
+    ) -> DialogSummaryResult:
+        row = self._conn.execute(
+            """
+            SELECT
+                id,
+                dialog_id,
+                model_name,
+                model_label,
+                prompt_version,
+                summary_text,
+                source_utterance_count,
+                created_at,
+                completed_at
+            FROM dialog_summary
+            WHERE id = ?
+            """,
+            (summary_id,),
+        ).fetchone()
+        if row is None:
+            raise RuntimeError(f"Inserted dialog summary was not found: {summary_id}")
+        return self._row_to_dialog_summary(row)
+
     def _insert_result_locked(
         self,
         result: TranscriptionResult,
@@ -723,6 +986,15 @@ class TranscriptRepository:
                 quality=result.voiceprint_quality
                 or self._default_voiceprint_quality(result),
             )
+        if result.source == "remote" and result.clustering_voiceprint is not None:
+            self._insert_utterance_voiceprint_locked(
+                utterance_id=utterance_id,
+                vector=result.clustering_voiceprint,
+                quality=result.voiceprint_quality
+                or self._default_voiceprint_quality(result),
+                embedding_model=WESPEAKER_EMBEDDING_MODEL,
+                embedding_version=WESPEAKER_EMBEDDING_VERSION,
+            )
         if (
             speaker_id is not None
             and result.speaker_voiceprint is not None
@@ -732,6 +1004,18 @@ class TranscriptRepository:
                 speaker_id=speaker_id,
                 vector=result.speaker_voiceprint,
                 source_utterance_id=utterance_id,
+            )
+        if (
+            speaker_id is not None
+            and result.clustering_voiceprint is not None
+            and self._result_voiceprint_is_confirmed(result)
+        ):
+            self._insert_voiceprint_locked(
+                speaker_id=speaker_id,
+                vector=result.clustering_voiceprint,
+                source_utterance_id=utterance_id,
+                embedding_model=WESPEAKER_EMBEDDING_MODEL,
+                embedding_version=WESPEAKER_EMBEDDING_VERSION,
             )
         return self._get_utterance_by_id_locked(utterance_id)
 
@@ -750,15 +1034,28 @@ class TranscriptRepository:
     ) -> int | None:
         if result.assigned_speaker_id is not None:
             return self._resolve_canonical_speaker_id_locked(result.assigned_speaker_id)
-        if result.source != "remote" or not result.speaker_voiceprint:
+        if result.source != "remote" or not (
+            result.speaker_voiceprint or result.clustering_voiceprint
+        ):
             return None
 
-        speaker_id = self._match_existing_speaker_locked(
-            result.speaker_voiceprint,
-            threshold=VOICEPRINT_SIMILARITY_THRESHOLD,
-            margin=VOICEPRINT_MATCH_MARGIN,
-            dialog_id=dialog_id,
-        )
+        speaker_id = None
+        if result.clustering_voiceprint:
+            speaker_id = self._match_existing_speaker_locked(
+                result.clustering_voiceprint,
+                threshold=NEURAL_KNOWN_SPEAKER_THRESHOLD,
+                margin=NEURAL_KNOWN_SPEAKER_MARGIN,
+                dialog_id=dialog_id,
+                embedding_model=WESPEAKER_EMBEDDING_MODEL,
+                embedding_version=WESPEAKER_EMBEDDING_VERSION,
+            )
+        if speaker_id is None and result.speaker_voiceprint:
+            speaker_id = self._match_existing_speaker_locked(
+                result.speaker_voiceprint,
+                threshold=VOICEPRINT_SIMILARITY_THRESHOLD,
+                margin=VOICEPRINT_MATCH_MARGIN,
+                dialog_id=dialog_id,
+            )
         if speaker_id is not None:
             return speaker_id
         return self._create_speaker_locked()
@@ -768,37 +1065,111 @@ class TranscriptRepository:
         results: list[TranscriptionResult],
         dialog_id: int | None = None,
     ) -> list[int | None]:
+        cluster_assignments, provisional = self._plan_media_speaker_clusters_locked(
+            results,
+            dialog_id,
+        )
+        for cluster_id in sorted(provisional):
+            cluster_assignments[cluster_id] = self._create_speaker_locked()
+
         assignments: list[int | None] = [None] * len(results)
-        clusters: dict[int, list[int]] = {}
         for index, result in enumerate(results):
             if result.assigned_speaker_id is not None:
                 assignments[index] = self._resolve_canonical_speaker_id_locked(
                     result.assigned_speaker_id
                 )
                 continue
-            if (
-                result.source != "remote"
-                or result.local_cluster_id is None
-                or not result.speaker_voiceprint
-            ):
-                continue
-            clusters.setdefault(result.local_cluster_id, []).append(index)
+            if result.local_cluster_id is not None:
+                assignments[index] = cluster_assignments.get(result.local_cluster_id)
+        return assignments
 
-        for result_indexes in clusters.values():
-            vectors = [
+    def _plan_media_speaker_clusters_locked(
+        self,
+        results: list[TranscriptionResult],
+        dialog_id: int | None,
+    ) -> tuple[dict[int, int | None], set[int]]:
+        clusters: dict[int, list[int]] = {}
+        assignments: dict[int, int | None] = {}
+        provisional: set[int] = set()
+        legacy_index = self._speaker_profile_index_locked(
+            EMBEDDING_MODEL,
+            EMBEDDING_VERSION,
+        )
+        neural_index = self._speaker_profile_index_locked(
+            WESPEAKER_EMBEDDING_MODEL,
+            WESPEAKER_EMBEDDING_VERSION,
+        )
+        current_dialog_speakers = (
+            self._dialog_canonical_speaker_ids_locked(dialog_id)
+            if dialog_id is not None
+            else set()
+        )
+        for index, result in enumerate(results):
+            cluster_id = result.local_cluster_id
+            if result.assigned_speaker_id is not None and cluster_id is not None:
+                assignments[cluster_id] = self._resolve_canonical_speaker_id_locked(
+                    result.assigned_speaker_id
+                )
+                continue
+            if (
+                result.source == "remote"
+                and cluster_id is not None
+                and (result.speaker_voiceprint or result.clustering_voiceprint)
+            ):
+                clusters.setdefault(cluster_id, []).append(index)
+
+        for cluster_id, result_indexes in clusters.items():
+            if cluster_id in assignments:
+                continue
+            neural_vectors = [
+                results[index].clustering_voiceprint
+                for index in result_indexes
+                if results[index].clustering_voiceprint
+            ]
+            legacy_vectors = [
                 results[index].speaker_voiceprint
                 for index in result_indexes
                 if results[index].speaker_voiceprint
             ]
+            vectors = neural_vectors or legacy_vectors
             if not vectors:
                 continue
             centroid = self._centroid(vectors)
             speaker_id = self._match_existing_speaker_locked(
                 centroid,
-                threshold=MEDIA_KNOWN_SPEAKER_THRESHOLD,
-                margin=MEDIA_KNOWN_SPEAKER_MARGIN,
+                threshold=(
+                    NEURAL_KNOWN_SPEAKER_THRESHOLD
+                    if neural_vectors
+                    else MEDIA_KNOWN_SPEAKER_THRESHOLD
+                ),
+                margin=(
+                    NEURAL_KNOWN_SPEAKER_MARGIN
+                    if neural_vectors
+                    else MEDIA_KNOWN_SPEAKER_MARGIN
+                ),
                 dialog_id=dialog_id,
+                embedding_model=(
+                    WESPEAKER_EMBEDDING_MODEL
+                    if neural_vectors
+                    else EMBEDDING_MODEL
+                ),
+                embedding_version=(
+                    WESPEAKER_EMBEDDING_VERSION
+                    if neural_vectors
+                    else EMBEDDING_VERSION
+                ),
+                profile_index=neural_index if neural_vectors else legacy_index,
+                current_dialog_speakers=current_dialog_speakers,
             )
+            if speaker_id is None and neural_vectors and legacy_vectors:
+                speaker_id = self._match_existing_speaker_locked(
+                    self._centroid(legacy_vectors),
+                    threshold=MEDIA_KNOWN_SPEAKER_THRESHOLD,
+                    margin=MEDIA_KNOWN_SPEAKER_MARGIN,
+                    dialog_id=dialog_id,
+                    profile_index=legacy_index,
+                    current_dialog_speakers=current_dialog_speakers,
+                )
             total_seconds = sum(
                 max(0.0, results[index].ended_at - results[index].started_at)
                 for index in result_indexes
@@ -807,13 +1178,10 @@ class TranscriptRepository:
                 len(result_indexes) >= MEDIA_MIN_CLUSTER_UTTERANCES
                 or total_seconds >= MEDIA_MIN_CLUSTER_SECONDS
             )
+            assignments[cluster_id] = speaker_id
             if speaker_id is None and is_stable_cluster:
-                speaker_id = self._create_speaker_locked()
-            if speaker_id is None:
-                continue
-            for index in result_indexes:
-                assignments[index] = speaker_id
-        return assignments
+                provisional.add(cluster_id)
+        return assignments, provisional
 
     def _match_existing_speaker_locked(
         self,
@@ -821,70 +1189,42 @@ class TranscriptRepository:
         threshold: float = VOICEPRINT_SIMILARITY_THRESHOLD,
         margin: float = VOICEPRINT_MATCH_MARGIN,
         dialog_id: int | None = None,
+        embedding_model: str = EMBEDDING_MODEL,
+        embedding_version: str = EMBEDDING_VERSION,
+        profile_index: tuple[
+            dict[int, SpeakerProfile],
+            dict[int, list[list[float]]],
+        ] | None = None,
+        current_dialog_speakers: set[int] | None = None,
     ) -> int | None:
-        if dialog_id is not None:
-            ranked_with_tiers = self._rank_speaker_scores_locked(
-                vector,
-                dialog_id=dialog_id,
-            )
-            if not ranked_with_tiers:
-                return None
-            best_profile, best_score, best_tier = ranked_with_tiers[0]
-            if best_score < threshold:
-                return None
-            same_tier_scores = [
-                score
-                for _, score, tier in ranked_with_tiers[1:]
-                if tier == best_tier
-            ]
-            second_same_tier = same_tier_scores[0] if same_tier_scores else -1.0
-            if best_tier == 0:
-                if not same_tier_scores or best_score - second_same_tier >= margin:
-                    return best_profile.speaker_id
-                if best_profile.is_stable and best_score >= STRONG_EXISTING_SPEAKER_THRESHOLD:
-                    return best_profile.speaker_id
-                return None
-            if best_tier == 1 and (
-                best_score - second_same_tier >= margin
-                or best_score >= STRONG_EXISTING_SPEAKER_THRESHOLD
-            ):
-                return best_profile.speaker_id
-            if best_tier == 2 and best_profile.is_stable:
-                if (
-                    best_score - second_same_tier >= margin
-                    or best_score >= STRONG_EXISTING_SPEAKER_THRESHOLD
-                ):
-                    return best_profile.speaker_id
-            return None
-
-        profiles = {
-            profile.speaker_id: profile for profile in self._speaker_profiles_locked()
-        }
-        profile_scores = self._speaker_profile_scores_locked(vector)
-        ranked_scores = sorted(
-            (
-                (profiles[speaker_id], score)
-                for speaker_id, score in profile_scores.items()
-                if speaker_id in profiles
-            ),
-            key=lambda item: item[1],
-            reverse=True,
+        profiles, vectors_by_speaker = profile_index or self._speaker_profile_index_locked(
+            embedding_model,
+            embedding_version,
         )
-        if not ranked_scores:
+        dialog_speakers = (
+            current_dialog_speakers
+            if current_dialog_speakers is not None
+            else (
+                self._dialog_canonical_speaker_ids_locked(dialog_id)
+                if dialog_id is not None
+                else set()
+            )
+        )
+        ranked_with_tiers = self._rank_speaker_scores_from_index(
+            vector,
+            profiles,
+            vectors_by_speaker,
+            current_dialog_speakers=dialog_speakers,
+        )
+        if not ranked_with_tiers:
             return None
-        best_profile, best_score = ranked_scores[0]
+        best_profile, best_score, _ = ranked_with_tiers[0]
         if best_score < threshold:
             return None
-        if best_profile.is_default_name and not best_profile.is_stable:
-            second_score = ranked_scores[1][1] if len(ranked_scores) > 1 else -1.0
-            if best_score - second_score >= margin:
-                return best_profile.speaker_id
-            return None
-
         meaningful_scores = [
             score
-            for profile, score in ranked_scores[1:]
-            if profile.is_stable or not profile.is_default_name
+            for profile, score, tier in ranked_with_tiers[1:]
+            if profile.is_stable or not profile.is_default_name or tier == 0
         ]
         second_score = meaningful_scores[0] if meaningful_scores else -1.0
         has_clear_margin = best_score - second_score >= margin
@@ -892,6 +1232,8 @@ class TranscriptRepository:
             best_profile.is_stable
             and best_score >= STRONG_EXISTING_SPEAKER_THRESHOLD
         )
+        if best_profile.is_default_name and not best_profile.is_stable:
+            return best_profile.speaker_id if has_clear_margin else None
         if has_clear_margin or has_strong_stable_match:
             return best_profile.speaker_id
         return None
@@ -996,6 +1338,8 @@ class TranscriptRepository:
         utterance_id: int,
         vector: list[float],
         quality: dict[str, object] | None = None,
+        embedding_model: str = EMBEDDING_MODEL,
+        embedding_version: str = EMBEDDING_VERSION,
     ) -> None:
         self._conn.execute(
             """
@@ -1011,15 +1355,30 @@ class TranscriptRepository:
             """,
             (
                 utterance_id,
-                EMBEDDING_MODEL,
-                EMBEDDING_VERSION,
+                embedding_model,
+                embedding_version,
                 json.dumps(vector, separators=(",", ":")),
                 json.dumps(quality or {}, separators=(",", ":")),
                 time.time(),
             ),
         )
 
-    def _speaker_profiles_locked(self) -> list[SpeakerProfile]:
+    def _speaker_profiles_locked(
+        self,
+        embedding_model: str = EMBEDDING_MODEL,
+        embedding_version: str = EMBEDDING_VERSION,
+    ) -> list[SpeakerProfile]:
+        profiles, _ = self._speaker_profile_index_locked(
+            embedding_model,
+            embedding_version,
+        )
+        return list(profiles.values())
+
+    def _speaker_profile_index_locked(
+        self,
+        embedding_model: str,
+        embedding_version: str,
+    ) -> tuple[dict[int, SpeakerProfile], dict[int, list[list[float]]]]:
         speaker_rows = {
             int(row["id"]): row
             for row in self._conn.execute(
@@ -1029,6 +1388,7 @@ class TranscriptRepository:
                 """
             ).fetchall()
         }
+        canonical_ids = self._canonical_speaker_ids_from_rows(speaker_rows)
         utterance_counts: dict[int, int] = {}
         for row in self._conn.execute(
             """
@@ -1038,7 +1398,8 @@ class TranscriptRepository:
             GROUP BY speaker_id
             """
         ).fetchall():
-            canonical_id = self._resolve_canonical_speaker_id_locked(int(row["speaker_id"]))
+            raw_speaker_id = int(row["speaker_id"])
+            canonical_id = canonical_ids.get(raw_speaker_id, raw_speaker_id)
             utterance_counts[canonical_id] = (
                 utterance_counts.get(canonical_id, 0) + int(row["count"])
             )
@@ -1050,7 +1411,7 @@ class TranscriptRepository:
             FROM speaker_voiceprint
             WHERE embedding_model = ? AND embedding_version = ?
             """,
-            (EMBEDDING_MODEL, EMBEDDING_VERSION),
+            (embedding_model, embedding_version),
         ).fetchall():
             try:
                 vector = json.loads(row["vector_json"])
@@ -1058,66 +1419,128 @@ class TranscriptRepository:
                 continue
             if not isinstance(vector, list) or not vector:
                 continue
-            canonical_id = self._resolve_canonical_speaker_id_locked(int(row["speaker_id"]))
+            raw_speaker_id = int(row["speaker_id"])
+            canonical_id = canonical_ids.get(raw_speaker_id, raw_speaker_id)
             vectors_by_speaker.setdefault(canonical_id, []).append(
                 [float(value) for value in vector]
             )
 
-        profiles: list[SpeakerProfile] = []
+        profiles: dict[int, SpeakerProfile] = {}
         for speaker_id, vectors in vectors_by_speaker.items():
             row = speaker_rows.get(speaker_id)
             if row is None:
                 continue
             display_name = str(row["display_name"])
-            profiles.append(
-                SpeakerProfile(
-                    speaker_id=speaker_id,
-                    display_name=display_name,
-                    utterance_count=utterance_counts.get(speaker_id, 0),
-                    voiceprint_count=len(vectors),
-                    centroid=self._centroid(vectors),
-                    is_default_name=display_name == f"Собеседник_{speaker_id}",
-                )
+            profiles[speaker_id] = SpeakerProfile(
+                speaker_id=speaker_id,
+                display_name=display_name,
+                utterance_count=utterance_counts.get(speaker_id, 0),
+                voiceprint_count=len(vectors),
+                centroid=self._centroid(vectors),
+                is_default_name=display_name == f"Собеседник_{speaker_id}",
             )
-        return profiles
+        return profiles, vectors_by_speaker
 
-    def _speaker_profile_scores_locked(self, vector: list[float]) -> dict[int, float]:
+    @staticmethod
+    def _canonical_speaker_ids_from_rows(
+        speaker_rows: dict[int, sqlite3.Row],
+    ) -> dict[int, int]:
+        resolved: dict[int, int] = {}
+        for speaker_id in speaker_rows:
+            path: list[int] = []
+            seen: set[int] = set()
+            current = speaker_id
+            while current not in seen:
+                seen.add(current)
+                path.append(current)
+                row = speaker_rows.get(current)
+                if row is None or row["canonical_speaker_id"] is None:
+                    break
+                parent = int(row["canonical_speaker_id"])
+                if parent not in speaker_rows:
+                    break
+                current = parent
+            canonical_id = current
+            for visited in path:
+                resolved[visited] = canonical_id
+        return resolved
+
+    def _speaker_profile_scores_locked(
+        self,
+        vector: list[float],
+        embedding_model: str = EMBEDDING_MODEL,
+        embedding_version: str = EMBEDDING_VERSION,
+    ) -> dict[int, float]:
+        _, vectors_by_speaker = self._speaker_profile_index_locked(
+            embedding_model,
+            embedding_version,
+        )
+        return self._speaker_scores_from_vectors(vector, vectors_by_speaker)
+
+    def _speaker_scores_from_vectors(
+        self,
+        vector: list[float],
+        vectors_by_speaker: dict[int, list[list[float]]],
+    ) -> dict[int, float]:
         scores: dict[int, float] = {}
-        for row in self._conn.execute(
-            """
-            SELECT speaker_id, vector_json
-            FROM speaker_voiceprint
-            WHERE embedding_model = ? AND embedding_version = ?
-            """,
-            (EMBEDDING_MODEL, EMBEDDING_VERSION),
-        ).fetchall():
-            try:
-                existing_vector = json.loads(row["vector_json"])
-            except json.JSONDecodeError:
+        for speaker_id, profile_vectors in vectors_by_speaker.items():
+            compatible = [
+                existing
+                for existing in profile_vectors
+                if len(existing) == len(vector)
+            ]
+            if not compatible:
                 continue
-            if not isinstance(existing_vector, list) or not existing_vector:
-                continue
-            speaker_id = self._resolve_canonical_speaker_id_locked(int(row["speaker_id"]))
-            score = cosine_similarity(vector, [float(value) for value in existing_vector])
-            if score > scores.get(speaker_id, -1.0):
-                scores[speaker_id] = score
+            centroid_score = cosine_similarity(vector, self._centroid(compatible))
+            individual_scores = sorted(
+                (cosine_similarity(vector, existing) for existing in compatible),
+                reverse=True,
+            )
+            # A canonical speaker can have several acoustic modes after an
+            # explicit merge (different microphones/calls). Small profiles use
+            # their nearest prototype; established profiles require support
+            # from several close samples instead of trusting one lucky match.
+            top_count = min(3, max(1, len(individual_scores) // 6 + 1))
+            top_mean = sum(individual_scores[:top_count]) / top_count
+            scores[speaker_id] = (centroid_score * 0.1) + (top_mean * 0.9)
         return scores
 
     def _rank_speaker_scores_locked(
         self,
         vector: list[float],
         dialog_id: int | None = None,
+        embedding_model: str = EMBEDDING_MODEL,
+        embedding_version: str = EMBEDDING_VERSION,
     ) -> list[tuple[SpeakerProfile, float, int]]:
-        profiles = {
-            profile.speaker_id: profile for profile in self._speaker_profiles_locked()
-        }
+        profiles, vectors_by_speaker = self._speaker_profile_index_locked(
+            embedding_model,
+            embedding_version,
+        )
         current_dialog_speakers = (
             self._dialog_canonical_speaker_ids_locked(dialog_id)
             if dialog_id is not None
             else set()
         )
+        return self._rank_speaker_scores_from_index(
+            vector,
+            profiles,
+            vectors_by_speaker,
+            current_dialog_speakers=current_dialog_speakers,
+        )
+
+    def _rank_speaker_scores_from_index(
+        self,
+        vector: list[float],
+        profiles: dict[int, SpeakerProfile],
+        vectors_by_speaker: dict[int, list[list[float]]],
+        *,
+        current_dialog_speakers: set[int],
+    ) -> list[tuple[SpeakerProfile, float, int]]:
         ranked: list[tuple[SpeakerProfile, float, int]] = []
-        for speaker_id, score in self._speaker_profile_scores_locked(vector).items():
+        for speaker_id, score in self._speaker_scores_from_vectors(
+            vector,
+            vectors_by_speaker,
+        ).items():
             profile = profiles.get(speaker_id)
             if profile is None:
                 continue
@@ -1128,7 +1551,15 @@ class TranscriptRepository:
             else:
                 tier = 2
             ranked.append((profile, score, tier))
-        return sorted(ranked, key=lambda item: (item[2], -item[1]))
+        return sorted(
+            ranked,
+            key=lambda item: (
+                -item[1],
+                item[2],
+                -int(item[0].is_stable),
+                item[0].speaker_id,
+            ),
+        )
 
     def _dialog_canonical_speaker_ids_locked(self, dialog_id: int) -> set[int]:
         rows = self._conn.execute(
@@ -1152,12 +1583,30 @@ class TranscriptRepository:
             for profile in self._speaker_profiles_locked()
             if profile.is_default_name and profile.centroid
         ]
+        neural_profiles = {
+            profile.speaker_id: profile
+            for profile in self._speaker_profiles_locked(
+                embedding_model=WESPEAKER_EMBEDDING_MODEL,
+                embedding_version=WESPEAKER_EMBEDDING_VERSION,
+            )
+        }
         pairs: list[tuple[float, SpeakerProfile, SpeakerProfile]] = []
         for left_index, left in enumerate(profiles):
             for right in profiles[left_index + 1 :]:
                 score = cosine_similarity(left.centroid, right.centroid)
-                if score >= DUPLICATE_SPEAKER_SIMILARITY_THRESHOLD:
-                    pairs.append((score, left, right))
+                if score < DUPLICATE_SPEAKER_SIMILARITY_THRESHOLD:
+                    continue
+                left_neural = neural_profiles.get(left.speaker_id)
+                right_neural = neural_profiles.get(right.speaker_id)
+                if left_neural is None or right_neural is None:
+                    continue
+                neural_score = cosine_similarity(
+                    left_neural.centroid,
+                    right_neural.centroid,
+                )
+                if neural_score < NEURAL_DUPLICATE_SPEAKER_SIMILARITY_THRESHOLD:
+                    continue
+                pairs.append((score, left, right))
         pairs.sort(key=lambda item: item[0], reverse=True)
 
         merged_sources: set[int] = set()
@@ -1262,10 +1711,6 @@ class TranscriptRepository:
                 "UPDATE utterances SET speaker_id = ? WHERE id = ?",
                 (previous_speaker_id, utterance_id),
             )
-            self._insert_confirmed_voiceprint_from_utterance_locked(
-                speaker_id=previous_speaker_id,
-                utterance_id=utterance_id,
-            )
             changed += 1
         return changed
 
@@ -1291,12 +1736,14 @@ class TranscriptRepository:
             utterance_id = int(row["id"])
             vector, quality = self._utterance_voiceprint_locked(utterance_id)
             speaker_id: int | None = None
+            matched_by_voiceprint = False
             if vector is not None:
                 speaker_id = self._match_residual_voiceprint_locked(
                     vector,
                     quality,
                     dialog_id,
                 )
+                matched_by_voiceprint = speaker_id is not None
             if speaker_id is None:
                 speaker_id = self._contextual_speaker_for_unknown_locked(
                     rows,
@@ -1310,10 +1757,11 @@ class TranscriptRepository:
                 "UPDATE utterances SET speaker_id = ? WHERE id = ?",
                 (speaker_id, utterance_id),
             )
-            self._insert_confirmed_voiceprint_from_utterance_locked(
-                speaker_id=speaker_id,
-                utterance_id=utterance_id,
-            )
+            if matched_by_voiceprint:
+                self._insert_confirmed_voiceprint_from_utterance_locked(
+                    speaker_id=speaker_id,
+                    utterance_id=utterance_id,
+                )
             changed += 1
         return changed
 
@@ -1630,7 +2078,12 @@ class TranscriptRepository:
         return self._row_to_dialog(row)
 
     def _insert_voiceprint_locked(
-        self, speaker_id: int, vector: list[float], source_utterance_id: int
+        self,
+        speaker_id: int,
+        vector: list[float],
+        source_utterance_id: int,
+        embedding_model: str = EMBEDDING_MODEL,
+        embedding_version: str = EMBEDDING_VERSION,
     ) -> None:
         existing = self._conn.execute(
             """
@@ -1642,7 +2095,7 @@ class TranscriptRepository:
               AND embedding_version = ?
             LIMIT 1
             """,
-            (speaker_id, source_utterance_id, EMBEDDING_MODEL, EMBEDDING_VERSION),
+            (speaker_id, source_utterance_id, embedding_model, embedding_version),
         ).fetchone()
         if existing is not None:
             return
@@ -1660,8 +2113,8 @@ class TranscriptRepository:
             """,
             (
                 speaker_id,
-                EMBEDDING_MODEL,
-                EMBEDDING_VERSION,
+                embedding_model,
+                embedding_version,
                 json.dumps(vector, separators=(",", ":")),
                 source_utterance_id,
                 time.time(),

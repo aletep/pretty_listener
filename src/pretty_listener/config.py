@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import ctypes
 import os
+import sys
 from pathlib import Path
 
 APP_NAME = "Pretty Listener"
@@ -86,6 +88,12 @@ def unsafe_transcription_workers_allowed() -> bool:
 
 
 def available_memory_mb() -> int | None:
+    if sys.platform.startswith("win"):
+        return _windows_available_memory_mb()
+    return _linux_available_memory_mb()
+
+
+def _linux_available_memory_mb() -> int | None:
     try:
         with Path("/proc/meminfo").open("r", encoding="utf-8") as handle:
             for line in handle:
@@ -98,6 +106,31 @@ def available_memory_mb() -> int | None:
     except ValueError:
         return None
     return None
+
+
+def _windows_available_memory_mb() -> int | None:
+    class MemoryStatusEx(ctypes.Structure):
+        _fields_ = [
+            ("dwLength", ctypes.c_ulong),
+            ("dwMemoryLoad", ctypes.c_ulong),
+            ("ullTotalPhys", ctypes.c_ulonglong),
+            ("ullAvailPhys", ctypes.c_ulonglong),
+            ("ullTotalPageFile", ctypes.c_ulonglong),
+            ("ullAvailPageFile", ctypes.c_ulonglong),
+            ("ullTotalVirtual", ctypes.c_ulonglong),
+            ("ullAvailVirtual", ctypes.c_ulonglong),
+            ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+        ]
+
+    status = MemoryStatusEx()
+    status.dwLength = ctypes.sizeof(status)
+    try:
+        success = ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    except Exception:
+        return None
+    if not success:
+        return None
+    return max(0, int(status.ullAvailPhys // (1024 * 1024)))
 
 
 def transcription_model_memory_mb(model_size: str | None) -> int:
@@ -163,14 +196,17 @@ def transcription_worker_count(
     runtime: object | None = None,
     user_limit: int | None = None,
 ) -> int:
-    workers = memory_safe_worker_count(model_size, runtime=runtime)
     if user_limit is not None:
         try:
-            limit = int(user_limit)
+            workers = int(user_limit)
         except (TypeError, ValueError):
-            limit = 0
-        if limit > 0:
-            workers = min(workers, limit)
+            workers = 0
+        if workers > 0:
+            env_limit = _env_worker_limit()
+            if env_limit is not None:
+                workers = min(workers, env_limit)
+            return max(1, min(workers, os.cpu_count() or 1))
+    workers = memory_safe_worker_count(model_size, runtime=runtime)
     return max(1, workers)
 
 
@@ -178,6 +214,10 @@ TRANSCRIPTION_WORKERS = transcription_worker_count()
 
 
 def data_dir() -> Path:
+    if sys.platform.startswith("win"):
+        base = os.environ.get("LOCALAPPDATA")
+        root = Path(base) if base else Path.home() / "AppData" / "Local"
+        return root / APP_NAME
     base = os.environ.get("XDG_DATA_HOME")
     if base:
         root = Path(base)

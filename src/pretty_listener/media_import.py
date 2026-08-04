@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import time
 import wave
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -32,6 +32,7 @@ from .transcription import (
     WhisperRuntime,
     _analysis_percent,
     _put_event,
+    _shutdown_executor,
     _transcribe_turns,
     turns_to_assignment_results,
 )
@@ -75,6 +76,7 @@ class MediaFileAnalysis:
     turns: list[SpeakerTurn]
     warnings: list[str]
     job_id: str | None = None
+    temporary_audio_path: str | None = None
 
 
 def missing_media_tools() -> list[str]:
@@ -192,6 +194,7 @@ def analyze_media_file(
     logger = get_logger()
     path = Path(media_path)
     wav_path: Path | None = None
+    keep_wav = False
     warnings: list[str] = []
     label = relative_path
     logger.info("media analysis started job_id=%s file=%s", job_id, relative_path)
@@ -242,8 +245,19 @@ def analyze_media_file(
             device_name=f"media:{relative_path}",
             progress_callback=progress_callback,
         )
+        timeline_origin = timeline_started_at + timeline_offset_seconds
+        referenced_turns = [
+            replace(
+                turn,
+                pcm_bytes=b"",
+                audio_path=str(wav_path),
+                audio_start_seconds=max(0.0, turn.started_at - timeline_origin),
+                audio_end_seconds=max(0.0, turn.ended_at - timeline_origin),
+            )
+            for turn in turns
+        ]
         if job_id is not None and dialog_id is not None:
-            cluster_results = turns_to_assignment_results(turns)
+            cluster_results = turns_to_assignment_results(referenced_turns)
             if cluster_results:
                 _put_event(
                     event_queue,
@@ -258,19 +272,21 @@ def analyze_media_file(
             event_queue,
             job_id,
             "turn_cutting",
-            len(turns),
-            len(turns),
+            len(referenced_turns),
+            len(referenced_turns),
             45,
             label,
-            f"{len(turns)} turns",
+            f"{len(referenced_turns)} turns",
         )
+        keep_wav = bool(referenced_turns)
         return MediaFileAnalysis(
             media_path=str(path),
             relative_path=relative_path,
             duration_seconds=duration_seconds,
-            turns=turns,
+            turns=referenced_turns,
             warnings=warnings,
             job_id=job_id,
+            temporary_audio_path=str(wav_path) if keep_wav else None,
         )
     except RuntimeError as exc:
         logger.exception("media analysis failed job_id=%s file=%s", job_id, relative_path)
@@ -294,7 +310,7 @@ def analyze_media_file(
             job_id=job_id,
         )
     finally:
-        if wav_path is not None:
+        if wav_path is not None and not keep_wav:
             wav_path.unlink(missing_ok=True)
 
 
@@ -650,10 +666,10 @@ class MediaImportService:
                 break
         return events
 
-    def stop(self, wait: bool = True) -> None:
+    def stop(self, wait: bool = True, force: bool = False) -> None:
         if self._executor is None:
             return
-        self._executor.shutdown(wait=wait, cancel_futures=True)
+        _shutdown_executor(self._executor, wait=wait, force=force)
         self._executor = None
         if self._event_manager is not None:
             self._event_manager.shutdown()

@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import struct
 import unittest
+from dataclasses import replace
 
 from pretty_listener.models import SpeakerTurn
-from pretty_listener.speaker_turns import SpeakerTurnAnalyzer, SpeakerTurnCoalescer
+from pretty_listener.speaker_turns import (
+    SpeakerTurnAnalyzer,
+    SpeakerTurnCoalescer,
+    split_long_turns,
+)
 
 
 class SpeakerTurnAnalyzerTest(unittest.TestCase):
@@ -32,6 +37,34 @@ class SpeakerTurnAnalyzerTest(unittest.TestCase):
         self.assertEqual([50.0, 52.0], [round(turn.started_at, 1) for turn in turns])
         self.assertEqual([52.0, 54.0], [round(turn.ended_at, 1) for turn in turns])
         self.assertNotEqual(turns[0].local_cluster_id, turns[1].local_cluster_id)
+
+    def test_neural_clustering_vector_is_separate_from_database_voiceprint(self) -> None:
+        analyzer = SpeakerTurnAnalyzer(
+            voiceprint_extractor=lambda pcm, rate, width: [1.0, 0.0],
+            clustering_voiceprint_extractor=_voiceprint_from_sign,
+            speech_region_finder=lambda pcm, rate, width: [
+                (0.0, len(pcm) / 2 / rate)
+            ],
+            window_seconds=1.0,
+            step_seconds=0.5,
+            cluster_threshold=0.95,
+            change_debounce_windows=1,
+            min_turn_seconds=0.5,
+        )
+
+        turns = analyzer.analyze(
+            _speaker_pcm([("a", 2.0), ("b", 2.0)]),
+            16_000,
+            "remote",
+            0.0,
+        )
+
+        self.assertEqual(2, len(turns))
+        self.assertEqual([[1.0, 0.0], [1.0, 0.0]], [t.speaker_voiceprint for t in turns])
+        self.assertNotEqual(
+            turns[0].clustering_voiceprint,
+            turns[1].clustering_voiceprint,
+        )
 
     def test_speaker_a_b_a_reuses_cluster_and_creates_three_turns(self) -> None:
         analyzer = _fake_analyzer()
@@ -123,6 +156,54 @@ class SpeakerTurnCoalescerTest(unittest.TestCase):
 
         self.assertEqual(2, len(turns))
 
+    def test_neural_only_different_speaker_is_not_treated_as_missing(self) -> None:
+        coalescer = _fake_coalescer()
+        turns = [
+            _turn(0.0, 2.0, None, cluster_id=1, windows=3),
+            _turn(2.0, 3.0, None, cluster_id=2, windows=1),
+        ]
+        turns[0] = replace(
+            turns[0],
+            clustering_voiceprint=[1.0, 0.0],
+            is_confident_voiceprint=True,
+        )
+        turns[1] = replace(
+            turns[1],
+            clustering_voiceprint=[0.0, 1.0],
+        )
+
+        result = coalescer.coalesce(turns)
+
+        self.assertEqual(2, len(result))
+
+    def test_analyzer_does_not_merge_short_turn_with_neural_voiceprint(self) -> None:
+        analyzer = SpeakerTurnAnalyzer(
+            voiceprint_extractor=lambda pcm, rate, width: None,
+            clustering_voiceprint_extractor=_voiceprint_from_sign,
+            speech_region_finder=lambda pcm, rate, width: [
+                (0.0, len(pcm) / 2 / rate)
+            ],
+            window_seconds=1.0,
+            step_seconds=0.5,
+            cluster_threshold=0.95,
+            change_debounce_windows=1,
+            min_turn_seconds=0.5,
+            change_confirm_seconds=0.5,
+        )
+
+        result = analyzer.analyze(
+            _speaker_pcm([("a", 2.0), ("b", 1.0)]),
+            16_000,
+            "remote",
+            0.0,
+        )
+
+        self.assertEqual(2, len(result))
+        self.assertNotEqual(
+            result[0].clustering_voiceprint,
+            result[1].clustering_voiceprint,
+        )
+
     def test_strong_db_match_to_other_speaker_prevents_short_merge(self) -> None:
         coalescer = _fake_coalescer()
 
@@ -136,6 +217,75 @@ class SpeakerTurnCoalescerTest(unittest.TestCase):
         )
 
         self.assertEqual(2, len(turns))
+
+    def test_long_missing_voiceprint_is_not_blindly_merged(self) -> None:
+        coalescer = _fake_coalescer()
+
+        turns = coalescer.coalesce(
+            [
+                _turn(0.0, 2.0, [1.0, 0.0], cluster_id=1, windows=3),
+                _turn(2.0, 4.0, None, cluster_id=None, windows=0),
+            ]
+        )
+
+        self.assertEqual(2, len(turns))
+
+    def test_long_turn_is_split_into_bounded_ordered_parts(self) -> None:
+        turn = _turn(10.0, 75.0, [1.0, 0.0], cluster_id=1, windows=20)
+
+        parts = split_long_turns([turn], max_seconds=30.0)
+
+        self.assertEqual(3, len(parts))
+        self.assertEqual(10.0, parts[0].started_at)
+        self.assertEqual(75.0, parts[-1].ended_at)
+        self.assertTrue(
+            all(part.ended_at - part.started_at <= 30.0 for part in parts)
+        )
+        self.assertEqual(
+            [part.ended_at for part in parts[:-1]],
+            [part.started_at for part in parts[1:]],
+        )
+
+    def test_referenced_turns_merge_without_copying_pcm(self) -> None:
+        coalescer = _fake_coalescer()
+        first = replace(
+            _turn(10.0, 12.0, [1.0, 0.0], cluster_id=1, windows=3),
+            pcm_bytes=b"",
+            audio_path="/tmp/source.wav",
+            audio_start_seconds=0.0,
+            audio_end_seconds=2.0,
+        )
+        second = replace(
+            _turn(12.0, 13.0, None, cluster_id=None, windows=0),
+            pcm_bytes=b"",
+            audio_path="/tmp/source.wav",
+            audio_start_seconds=2.0,
+            audio_end_seconds=3.0,
+        )
+
+        result = coalescer.coalesce([first, second])
+
+        self.assertEqual(1, len(result))
+        self.assertEqual(b"", result[0].pcm_bytes)
+        self.assertEqual("/tmp/source.wav", result[0].audio_path)
+        self.assertEqual(0.0, result[0].audio_start_seconds)
+        self.assertEqual(3.0, result[0].audio_end_seconds)
+
+    def test_referenced_long_turn_splits_by_audio_offsets(self) -> None:
+        turn = replace(
+            _turn(10.0, 75.0, [1.0, 0.0], cluster_id=1, windows=20),
+            pcm_bytes=b"",
+            audio_path="/tmp/source.wav",
+            audio_start_seconds=5.0,
+            audio_end_seconds=70.0,
+        )
+
+        parts = split_long_turns([turn], max_seconds=30.0)
+
+        self.assertEqual(3, len(parts))
+        self.assertEqual(5.0, parts[0].audio_start_seconds)
+        self.assertEqual(70.0, parts[-1].audio_end_seconds)
+        self.assertTrue(all(part.pcm_bytes == b"" for part in parts))
 
 
 def _fake_analyzer() -> SpeakerTurnAnalyzer:

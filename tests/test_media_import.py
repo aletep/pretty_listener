@@ -182,7 +182,8 @@ class MediaImportTest(unittest.TestCase):
             self.assertEqual(["hello world"], [row.text for row in result.results])
             self.assertEqual(["remote"], [row.source for row in result.results])
             self.assertEqual(["media:calls/call.mp4"], [row.device_name for row in result.results])
-            self.assertEqual([110.0], [round(row.started_at, 1) for row in result.results])
+            self.assertEqual([110.1], [round(row.started_at, 1) for row in result.results])
+            self.assertEqual([111.8], [round(row.ended_at, 1) for row in result.results])
             self.assertEqual([1], [row.local_cluster_id for row in result.results])
             self.assertEqual([[0.7, 0.3]], [row.speaker_voiceprint for row in result.results])
 
@@ -278,11 +279,17 @@ class MediaImportTest(unittest.TestCase):
                     event_queue=event_queue,
                 )
 
+                self.assertTrue(wav_path.exists())
+                self.assertEqual(str(wav_path), analysis.temporary_audio_path)
+                self.assertEqual(b"", analysis.turns[0].pcm_bytes)
+                self.assertEqual(0.0, analysis.turns[0].audio_start_seconds)
+                self.assertEqual(2.0, analysis.turns[0].audio_end_seconds)
+                Path(analysis.temporary_audio_path or "").unlink(missing_ok=True)
+
         events: list[object] = []
         while not event_queue.empty():
             events.append(event_queue.get_nowait())
 
-        self.assertFalse(wav_path.exists())
         self.assertEqual(1, len(analysis.turns))
         self.assertTrue(any(isinstance(event, ProcessingProgress) for event in events))
         self.assertTrue(any(isinstance(event, SpeakerAssignmentPlan) for event in events))

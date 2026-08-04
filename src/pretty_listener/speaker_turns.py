@@ -1,11 +1,19 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+import math
 from typing import Callable
 
 from .config import FRAME_MS, SAMPLE_WIDTH_BYTES
+from .diagnostics import get_logger
 from .models import SpeakerTurn
-from .segmentation import SileroStreamingVad, SpeechDetector, normalized_pcm_rms
+from .neural_voiceprint import extract_neural_voiceprint, extract_neural_voiceprints
+from .segmentation import (
+    SileroStreamingVad,
+    SpeechDetector,
+    WebRtcSpeechDetector,
+    normalized_pcm_rms,
+)
 from .voiceprint import (
     VOICEPRINT_MATCH_MARGIN,
     VOICEPRINT_SIMILARITY_THRESHOLD,
@@ -19,9 +27,12 @@ SpeakerTurnProgress = Callable[[str, int, int | None, str | None], None]
 SpeakerScore = tuple[int, float, bool]
 SpeakerScoreProvider = Callable[[list[float]], list[SpeakerScore]]
 
+logger = get_logger()
+
 SPEAKER_WINDOW_SECONDS = 1.5
 SPEAKER_WINDOW_STEP_SECONDS = 0.5
-SPEAKER_CLUSTER_THRESHOLD = 0.90
+SPEAKER_CLUSTER_THRESHOLD = 0.72
+LEGACY_SPEAKER_CLUSTER_THRESHOLD = 0.90
 SPEAKER_CHANGE_DEBOUNCE_WINDOWS = 2
 MIN_SPEAKER_TURN_SECONDS = 0.8
 CONFIDENT_VOICEPRINT_SECONDS = 1.8
@@ -29,6 +40,13 @@ CONFIDENT_VOICEPRINT_WINDOWS = 2
 WEAK_TURN_SECONDS = 2.5
 SPEAKER_CHANGE_CONFIRM_SECONDS = 1.2
 SHORT_CONTINUITY_SIMILARITY = 0.88
+MAX_UNCERTAIN_CONTINUITY_SECONDS = 1.2
+SPEECH_REGION_START_MS = 150
+SPEECH_REGION_END_MS = 300
+SPEECH_REGION_PADDING_MS = 150
+SPEECH_REGION_MERGE_GAP_MS = 250
+MIN_SPEECH_REGION_SECONDS = 0.25
+MAX_TRANSCRIPTION_TURN_SECONDS = 30.0
 STRONG_DIFFERENT_SPEAKER_THRESHOLD = VOICEPRINT_SIMILARITY_THRESHOLD
 STRONG_DIFFERENT_SPEAKER_MARGIN = VOICEPRINT_MATCH_MARGIN
 
@@ -52,6 +70,7 @@ class SpeakerTurnAnalyzer:
     def __init__(
         self,
         voiceprint_extractor: VoiceprintExtractor = extract_voiceprint,
+        clustering_voiceprint_extractor: VoiceprintExtractor | None = None,
         speech_region_finder: SpeechRegionFinder | None = None,
         window_seconds: float = SPEAKER_WINDOW_SECONDS,
         step_seconds: float = SPEAKER_WINDOW_STEP_SECONDS,
@@ -61,6 +80,14 @@ class SpeakerTurnAnalyzer:
         change_confirm_seconds: float = SPEAKER_CHANGE_CONFIRM_SECONDS,
     ) -> None:
         self.voiceprint_extractor = voiceprint_extractor
+        self._uses_default_neural_clustering = False
+        if clustering_voiceprint_extractor is not None:
+            self.clustering_voiceprint_extractor = clustering_voiceprint_extractor
+        elif voiceprint_extractor is extract_voiceprint:
+            self.clustering_voiceprint_extractor = self._neural_or_fallback_voiceprint
+            self._uses_default_neural_clustering = True
+        else:
+            self.clustering_voiceprint_extractor = voiceprint_extractor
         self.speech_region_finder = speech_region_finder or find_speech_regions
         self.window_seconds = window_seconds
         self.step_seconds = step_seconds
@@ -138,7 +165,8 @@ class SpeakerTurnAnalyzer:
                 )
             )
 
-        merged_turns = self._merge_short_turns(turns)
+        reclustered_turns = self._recluster_turns(turns)
+        merged_turns = self._merge_short_turns(reclustered_turns)
         _emit_progress(
             progress_callback,
             "turn_cutting",
@@ -147,6 +175,49 @@ class SpeakerTurnAnalyzer:
             f"{len(merged_turns)} turns",
         )
         return merged_turns
+
+    def _recluster_turns(self, turns: list[SpeakerTurn]) -> list[SpeakerTurn]:
+        vector_indexes = [
+            index
+            for index, turn in enumerate(turns)
+            if (turn.clustering_voiceprint or turn.speaker_voiceprint) is not None
+        ]
+        if len(vector_indexes) <= 1:
+            return turns
+        vectors = [
+            turns[index].clustering_voiceprint or turns[index].speaker_voiceprint
+            for index in vector_indexes
+        ]
+        concrete_vectors = [vector for vector in vectors if vector is not None]
+        threshold = (
+            self.cluster_threshold
+            if concrete_vectors and all(len(vector) == 256 for vector in concrete_vectors)
+            else max(self.cluster_threshold, LEGACY_SPEAKER_CLUSTER_THRESHOLD)
+        )
+        cluster_ids = _iterative_cluster_vectors(
+            concrete_vectors,
+            threshold,
+        )
+        rebuilt = list(turns)
+        for turn_index, cluster_id in zip(vector_indexes, cluster_ids):
+            rebuilt[turn_index] = _replace_turn_cluster(rebuilt[turn_index], cluster_id)
+        return rebuilt
+
+    def _neural_or_fallback_voiceprint(
+        self,
+        pcm_bytes: bytes,
+        sample_rate: int,
+        sample_width_bytes: int,
+    ) -> list[float] | None:
+        return extract_neural_voiceprint(
+            pcm_bytes,
+            sample_rate,
+            sample_width_bytes,
+        ) or self.voiceprint_extractor(
+            pcm_bytes,
+            sample_rate,
+            sample_width_bytes,
+        )
 
     def _analyze_region(
         self,
@@ -248,22 +319,56 @@ class SpeakerTurnAnalyzer:
                 starts.append(max(region_start, region_end - self.window_seconds))
             window_seconds = self.window_seconds
 
-        windows: list[VoiceWindow] = []
+        window_items: list[tuple[float, float, bytes]] = []
         for window_start in starts:
             window_end = min(region_end, window_start + window_seconds)
             if window_end - window_start < self.min_turn_seconds:
                 continue
             window_pcm = slice_pcm(pcm_bytes, sample_rate, window_start, window_end)
-            vector = self.voiceprint_extractor(
-                window_pcm,
+            window_items.append((window_start, window_end, window_pcm))
+
+        if self._uses_default_neural_clustering:
+            vectors = extract_neural_voiceprints(
+                [item[2] for item in window_items],
                 sample_rate,
                 SAMPLE_WIDTH_BYTES,
             )
+        else:
+            vectors = [
+                self.clustering_voiceprint_extractor(
+                    item[2],
+                    sample_rate,
+                    SAMPLE_WIDTH_BYTES,
+                )
+                for item in window_items
+            ]
+
+        windows: list[VoiceWindow] = []
+        for (window_start, window_end, window_pcm), vector in zip(
+            window_items,
+            vectors,
+        ):
             if window_processed is not None:
                 window_processed()
+            used_legacy_fallback = False
+            if vector is None and self._uses_default_neural_clustering:
+                vector = self.voiceprint_extractor(
+                    window_pcm,
+                    sample_rate,
+                    SAMPLE_WIDTH_BYTES,
+                )
+                used_legacy_fallback = vector is not None
             if vector is None:
                 continue
-            cluster_id = self._assign_cluster(clusters, vector)
+            cluster_id = self._assign_cluster(
+                clusters,
+                vector,
+                threshold=(
+                    LEGACY_SPEAKER_CLUSTER_THRESHOLD
+                    if used_legacy_fallback
+                    else self.cluster_threshold
+                ),
+            )
             windows.append(VoiceWindow(window_start, window_end, vector, cluster_id))
         return windows
 
@@ -285,7 +390,7 @@ class SpeakerTurnAnalyzer:
         if expanded_end - expanded_start < self.min_turn_seconds:
             return None
         expanded_pcm = slice_pcm(pcm_bytes, sample_rate, expanded_start, expanded_end)
-        return self.voiceprint_extractor(
+        return self.clustering_voiceprint_extractor(
             expanded_pcm,
             sample_rate,
             SAMPLE_WIDTH_BYTES,
@@ -308,7 +413,12 @@ class SpeakerTurnAnalyzer:
             count += 1
         return count
 
-    def _assign_cluster(self, clusters: list[_Cluster], vector: list[float]) -> int:
+    def _assign_cluster(
+        self,
+        clusters: list[_Cluster],
+        vector: list[float],
+        threshold: float | None = None,
+    ) -> int:
         best_cluster: _Cluster | None = None
         best_score = -1.0
         for cluster in clusters:
@@ -316,7 +426,8 @@ class SpeakerTurnAnalyzer:
             if score > best_score:
                 best_score = score
                 best_cluster = cluster
-        if best_cluster is None or best_score < self.cluster_threshold:
+        effective_threshold = self.cluster_threshold if threshold is None else threshold
+        if best_cluster is None or best_score < effective_threshold:
             cluster_id = len(clusters) + 1
             clusters.append(_Cluster(id=cluster_id, centroid=list(vector)))
             return cluster_id
@@ -402,7 +513,7 @@ class SpeakerTurnAnalyzer:
                 and previous.local_cluster_id == turn.local_cluster_id
             )
             missing_short_voiceprint = (
-                turn.speaker_voiceprint is None
+                _effective_turn_voiceprint(turn) is None
                 and _turn_duration_seconds(turn) < WEAK_TURN_SECONDS
             )
             if same_cluster or missing_short_voiceprint:
@@ -426,21 +537,28 @@ class SpeakerTurnAnalyzer:
         merge_reason: str | None,
     ) -> SpeakerTurn:
         speech_duration = max(0.0, turn_end - turn_start)
+        turn_pcm = slice_pcm(pcm_bytes, sample_rate, turn_start, turn_end)
+        speaker_voiceprint = self.voiceprint_extractor(
+            turn_pcm,
+            sample_rate,
+            SAMPLE_WIDTH_BYTES,
+        )
         return SpeakerTurn(
             source="remote",
             device_name=device_name,
             started_at=started_at + turn_start,
             ended_at=started_at + turn_end,
             sample_rate=sample_rate,
-            pcm_bytes=slice_pcm(pcm_bytes, sample_rate, turn_start, turn_end),
-            speaker_voiceprint=vector,
+            pcm_bytes=turn_pcm,
+            speaker_voiceprint=speaker_voiceprint,
+            clustering_voiceprint=vector,
             local_cluster_id=cluster_id,
             voiceprint_window_count=voiceprint_window_count,
             speech_duration=speech_duration,
             merge_reason=merge_reason,
             is_confident_voiceprint=is_confident_voiceprint(
                 speech_duration,
-                vector,
+                speaker_voiceprint or vector,
                 voiceprint_window_count,
             ),
         )
@@ -526,7 +644,7 @@ class SpeakerTurnCoalescer:
     def _is_weak(self, turn: SpeakerTurn) -> bool:
         return (
             _turn_duration_seconds(turn) < self.weak_turn_seconds
-            or turn.speaker_voiceprint is None
+            or _effective_turn_voiceprint(turn) is None
             or turn.voiceprint_window_count < CONFIDENT_VOICEPRINT_WINDOWS
             or not turn.is_confident_voiceprint
         )
@@ -552,8 +670,8 @@ class SpeakerTurnCoalescer:
             speaker_profile_scores,
         ):
             return False
-        if current.speaker_voiceprint is None:
-            return True
+        if _effective_turn_voiceprint(current) is None:
+            return _turn_duration_seconds(current) <= MAX_UNCERTAIN_CONTINUITY_SECONDS
         return _turn_similarity(previous, current) >= self.continuity_similarity
 
     def _should_attach_to_next(
@@ -572,8 +690,8 @@ class SpeakerTurnCoalescer:
             speaker_profile_scores,
         ):
             return False
-        if current.speaker_voiceprint is None:
-            return True
+        if _effective_turn_voiceprint(current) is None:
+            return _turn_duration_seconds(current) <= MAX_UNCERTAIN_CONTINUITY_SECONDS
         return _turn_similarity(current, next_turn) >= self.continuity_similarity
 
     def _same_identity(
@@ -600,9 +718,10 @@ class SpeakerTurnCoalescer:
         assignments: dict[int, int | None],
         speaker_profile_scores: SpeakerScoreProvider | None,
     ) -> bool:
-        if speaker_profile_scores is None or current.speaker_voiceprint is None:
+        vector = _effective_turn_voiceprint(current)
+        if speaker_profile_scores is None or vector is None:
             return False
-        scores = speaker_profile_scores(current.speaker_voiceprint)
+        scores = speaker_profile_scores(vector)
         if not scores:
             return False
         best_speaker_id, best_score, is_stable = scores[0]
@@ -627,7 +746,7 @@ class SpeakerTurnCoalescer:
             return "same_speaker"
         if next_turn is not None and self._same_identity(previous, next_turn, assignments):
             return "weak_between_same_speaker"
-        if current.speaker_voiceprint is None:
+        if _effective_turn_voiceprint(current) is None:
             return "missing_voiceprint_continuity"
         return "short_voiceprint_continuity"
 
@@ -669,8 +788,25 @@ def find_speech_regions(
             sample_width_bytes,
             detector,
         )
-    except Exception:
-        return _find_speech_regions_by_energy(pcm_bytes, sample_rate, sample_width_bytes)
+    except Exception as exc:
+        logger.warning("Silero offline VAD failed, trying WebRTC VAD: %s", exc)
+        try:
+            return _find_speech_regions_with_detector(
+                pcm_bytes,
+                sample_rate,
+                sample_width_bytes,
+                WebRtcSpeechDetector(source="remote"),
+            )
+        except Exception as fallback_exc:
+            logger.warning(
+                "WebRTC offline VAD failed, using energy fallback: %s",
+                fallback_exc,
+            )
+            return _find_speech_regions_by_energy(
+                pcm_bytes,
+                sample_rate,
+                sample_width_bytes,
+            )
 
 
 def _find_speech_regions_with_detector(
@@ -682,8 +818,14 @@ def _find_speech_regions_with_detector(
     frame_bytes = int(sample_rate * FRAME_MS / 1000) * sample_width_bytes
     if frame_bytes <= 0:
         return []
-    regions: list[tuple[float, float]] = []
+    raw_regions: list[tuple[float, float]] = []
     current_start: float | None = None
+    voiced_run = 0
+    silent_run = 0
+    pending_start = 0.0
+    start_frames = max(1, round(SPEECH_REGION_START_MS / FRAME_MS))
+    end_frames = max(1, round(SPEECH_REGION_END_MS / FRAME_MS))
+    padding = SPEECH_REGION_PADDING_MS / 1000.0
     frame_count = len(pcm_bytes) // frame_bytes
     for index in range(frame_count):
         frame_start = index * frame_bytes
@@ -691,17 +833,38 @@ def _find_speech_regions_with_detector(
         decision = detector.process_frame(frame, sample_rate, sample_width_bytes)
         started_at = index * FRAME_MS / 1000.0
         ended_at = started_at + FRAME_MS / 1000.0
-        if decision.is_speech and current_start is None:
-            current_start = started_at
-        elif not decision.is_speech and current_start is not None:
-            if ended_at - current_start >= MIN_SPEAKER_TURN_SECONDS:
-                regions.append((current_start, started_at))
-            current_start = None
+        if current_start is None:
+            if decision.is_speech:
+                if voiced_run == 0:
+                    pending_start = started_at
+                voiced_run += 1
+                if voiced_run >= start_frames:
+                    current_start = max(0.0, pending_start - padding)
+                    silent_run = 0
+            else:
+                voiced_run = 0
+            continue
+
+        if decision.is_speech:
+            silent_run = 0
+        else:
+            silent_run += 1
+            if silent_run >= end_frames:
+                first_silent_at = started_at - ((silent_run - 1) * FRAME_MS / 1000.0)
+                region_end = min(
+                    _duration_seconds(pcm_bytes, sample_rate),
+                    first_silent_at + padding,
+                )
+                if region_end - current_start >= MIN_SPEECH_REGION_SECONDS:
+                    raw_regions.append((current_start, region_end))
+                current_start = None
+                voiced_run = 0
+                silent_run = 0
     if current_start is not None:
-        regions.append((current_start, frame_count * FRAME_MS / 1000.0))
-    if not regions and normalized_pcm_rms(pcm_bytes, sample_width_bytes) > 0.002:
-        return [(0.0, _duration_seconds(pcm_bytes, sample_rate))]
-    return regions
+        region_end = frame_count * FRAME_MS / 1000.0
+        if region_end - current_start >= MIN_SPEECH_REGION_SECONDS:
+            raw_regions.append((current_start, region_end))
+    return _merge_speech_regions(raw_regions)
 
 
 def _find_speech_regions_by_energy(
@@ -742,6 +905,183 @@ def _find_speech_regions_by_energy(
     return regions
 
 
+def _merge_speech_regions(
+    regions: list[tuple[float, float]],
+) -> list[tuple[float, float]]:
+    if not regions:
+        return []
+    max_gap = SPEECH_REGION_MERGE_GAP_MS / 1000.0
+    merged = [regions[0]]
+    for started_at, ended_at in regions[1:]:
+        previous_start, previous_end = merged[-1]
+        if started_at - previous_end <= max_gap:
+            merged[-1] = (previous_start, max(previous_end, ended_at))
+        else:
+            merged.append((started_at, ended_at))
+    return merged
+
+
+def _iterative_cluster_vectors(
+    vectors: list[list[float]],
+    threshold: float,
+) -> list[int]:
+    if not vectors:
+        return []
+    assignments: list[int] = []
+    centroids: list[list[float]] = []
+    counts: list[int] = []
+    for vector in vectors:
+        scores = [cosine_similarity(vector, centroid) for centroid in centroids]
+        best_index = max(range(len(scores)), key=scores.__getitem__) if scores else -1
+        if best_index < 0 or scores[best_index] < threshold:
+            assignments.append(len(centroids))
+            centroids.append(list(vector))
+            counts.append(1)
+        else:
+            assignments.append(best_index)
+            centroids[best_index] = _average_vectors(
+                centroids[best_index], counts[best_index], vector
+            )
+            counts[best_index] += 1
+
+    for _ in range(3):
+        changed = False
+        merged_into = list(range(len(centroids)))
+        for right in range(len(centroids)):
+            if merged_into[right] != right:
+                continue
+            best_left = -1
+            best_score = threshold
+            for left in range(right):
+                if merged_into[left] != left:
+                    continue
+                score = cosine_similarity(centroids[left], centroids[right])
+                if score >= best_score:
+                    best_left = left
+                    best_score = score
+            if best_left >= 0:
+                merged_into[right] = best_left
+                changed = True
+        if changed:
+            assignments = [
+                _resolve_cluster_parent(merged_into, cluster_id)
+                for cluster_id in assignments
+            ]
+
+        unique_ids = sorted(set(assignments), key=lambda item: assignments.index(item))
+        remap = {cluster_id: index for index, cluster_id in enumerate(unique_ids)}
+        assignments = [remap[cluster_id] for cluster_id in assignments]
+        centroids = []
+        counts = []
+        for cluster_id in range(len(unique_ids)):
+            members = [
+                vector
+                for vector, assigned in zip(vectors, assignments)
+                if assigned == cluster_id
+            ]
+            centroids.append(_normalized_centroid(members))
+            counts.append(len(members))
+
+        reassigned: list[int] = []
+        for vector, previous in zip(vectors, assignments):
+            scores = [cosine_similarity(vector, centroid) for centroid in centroids]
+            best = max(range(len(scores)), key=scores.__getitem__)
+            reassigned.append(best if scores[best] >= threshold else previous)
+        if reassigned == assignments and not changed:
+            break
+        assignments = reassigned
+
+    order = sorted(set(assignments), key=lambda item: assignments.index(item))
+    final_ids = {cluster_id: index + 1 for index, cluster_id in enumerate(order)}
+    return [final_ids[cluster_id] for cluster_id in assignments]
+
+
+def _resolve_cluster_parent(parents: list[int], cluster_id: int) -> int:
+    while parents[cluster_id] != cluster_id:
+        cluster_id = parents[cluster_id]
+    return cluster_id
+
+
+def _normalized_centroid(vectors: list[list[float]]) -> list[float]:
+    if not vectors:
+        return []
+    values = [
+        sum(vector[index] for vector in vectors) / len(vectors)
+        for index in range(len(vectors[0]))
+    ]
+    norm = sum(value * value for value in values) ** 0.5
+    if norm <= 0:
+        return values
+    return [value / norm for value in values]
+
+
+def _replace_turn_cluster(turn: SpeakerTurn, cluster_id: int) -> SpeakerTurn:
+    return replace(turn, local_cluster_id=cluster_id)
+
+
+def split_long_turns(
+    turns: list[SpeakerTurn],
+    max_seconds: float = MAX_TRANSCRIPTION_TURN_SECONDS,
+) -> list[SpeakerTurn]:
+    split: list[SpeakerTurn] = []
+    for turn in turns:
+        duration = _turn_duration_seconds(turn)
+        if duration <= max_seconds or max_seconds <= 0:
+            split.append(turn)
+            continue
+        part_count = max(2, int(math.ceil(duration / max_seconds)))
+        if _has_audio_reference(turn):
+            referenced_start = float(turn.audio_start_seconds or 0.0)
+            for part_index in range(part_count):
+                part_start_offset = duration * part_index / part_count
+                part_end_offset = duration * (part_index + 1) / part_count
+                part_duration = part_end_offset - part_start_offset
+                split.append(
+                    replace(
+                        turn,
+                        started_at=turn.started_at + part_start_offset,
+                        ended_at=turn.started_at + part_end_offset,
+                        pcm_bytes=b"",
+                        audio_start_seconds=referenced_start + part_start_offset,
+                        audio_end_seconds=referenced_start + part_end_offset,
+                        speech_duration=min(
+                            part_duration,
+                            _turn_speech_seconds(turn) / part_count,
+                        ),
+                        merge_reason="long_turn_split",
+                    )
+                )
+            continue
+        samples_per_part = len(turn.pcm_bytes) // part_count
+        samples_per_part -= samples_per_part % SAMPLE_WIDTH_BYTES
+        byte_cursor = 0
+        for part_index in range(part_count):
+            byte_end = (
+                len(turn.pcm_bytes)
+                if part_index == part_count - 1
+                else byte_cursor + samples_per_part
+            )
+            part_pcm = turn.pcm_bytes[byte_cursor:byte_end]
+            part_start_offset = byte_cursor / SAMPLE_WIDTH_BYTES / turn.sample_rate
+            part_end_offset = byte_end / SAMPLE_WIDTH_BYTES / turn.sample_rate
+            part_duration = max(0.0, part_end_offset - part_start_offset)
+            split.append(
+                replace(
+                    turn,
+                    started_at=turn.started_at + part_start_offset,
+                    ended_at=turn.started_at + part_end_offset,
+                    pcm_bytes=part_pcm,
+                    speech_duration=min(
+                        part_duration,
+                        _turn_speech_seconds(turn) / part_count,
+                    ),
+                    merge_reason="long_turn_split",
+                )
+            )
+            byte_cursor = byte_end
+    return split
+
+
 def slice_pcm(
     pcm_bytes: bytes,
     sample_rate: int,
@@ -761,17 +1101,23 @@ def combine_turns(
     reason: str,
     voiceprint_extractor: VoiceprintExtractor = extract_voiceprint,
 ) -> SpeakerTurn:
-    pcm_bytes = left.pcm_bytes + right.pcm_bytes
+    shared_audio_path = _shared_audio_path(left, right)
+    pcm_bytes = b"" if shared_audio_path is not None else left.pcm_bytes + right.pcm_bytes
     speech_duration = _turn_speech_seconds(left) + _turn_speech_seconds(right)
     window_count = left.voiceprint_window_count + right.voiceprint_window_count
-    vector = voiceprint_extractor(
-        pcm_bytes,
-        left.sample_rate,
-        SAMPLE_WIDTH_BYTES,
+    vector = (
+        voiceprint_extractor(
+            pcm_bytes,
+            left.sample_rate,
+            SAMPLE_WIDTH_BYTES,
+        )
+        if pcm_bytes
+        else _combined_speaker_voiceprint(left, right)
     )
     inherited_confident = False
     if vector is None:
         vector, inherited_confident = _inherited_voiceprint(left, right)
+    clustering_vector = _combined_clustering_voiceprint(left, right)
     local_cluster_id = (
         left.local_cluster_id if left.local_cluster_id is not None else right.local_cluster_id
     )
@@ -787,11 +1133,29 @@ def combine_turns(
         sample_rate=left.sample_rate,
         pcm_bytes=pcm_bytes,
         speaker_voiceprint=vector,
+        clustering_voiceprint=clustering_vector,
         local_cluster_id=local_cluster_id,
         voiceprint_window_count=window_count,
         speech_duration=speech_duration,
         merge_reason=reason,
         is_confident_voiceprint=is_confident,
+        audio_path=shared_audio_path,
+        audio_start_seconds=(
+            min(
+                float(left.audio_start_seconds or 0.0),
+                float(right.audio_start_seconds or 0.0),
+            )
+            if shared_audio_path is not None
+            else None
+        ),
+        audio_end_seconds=(
+            max(
+                float(left.audio_end_seconds or 0.0),
+                float(right.audio_end_seconds or 0.0),
+            )
+            if shared_audio_path is not None
+            else None
+        ),
     )
 
 
@@ -822,6 +1186,45 @@ def _inherited_voiceprint(
     return None, False
 
 
+def _combined_speaker_voiceprint(
+    left: SpeakerTurn,
+    right: SpeakerTurn,
+) -> list[float] | None:
+    left_vector = left.speaker_voiceprint
+    right_vector = right.speaker_voiceprint
+    if left_vector is None:
+        return right_vector
+    if right_vector is None or len(left_vector) != len(right_vector):
+        return left_vector
+    left_weight = max(0.001, _turn_speech_seconds(left))
+    right_weight = max(0.001, _turn_speech_seconds(right))
+    total = left_weight + right_weight
+    values = [
+        ((left_value * left_weight) + (right_value * right_weight)) / total
+        for left_value, right_value in zip(left_vector, right_vector)
+    ]
+    norm = sum(value * value for value in values) ** 0.5
+    if norm <= 0:
+        return values
+    return [value / norm for value in values]
+
+
+def _has_audio_reference(turn: SpeakerTurn) -> bool:
+    return (
+        turn.audio_path is not None
+        and turn.audio_start_seconds is not None
+        and turn.audio_end_seconds is not None
+    )
+
+
+def _shared_audio_path(left: SpeakerTurn, right: SpeakerTurn) -> str | None:
+    if not _has_audio_reference(left) or not _has_audio_reference(right):
+        return None
+    if left.audio_path != right.audio_path:
+        return None
+    return left.audio_path
+
+
 def _turn_duration_seconds(turn: SpeakerTurn) -> float:
     return max(0.0, turn.ended_at - turn.started_at)
 
@@ -832,10 +1235,41 @@ def _turn_speech_seconds(turn: SpeakerTurn) -> float:
     return _turn_duration_seconds(turn)
 
 
+def _effective_turn_voiceprint(turn: SpeakerTurn) -> list[float] | None:
+    return turn.clustering_voiceprint or turn.speaker_voiceprint
+
+
 def _turn_similarity(left: SpeakerTurn, right: SpeakerTurn) -> float:
-    if left.speaker_voiceprint is None or right.speaker_voiceprint is None:
+    left_vector = _effective_turn_voiceprint(left)
+    right_vector = _effective_turn_voiceprint(right)
+    if left_vector is None or right_vector is None:
         return -1.0
-    return cosine_similarity(left.speaker_voiceprint, right.speaker_voiceprint)
+    return cosine_similarity(left_vector, right_vector)
+
+
+def _combined_clustering_voiceprint(
+    left: SpeakerTurn,
+    right: SpeakerTurn,
+) -> list[float] | None:
+    left_vector = left.clustering_voiceprint or left.speaker_voiceprint
+    right_vector = right.clustering_voiceprint or right.speaker_voiceprint
+    if left_vector is None:
+        return right_vector
+    if right_vector is None:
+        return left_vector
+    if len(left_vector) != len(right_vector):
+        return left_vector
+    left_weight = max(1, left.voiceprint_window_count)
+    right_weight = max(1, right.voiceprint_window_count)
+    total = left_weight + right_weight
+    values = [
+        ((left_value * left_weight) + (right_value * right_weight)) / total
+        for left_value, right_value in zip(left_vector, right_vector)
+    ]
+    norm = sum(value * value for value in values) ** 0.5
+    if norm <= 0:
+        return values
+    return [value / norm for value in values]
 
 
 def _assigned_speaker_id(

@@ -6,12 +6,12 @@ import os
 import queue
 import subprocess
 import tempfile
-import threading
 import time
 import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
+from urllib import parse
 
 from .config import (
     DEFAULT_COMPUTE_TYPE,
@@ -19,9 +19,15 @@ from .config import (
     DEFAULT_MODEL_SIZE,
     SAMPLE_WIDTH_BYTES,
     MODEL_CHOICES,
+    data_dir,
     transcription_worker_count,
 )
 from .diagnostics import get_logger
+from .model_download import (
+    ModelDownloadProgress,
+    ModelDownloadRequest,
+    download_model_request,
+)
 from .models import (
     AudioBatch,
     ModelLoadProgress,
@@ -350,11 +356,40 @@ def normalize_proxy_environment(
     return changes
 
 
+def huggingface_token(environ: dict[str, str] | None = None) -> str | None:
+    env = environ if environ is not None else os.environ
+    for name in ("HF_TOKEN", "HUGGINGFACE_HUB_TOKEN"):
+        value = (env.get(name) or "").strip()
+        if value:
+            return value
+    return None
+
+
+def huggingface_endpoint(environ: dict[str, str] | None = None) -> str:
+    env = environ if environ is not None else os.environ
+    endpoint = (
+        env.get("HF_ENDPOINT")
+        or env.get("PRETTY_LISTENER_HF_ENDPOINT")
+        or "https://huggingface.co"
+    )
+    return endpoint.strip().rstrip("/") or "https://huggingface.co"
+
+
+def huggingface_download_mode(environ: dict[str, str] | None = None) -> str:
+    env = environ if environ is not None else os.environ
+    value = (env.get("PRETTY_LISTENER_HF_DOWNLOAD_MODE") or "auto").strip().lower()
+    return value if value in {"auto", "direct"} else "auto"
+
+
 def _prepare_network_environment() -> None:
+    logger = get_logger()
+    endpoint = (os.environ.get("PRETTY_LISTENER_HF_ENDPOINT") or "").strip()
+    if endpoint and not os.environ.get("HF_ENDPOINT"):
+        os.environ["HF_ENDPOINT"] = endpoint.rstrip("/")
+        logger.info("using HuggingFace endpoint override: %s", os.environ["HF_ENDPOINT"])
     changes = normalize_proxy_environment()
     if not changes:
         return
-    logger = get_logger()
     for name, (old, new) in changes.items():
         logger.info(
             "normalized proxy environment %s from %s to %s",
@@ -427,9 +462,17 @@ def preload_model_job(
     compute_type: str,
     device_index: int = 0,
     event_queue: Any | None = None,
+    route_policy: str = "auto",
+    download_profile: str = "maximum",
+    model_path: str | None = None,
 ) -> WhisperRuntime:
-    model_path = (
-        _download_model_with_progress(model_size, event_queue)
+    resolved_model_path = model_path or (
+        _download_model_with_progress(
+            model_size,
+            event_queue,
+            route_policy=route_policy,
+            download_profile=download_profile,
+        )
         if event_queue is not None
         else None
     )
@@ -441,10 +484,16 @@ def preload_model_job(
         None,
         "Загрузка модели в память",
     )
-    if model_path is None:
+    if resolved_model_path is None:
         _load_model(model_size, device, compute_type, device_index)
     else:
-        _load_model(model_size, device, compute_type, device_index, model_path=model_path)
+        _load_model(
+            model_size,
+            device,
+            compute_type,
+            device_index,
+            model_path=resolved_model_path,
+        )
     key = _MODEL_KEY or (model_size, device, compute_type, device_index)
     loaded_device = key[1]
     loaded_compute_type = key[2]
@@ -469,99 +518,84 @@ def preload_model_job(
 def _download_model_with_progress(
     model_size: str,
     event_queue: Any | None,
+    route_policy: str = "auto",
+    download_profile: str = "maximum",
 ) -> str | None:
     _prepare_network_environment()
     try:
-        import huggingface_hub
         from faster_whisper import utils as whisper_utils
-        from faster_whisper.utils import disabled_tqdm
     except ImportError:
         return None
 
     repo_id = _model_repo_id(model_size, whisper_utils)
+    token = huggingface_token()
     _emit_model_load_progress(
         event_queue,
         model_size,
         "checking",
         None,
         None,
-        f"Проверка кэша HuggingFace: {repo_id}",
+        f"Проверка кэша HuggingFace: {repo_id}"
+        + (" · авторизовано" if token else " · без токена"),
     )
-    kwargs = {
-        "allow_patterns": WHISPER_MODEL_ALLOW_PATTERNS,
-        "tqdm_class": disabled_tqdm,
-    }
-    try:
-        dry_run = huggingface_hub.snapshot_download(
-            repo_id,
-            dry_run=True,
-            **kwargs,
-        )
-    except Exception:
-        logger = get_logger()
-        logger.exception("model dry-run failed model=%s repo_id=%s", model_size, repo_id)
+    request_value = whisper_model_download_request(
+        model_size,
+        route_policy=route_policy,
+        download_profile=download_profile,
+        repo_id=repo_id,
+        token=token,
+    )
+
+    def report(event: ModelDownloadProgress) -> None:
         _emit_model_load_progress(
             event_queue,
             model_size,
-            "downloading",
-            None,
-            None,
-            "Не удалось заранее посчитать размер; скачивание продолжится без MB-прогресса",
+            event.stage,
+            event.downloaded_bytes,
+            event.total_bytes,
+            event.detail,
+            speed_bps=event.speed_bps,
+            eta_seconds=event.eta_seconds,
+            route=event.route,
+            engine=event.engine,
+            retry_count=event.retry_count,
+            resumed_bytes=event.resumed_bytes,
         )
+
+    return download_model_request(request_value, report).path
+
+
+def whisper_model_download_request(
+    model_size: str,
+    route_policy: str = "auto",
+    download_profile: str = "maximum",
+    job_id: str | None = None,
+    *,
+    repo_id: str | None = None,
+    token: str | None = None,
+) -> ModelDownloadRequest:
+    if repo_id is None:
         try:
-            return whisper_utils.download_model(model_size)
-        except Exception:
-            raise
-
-    total_bytes = sum(
-        max(0, int(getattr(item, "file_size", 0) or 0))
-        for item in dry_run
-        if bool(getattr(item, "will_download", False))
+            from faster_whisper import utils as whisper_utils
+        except ImportError as exc:
+            raise RuntimeError("Для загрузки Whisper нужен faster-whisper.") from exc
+        repo_id = _model_repo_id(model_size, whisper_utils)
+    if token is None:
+        token = huggingface_token()
+    route = "direct" if huggingface_download_mode() == "direct" else route_policy
+    return ModelDownloadRequest(
+        job_id=job_id or f"stt-{model_size}-{int(time.time())}",
+        model_kind=f"stt:{model_size}",
+        repo_id=repo_id,
+        destination=str(data_dir() / "models" / "stt" / _repo_slug(repo_id)),
+        allow_patterns=tuple(WHISPER_MODEL_ALLOW_PATTERNS),
+        required_files=("config.json", "model.bin", "tokenizer.json"),
+        probe_filename="config.json",
+        route_policy=route,
+        profile=download_profile,
+        token=token,
+        endpoint=huggingface_endpoint(),
     )
-    if total_bytes <= 0:
-        _emit_model_load_progress(
-            event_queue,
-            model_size,
-            "cached",
-            0,
-            0,
-            "Модель уже есть в локальном кэше",
-        )
-        return huggingface_hub.snapshot_download(
-            repo_id,
-            local_files_only=True,
-            allow_patterns=WHISPER_MODEL_ALLOW_PATTERNS,
-            tqdm_class=disabled_tqdm,
-        )
-
-    progress_tqdm = _model_download_tqdm_class(
-        model_size,
-        event_queue,
-        total_bytes,
-    )
-    _emit_model_load_progress(
-        event_queue,
-        model_size,
-        "downloading",
-        0,
-        total_bytes,
-        "Начинаю скачивание модели",
-    )
-    path = huggingface_hub.snapshot_download(
-        repo_id,
-        allow_patterns=WHISPER_MODEL_ALLOW_PATTERNS,
-        tqdm_class=progress_tqdm,
-        max_workers=4,
-    )
-    _emit_model_load_progress(
-        event_queue,
-        model_size,
-        "downloaded",
-        total_bytes,
-        total_bytes,
-        "Модель скачана",
-    )
-    return path
 
 
 def _model_repo_id(model_size: str, whisper_utils: Any) -> str:
@@ -574,63 +608,59 @@ def _model_repo_id(model_size: str, whisper_utils: Any) -> str:
     return str(repo_id)
 
 
-def _model_download_tqdm_class(
-    model_size: str,
-    event_queue: Any | None,
-    planned_total_bytes: int,
-):
-    from tqdm.auto import tqdm as base_tqdm
+def whisper_model_cached_path(model_size: str) -> str | None:
+    try:
+        import huggingface_hub
+        from faster_whisper import utils as whisper_utils
+        from faster_whisper.utils import disabled_tqdm
+    except ImportError:
+        return None
 
-    state = {
-        "downloaded": 0,
-        "last_emit": 0.0,
-        "last_percent": -1,
-    }
-    lock = threading.Lock()
+    try:
+        repo_id = _model_repo_id(model_size, whisper_utils)
+    except Exception:
+        return None
 
-    class ModelDownloadTqdm(base_tqdm):
-        def __init__(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-            self._pretty_listener_unit = kwargs.get("unit")
-            kwargs["disable"] = True
-            super().__init__(*args, **kwargs)
+    token = huggingface_token()
+    try:
+        kwargs: dict[str, Any] = {
+            "repo_id": repo_id,
+            "local_files_only": True,
+            "allow_patterns": WHISPER_MODEL_ALLOW_PATTERNS,
+            "tqdm_class": disabled_tqdm,
+        }
+        if token:
+            kwargs["token"] = token
+        cached_path = Path(huggingface_hub.snapshot_download(**kwargs))
+        if _whisper_model_path_has_required_files(cached_path):
+            return str(cached_path)
+    except Exception:
+        pass
 
-        def update(self, n: int | float | None = 1) -> None:
-            increment = int(n or 0)
-            result = super().update(n)
-            if self._pretty_listener_unit != "B" or increment == 0:
-                return result
-            with lock:
-                state["downloaded"] = max(
-                    0,
-                    min(planned_total_bytes, state["downloaded"] + increment),
-                )
-                downloaded = state["downloaded"]
-                percent = (
-                    round((downloaded / planned_total_bytes) * 100)
-                    if planned_total_bytes > 0
-                    else 0
-                )
-                now = time.monotonic()
-                should_emit = (
-                    percent != state["last_percent"]
-                    or now - state["last_emit"] >= 0.5
-                    or downloaded >= planned_total_bytes
-                )
-                if not should_emit:
-                    return
-                state["last_emit"] = now
-                state["last_percent"] = percent
-            _emit_model_load_progress(
-                event_queue,
-                model_size,
-                "downloading",
-                downloaded,
-                planned_total_bytes,
-                "Скачивание модели",
-            )
-            return result
+    direct_path = data_dir() / "models" / "stt" / _repo_slug(repo_id)
+    return str(direct_path) if _whisper_model_path_has_required_files(direct_path) else None
 
-    return ModelDownloadTqdm
+
+def whisper_model_is_cached(model_size: str) -> bool:
+    return whisper_model_cached_path(model_size) is not None
+
+
+def _whisper_model_path_has_required_files(path: Path) -> bool:
+    if not path.exists():
+        return False
+    found = {item.name for item in path.rglob("*") if item.is_file()}
+    return {"config.json", "model.bin", "tokenizer.json"}.issubset(found)
+
+
+def _huggingface_resolve_url(repo_id: str, filename: str) -> str:
+    endpoint = huggingface_endpoint()
+    safe_repo = parse.quote(repo_id.strip("/"), safe="/")
+    safe_filename = parse.quote(filename.strip("/"), safe="/")
+    return f"{endpoint}/{safe_repo}/resolve/main/{safe_filename}"
+
+
+def _repo_slug(repo_id: str) -> str:
+    return "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in repo_id).strip("_")
 
 
 def _emit_model_load_progress(
@@ -640,6 +670,13 @@ def _emit_model_load_progress(
     downloaded_bytes: int | None,
     total_bytes: int | None,
     detail: str | None,
+    *,
+    speed_bps: float | None = None,
+    eta_seconds: float | None = None,
+    route: str | None = None,
+    engine: str | None = None,
+    retry_count: int = 0,
+    resumed_bytes: int = 0,
 ) -> None:
     if event_queue is None:
         return
@@ -652,6 +689,12 @@ def _emit_model_load_progress(
                 total_bytes=total_bytes,
                 detail=detail,
                 updated_at=time.time(),
+                speed_bps=speed_bps,
+                eta_seconds=eta_seconds,
+                route=route,
+                engine=engine,
+                retry_count=retry_count,
+                resumed_bytes=resumed_bytes,
             )
         )
     except Exception:
@@ -664,12 +707,46 @@ def _write_temp_wav(batch: AudioBatch | SpeakerTurn) -> Path:
     )
     path = Path(temp.name)
     temp.close()
-    with wave.open(str(path), "wb") as wav_file:
-        wav_file.setnchannels(1)
-        wav_file.setsampwidth(SAMPLE_WIDTH_BYTES)
-        wav_file.setframerate(batch.sample_rate)
-        wav_file.writeframes(batch.pcm_bytes)
-    return path
+    try:
+        pcm_bytes = batch.pcm_bytes
+        if (
+            isinstance(batch, SpeakerTurn)
+            and batch.audio_path is not None
+            and batch.audio_start_seconds is not None
+            and batch.audio_end_seconds is not None
+        ):
+            with wave.open(batch.audio_path, "rb") as source:
+                if (
+                    source.getnchannels() != 1
+                    or source.getsampwidth() != SAMPLE_WIDTH_BYTES
+                    or source.getframerate() != batch.sample_rate
+                ):
+                    raise RuntimeError("Referenced audio has an unexpected WAV format.")
+                start_frame = max(
+                    0,
+                    min(
+                        source.getnframes(),
+                        round(batch.audio_start_seconds * batch.sample_rate),
+                    ),
+                )
+                end_frame = max(
+                    start_frame,
+                    min(
+                        source.getnframes(),
+                        round(batch.audio_end_seconds * batch.sample_rate),
+                    ),
+                )
+                source.setpos(start_frame)
+                pcm_bytes = source.readframes(end_frame - start_frame)
+        with wave.open(str(path), "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(SAMPLE_WIDTH_BYTES)
+            wav_file.setframerate(batch.sample_rate)
+            wav_file.writeframes(pcm_bytes)
+        return path
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def transcribe_batch(
@@ -681,6 +758,7 @@ def transcribe_batch(
     job_id: str | None = None,
     dialog_id: int | None = None,
     event_queue: Any | None = None,
+    model_path: str | None = None,
 ) -> TranscriptionResult | list[TranscriptionResult]:
     logger = get_logger()
     kind: ProcessingKind = "live_batch"
@@ -756,6 +834,7 @@ def transcribe_batch(
             kind=kind,
             label=label,
             file_index=None,
+            model_path=model_path,
         )
 
     speaker_voiceprint = (
@@ -786,6 +865,7 @@ def transcribe_batch(
         kind=kind,
         label=label,
         file_index=None,
+        model_path=model_path,
     )
     return results[0] if results else TranscriptionResult(
         source=batch.source,
@@ -903,6 +983,7 @@ def _transcribe_turns(
     kind: ProcessingKind = "live_batch",
     label: str = "",
     file_index: int | None = None,
+    model_path: str | None = None,
 ) -> list[TranscriptionResult]:
     results: list[TranscriptionResult] = []
     total_turns = len(turns)
@@ -924,9 +1005,16 @@ def _transcribe_turns(
             device=device,
             compute_type=compute_type,
             device_index=device_index,
+            model_path=model_path,
         )
     else:
-        local_model = model or _load_model(model_size, device, compute_type, device_index)
+        local_model = model or _load_model(
+            model_size,
+            device,
+            compute_type,
+            device_index,
+            model_path=model_path,
+        )
         indexed_results = [
             (index, _transcribe_turn(turn, local_model))
             for index, turn in enumerate(turns, start=1)
@@ -978,6 +1066,7 @@ def _parallel_transcribe_turns(
     device: str,
     compute_type: str,
     device_index: int = 0,
+    model_path: str | None = None,
 ) -> list[tuple[int, TranscriptionResult]]:
     runtime = WhisperRuntime(
         device=device,
@@ -986,7 +1075,13 @@ def _parallel_transcribe_turns(
     )
     max_workers = min(transcription_worker_count(model_size, runtime), len(turns))
     if max_workers <= 1:
-        model = _load_model(model_size, device, compute_type, device_index)
+        model = _load_model(
+            model_size,
+            device,
+            compute_type,
+            device_index,
+            model_path=model_path,
+        )
         return [
             (index, _transcribe_turn(turn, model))
             for index, turn in enumerate(turns, start=1)
@@ -1005,6 +1100,7 @@ def _parallel_transcribe_turns(
                 device,
                 compute_type,
                 device_index,
+                model_path,
             ): index
             for index, turn in enumerate(turns, start=1)
         }
@@ -1020,8 +1116,15 @@ def _transcribe_turn_worker(
     device: str,
     compute_type: str,
     device_index: int = 0,
+    model_path: str | None = None,
 ) -> TranscriptionResult:
-    model = _load_model(model_size, device, compute_type, device_index)
+    model = _load_model(
+        model_size,
+        device,
+        compute_type,
+        device_index,
+        model_path=model_path,
+    )
     return _transcribe_turn(turn, model)
 
 
@@ -1039,6 +1142,7 @@ def transcribe_turn_job(
     turn_index: int,
     total_turns: int,
     event_queue: Any | None = None,
+    model_path: str | None = None,
 ) -> TranscriptionResult:
     logger = get_logger()
     started_count = max(0, turn_index - 1)
@@ -1068,6 +1172,7 @@ def transcribe_turn_job(
             device,
             compute_type,
             device_index,
+            model_path,
         )
     except Exception:
         logger.exception(
@@ -1115,6 +1220,7 @@ def _turn_to_assignment_result(turn: SpeakerTurn) -> TranscriptionResult:
         language_probability=None,
         text="",
         speaker_voiceprint=turn.speaker_voiceprint,
+        clustering_voiceprint=turn.clustering_voiceprint,
         local_cluster_id=turn.local_cluster_id,
         voiceprint_quality=_voiceprint_quality_for_turn(turn),
     )
@@ -1126,7 +1232,7 @@ def turns_to_assignment_results(turns: list[SpeakerTurn]) -> list[TranscriptionR
         for turn in turns
         if turn.source == "remote"
         and turn.local_cluster_id is not None
-        and turn.speaker_voiceprint
+        and (turn.speaker_voiceprint or turn.clustering_voiceprint)
     ]
 
 
@@ -1218,22 +1324,58 @@ def _put_event(event_queue: Any | None, event: object) -> None:
 def _transcribe_turn(turn: SpeakerTurn, model) -> TranscriptionResult:  # type: ignore[no-untyped-def]
     wav_path = _write_temp_wav(turn)
     try:
-        segments, info = model.transcribe(str(wav_path), language=None, vad_filter=True)
+        try:
+            segments, info = model.transcribe(
+                str(wav_path),
+                language=None,
+                vad_filter=False,
+                condition_on_previous_text=False,
+            )
+        except TypeError as exc:
+            if "condition_on_previous_text" not in str(exc):
+                raise
+            segments, info = model.transcribe(
+                str(wav_path),
+                language=None,
+                vad_filter=False,
+            )
+        materialized_segments = list(segments)
         text = " ".join(
             segment_text
-            for segment_text in (segment.text.strip() for segment in segments)
+            for segment_text in (
+                segment.text.strip() for segment in materialized_segments
+            )
             if segment_text
         ).strip()
+        voiced_segments = [
+            segment
+            for segment in materialized_segments
+            if getattr(segment, "text", "").strip()
+        ]
+        first_offset = (
+            max(0.0, float(getattr(voiced_segments[0], "start", 0.0)))
+            if voiced_segments
+            else 0.0
+        )
+        last_offset = (
+            max(first_offset, float(getattr(voiced_segments[-1], "end", 0.0)))
+            if voiced_segments
+            else max(0.0, turn.ended_at - turn.started_at)
+        )
+        turn_duration = max(0.0, turn.ended_at - turn.started_at)
+        result_started_at = turn.started_at + min(first_offset, turn_duration)
+        result_ended_at = turn.started_at + min(last_offset, turn_duration)
         return TranscriptionResult(
             source=turn.source,
             device_name=turn.device_name,
-            started_at=turn.started_at,
-            ended_at=turn.ended_at,
+            started_at=result_started_at,
+            ended_at=max(result_started_at, result_ended_at),
             recognized_at=time.time(),
             language=getattr(info, "language", None),
             language_probability=getattr(info, "language_probability", None),
             text=text,
             speaker_voiceprint=turn.speaker_voiceprint,
+            clustering_voiceprint=turn.clustering_voiceprint,
             local_cluster_id=turn.local_cluster_id,
             voiceprint_quality=_voiceprint_quality_for_turn(turn),
         )
@@ -1245,7 +1387,10 @@ def _voiceprint_quality_for_turn(turn: SpeakerTurn) -> dict[str, object]:
     return {
         "duration_ms": turn.duration_ms,
         "local_cluster_id": turn.local_cluster_id,
-        "has_voiceprint": turn.speaker_voiceprint is not None,
+        "has_voiceprint": (
+            turn.speaker_voiceprint is not None
+            or turn.clustering_voiceprint is not None
+        ),
         "voiceprint_window_count": turn.voiceprint_window_count,
         "speech_duration": turn.speech_duration,
         "merge_reason": turn.merge_reason,
@@ -1255,6 +1400,36 @@ def _voiceprint_quality_for_turn(turn: SpeakerTurn) -> dict[str, object]:
 
 TranscriptionOutput = TranscriptionResult | list[TranscriptionResult]
 TranscribeCallable = Callable[..., TranscriptionOutput]
+
+
+def _shutdown_executor(
+    executor: concurrent.futures.Executor,
+    *,
+    wait: bool,
+    force: bool,
+) -> None:
+    processes: list[object] = []
+    if force and isinstance(executor, concurrent.futures.ProcessPoolExecutor):
+        process_map = getattr(executor, "_processes", None)
+        if isinstance(process_map, dict):
+            processes = list(process_map.values())
+        executor.shutdown(wait=False, cancel_futures=True)
+        for process in processes:
+            try:
+                if process.is_alive():
+                    process.terminate()
+            except Exception:
+                pass
+        for process in processes:
+            try:
+                process.join(timeout=1.0)
+                if process.is_alive() and hasattr(process, "kill"):
+                    process.kill()
+                    process.join(timeout=1.0)
+            except Exception:
+                pass
+        return
+    executor.shutdown(wait=wait, cancel_futures=True)
 
 
 class TranscriptionService:
@@ -1267,6 +1442,9 @@ class TranscriptionService:
         runtime: WhisperRuntime | None = None,
         max_workers: int | None = None,
         transcribe_fn: TranscribeCallable = transcribe_batch,
+        download_route: str = "auto",
+        download_profile: str = "maximum",
+        model_path: str | None = None,
     ) -> None:
         if runtime is not None:
             device = runtime.device
@@ -1292,6 +1470,9 @@ class TranscriptionService:
             self.runtime,
         )
         self._transcribe_fn = transcribe_fn
+        self.download_route = download_route
+        self.download_profile = download_profile
+        self.model_path = model_path
         self._executor: concurrent.futures.Executor | None = None
         self._event_manager = None
         self._event_queue = None
@@ -1333,6 +1514,7 @@ class TranscriptionService:
                 job_id,
                 dialog_id,
                 self._event_queue,
+                self.model_path,
             )
         return self._executor.submit(
             self._transcribe_fn,
@@ -1388,9 +1570,15 @@ class TranscriptionService:
             turn_index,
             total_turns,
             self._event_queue,
+            self.model_path,
         )
 
-    def submit_model_preload(self) -> concurrent.futures.Future[WhisperRuntime]:
+    def submit_model_preload(
+        self,
+        model_path: str | None = None,
+    ) -> concurrent.futures.Future[WhisperRuntime]:
+        if model_path:
+            self.model_path = model_path
         self.start()
         if self._executor is None:
             raise RuntimeError("Transcription executor did not start.")
@@ -1402,6 +1590,9 @@ class TranscriptionService:
                 self.compute_type,
                 self.device_index,
                 self._event_queue,
+                self.download_route,
+                self.download_profile,
+                self.model_path,
             )
         return self._executor.submit(
             lambda: self.runtime,
@@ -1420,10 +1611,10 @@ class TranscriptionService:
                 break
         return events
 
-    def stop(self, wait: bool = True) -> None:
+    def stop(self, wait: bool = True, force: bool = False) -> None:
         if self._executor is None:
             return
-        self._executor.shutdown(wait=wait, cancel_futures=True)
+        _shutdown_executor(self._executor, wait=wait, force=force)
         self._executor = None
         if self._event_manager is not None:
             self._event_manager.shutdown()

@@ -2,11 +2,23 @@ from __future__ import annotations
 
 import json
 import os
+import tempfile
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
 from .config import DEFAULT_MODEL_SIZE, MODEL_CHOICES, data_dir
+from .summary import (
+    SUMMARY_BACKEND_AUTO,
+    SUMMARY_BACKENDS,
+    DEFAULT_SUMMARY_API_PROVIDER,
+    SUMMARY_MODEL_AUTO,
+    SummaryApiProfile,
+    summary_api_default_profiles,
+    summary_api_profile_from_mapping,
+    summary_api_provider_by_id,
+    summary_model_by_name,
+)
 
 DEVICE_AUTO = "auto"
 DEVICE_CPU = "cpu"
@@ -19,6 +31,36 @@ DEFAULT_EXPORT_FORMAT = "txt"
 DEFAULT_EXPORT_FORMATS = (DEFAULT_EXPORT_FORMAT,)
 DEFAULT_EXPORT_TIME_FORMAT = "iso"
 DEFAULT_EXPORT_SPEAKER_MODE = "name"
+HF_ROUTE_MODES = ("auto", "proxy", "direct")
+HF_DOWNLOAD_PROFILES = ("maximum", "balanced", "stable")
+DEFAULT_HF_ROUTE_MODE = "auto"
+DEFAULT_HF_DOWNLOAD_PROFILE = "maximum"
+DEFAULT_DIALOG_SIDEBAR_WIDTH = 300
+MIN_DIALOG_SIDEBAR_WIDTH = 300
+MAX_STORED_DIALOG_SIDEBAR_WIDTH = 2_000
+THEME_SYSTEM = "system"
+THEME_WHITE = "white"
+THEME_BLUE = "blue"
+THEME_BLACK = "black"
+THEME_MODES = (THEME_SYSTEM, THEME_WHITE, THEME_BLUE, THEME_BLACK)
+LANGUAGE_SYSTEM = "system"
+LANGUAGE_RUSSIAN = "ru"
+LANGUAGE_ENGLISH = "en"
+LANGUAGE_GERMAN = "de"
+LANGUAGE_FRENCH = "fr"
+LANGUAGE_ITALIAN = "it"
+LANGUAGE_SPANISH = "es"
+LANGUAGE_PORTUGUESE = "pt"
+LANGUAGE_MODES = (
+    LANGUAGE_SYSTEM,
+    LANGUAGE_RUSSIAN,
+    LANGUAGE_ENGLISH,
+    LANGUAGE_GERMAN,
+    LANGUAGE_FRENCH,
+    LANGUAGE_ITALIAN,
+    LANGUAGE_SPANISH,
+    LANGUAGE_PORTUGUESE,
+)
 
 
 @dataclass(frozen=True)
@@ -41,6 +83,44 @@ class TranscriptionSettings:
             device_mode=device_mode,
             device_index=device_index,
             worker_limit=worker_limit,
+        )
+
+
+@dataclass(frozen=True)
+class ModelDownloadSettings:
+    route_mode: str = DEFAULT_HF_ROUTE_MODE
+    profile: str = DEFAULT_HF_DOWNLOAD_PROFILE
+
+    def normalized(self) -> "ModelDownloadSettings":
+        route_mode = (
+            self.route_mode if self.route_mode in HF_ROUTE_MODES else DEFAULT_HF_ROUTE_MODE
+        )
+        profile = (
+            self.profile
+            if self.profile in HF_DOWNLOAD_PROFILES
+            else DEFAULT_HF_DOWNLOAD_PROFILE
+        )
+        return replace(self, route_mode=route_mode, profile=profile)
+
+
+@dataclass(frozen=True)
+class UiSettings:
+    dialog_sidebar_width: int = DEFAULT_DIALOG_SIDEBAR_WIDTH
+    theme_mode: str = THEME_SYSTEM
+    language_mode: str = LANGUAGE_SYSTEM
+
+    def normalized(self) -> "UiSettings":
+        return replace(
+            self,
+            dialog_sidebar_width=_dialog_sidebar_width(self.dialog_sidebar_width),
+            theme_mode=(
+                self.theme_mode if self.theme_mode in THEME_MODES else THEME_SYSTEM
+            ),
+            language_mode=(
+                self.language_mode
+                if self.language_mode in LANGUAGE_MODES
+                else LANGUAGE_SYSTEM
+            ),
         )
 
 
@@ -75,6 +155,51 @@ class ChatExportSettings:
         )
 
 
+@dataclass(frozen=True)
+class SummarySettings:
+    backend: str = SUMMARY_BACKEND_AUTO
+    model_name: str = SUMMARY_MODEL_AUTO
+    device_mode: str = DEVICE_AUTO
+    device_index: int | None = None
+    local_gguf_path: str | None = None
+    api_provider: str = DEFAULT_SUMMARY_API_PROVIDER
+    api_profiles: dict[str, SummaryApiProfile] | None = None
+
+    def normalized(self) -> "SummarySettings":
+        backend = self.backend if self.backend in SUMMARY_BACKENDS else SUMMARY_BACKEND_AUTO
+        raw_model_name = (self.model_name or SUMMARY_MODEL_AUTO).strip()
+        model_name = (
+            SUMMARY_MODEL_AUTO
+            if raw_model_name in {SUMMARY_MODEL_AUTO, "none", ""}
+            else summary_model_by_name(raw_model_name).name
+        )
+        device_mode = self.device_mode if self.device_mode in DEVICE_MODES else DEVICE_AUTO
+        device_index = _positive_int_or_none(self.device_index)
+        if device_mode != DEVICE_CUDA:
+            device_index = None
+        local_gguf_path = _gguf_path_or_none(self.local_gguf_path)
+        api_provider = summary_api_provider_by_id(self.api_provider).provider_id
+        api_profiles = _summary_api_profiles_or_default(self.api_profiles)
+        return replace(
+            self,
+            backend=backend,
+            model_name=model_name,
+            device_mode=device_mode,
+            device_index=device_index,
+            local_gguf_path=local_gguf_path,
+            api_provider=api_provider,
+            api_profiles=api_profiles,
+        )
+
+    def active_api_profile(self) -> SummaryApiProfile:
+        normalized = self.normalized()
+        profiles = normalized.api_profiles or summary_api_default_profiles()
+        return profiles.get(
+            normalized.api_provider,
+            summary_api_default_profiles()[normalized.api_provider],
+        ).normalized()
+
+
 def settings_path() -> Path:
     return data_dir() / "settings.json"
 
@@ -104,6 +229,47 @@ def load_chat_export_settings(path: Path | None = None) -> ChatExportSettings:
         export_formats=export_formats,
         time_format=str(raw.get("export_time_format") or DEFAULT_EXPORT_TIME_FORMAT),
         speaker_mode=str(raw.get("export_speaker_mode") or DEFAULT_EXPORT_SPEAKER_MODE),
+    ).normalized()
+
+
+def load_model_download_settings(path: Path | None = None) -> ModelDownloadSettings:
+    target = path or settings_path()
+    raw = _read_settings_payload(target)
+    return ModelDownloadSettings(
+        route_mode=str(raw.get("hf_route_mode") or DEFAULT_HF_ROUTE_MODE),
+        profile=str(raw.get("hf_download_profile") or DEFAULT_HF_DOWNLOAD_PROFILE),
+    ).normalized()
+
+
+def load_summary_settings(path: Path | None = None) -> SummarySettings:
+    target = path or settings_path()
+    raw = _read_settings_payload(target)
+    raw_profiles = raw.get("summary_api_profiles")
+    api_profiles = (
+        _summary_api_profiles_from_payload(raw_profiles)
+        if isinstance(raw_profiles, dict)
+        else None
+    )
+    return SummarySettings(
+        backend=str(raw.get("summary_backend") or SUMMARY_BACKEND_AUTO),
+        model_name=str(raw.get("summary_model_name") or SUMMARY_MODEL_AUTO),
+        device_mode=str(raw.get("summary_device_mode") or DEVICE_AUTO),
+        device_index=_positive_int_or_none(raw.get("summary_device_index")),
+        local_gguf_path=_gguf_path_or_none(raw.get("summary_local_gguf_path")),
+        api_provider=str(raw.get("summary_api_provider") or DEFAULT_SUMMARY_API_PROVIDER),
+        api_profiles=api_profiles,
+    ).normalized()
+
+
+def load_ui_settings(path: Path | None = None) -> UiSettings:
+    target = path or settings_path()
+    raw = _read_settings_payload(target)
+    return UiSettings(
+        dialog_sidebar_width=_dialog_sidebar_width(
+            raw.get("dialog_sidebar_width", DEFAULT_DIALOG_SIDEBAR_WIDTH)
+        ),
+        theme_mode=str(raw.get("theme_mode") or THEME_SYSTEM),
+        language_mode=str(raw.get("language_mode") or LANGUAGE_SYSTEM),
     ).normalized()
 
 
@@ -145,8 +311,64 @@ def save_chat_export_settings(
     _write_settings_payload(target, payload)
 
 
+def save_model_download_settings(
+    settings: ModelDownloadSettings,
+    path: Path | None = None,
+) -> None:
+    normalized = settings.normalized()
+    target = path or settings_path()
+    payload = _read_settings_payload(target)
+    payload.update(
+        {
+            "hf_route_mode": normalized.route_mode,
+            "hf_download_profile": normalized.profile,
+        }
+    )
+    _write_settings_payload(target, payload)
+
+
+def save_summary_settings(
+    settings: SummarySettings,
+    path: Path | None = None,
+) -> None:
+    normalized = settings.normalized()
+    target = path or settings_path()
+    payload = _read_settings_payload(target)
+    payload.update(
+        {
+            "summary_model_name": normalized.model_name,
+            "summary_backend": normalized.backend,
+            "summary_device_mode": normalized.device_mode,
+            "summary_device_index": normalized.device_index,
+            "summary_local_gguf_path": normalized.local_gguf_path,
+            "summary_api_provider": normalized.api_provider,
+            "summary_api_profiles": {
+                provider: profile.to_json()
+                for provider, profile in (
+                    normalized.api_profiles or summary_api_default_profiles()
+                ).items()
+            },
+        }
+    )
+    _write_settings_payload(target, payload)
+
+
+def save_ui_settings(
+    settings: UiSettings,
+    path: Path | None = None,
+) -> None:
+    normalized = settings.normalized()
+    target = path or settings_path()
+    payload = _read_settings_payload(target)
+    payload["dialog_sidebar_width"] = normalized.dialog_sidebar_width
+    payload["theme_mode"] = normalized.theme_mode
+    payload["language_mode"] = normalized.language_mode
+    _write_settings_payload(target, payload)
+
+
 def _read_settings_payload(path: Path) -> dict[str, Any]:
     try:
+        _restrict_settings_permissions(path)
         raw = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
@@ -157,10 +379,35 @@ def _read_settings_payload(path: Path) -> dict[str, Any]:
 
 def _write_settings_payload(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
+    content = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True)
+    descriptor, temporary_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
     )
+    temporary_path = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _restrict_settings_permissions(temporary_path)
+        os.replace(temporary_path, path)
+        _restrict_settings_permissions(path)
+    except Exception:
+        try:
+            temporary_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _restrict_settings_permissions(path: Path) -> None:
+    try:
+        path.chmod(0o600)
+    except (FileNotFoundError, OSError):
+        # Windows ACLs and read-only files can reject POSIX-style chmod.
+        pass
 
 
 def cpu_worker_limit() -> int:
@@ -183,6 +430,53 @@ def _worker_limit_or_none(value: object) -> int | None:
     if parsed <= 0:
         return None
     return min(parsed, cpu_worker_limit())
+
+
+def _dialog_sidebar_width(value: object) -> int:
+    try:
+        parsed = int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return DEFAULT_DIALOG_SIDEBAR_WIDTH
+    return max(
+        MIN_DIALOG_SIDEBAR_WIDTH,
+        min(parsed, MAX_STORED_DIALOG_SIDEBAR_WIDTH),
+    )
+
+
+def _gguf_path_or_none(value: object) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    if Path(text).suffix.lower() != ".gguf":
+        return None
+    return text
+
+
+def _summary_api_profiles_from_payload(
+    payload: dict[str, object],
+) -> dict[str, SummaryApiProfile]:
+    profiles = summary_api_default_profiles()
+    for provider_id, raw_profile in payload.items():
+        provider = summary_api_provider_by_id(str(provider_id)).provider_id
+        profiles[provider] = summary_api_profile_from_mapping(provider, raw_profile)
+    return profiles
+
+
+def _summary_api_profiles_or_default(
+    value: dict[str, SummaryApiProfile] | None,
+) -> dict[str, SummaryApiProfile]:
+    profiles = summary_api_default_profiles()
+    if not value:
+        return profiles
+    for provider_id, profile in value.items():
+        provider = summary_api_provider_by_id(provider_id).provider_id
+        if isinstance(profile, SummaryApiProfile):
+            profiles[provider] = profile.normalized()
+        elif isinstance(profile, dict):
+            profiles[provider] = summary_api_profile_from_mapping(provider, profile)
+    return profiles
 
 
 def _export_formats_or_default(

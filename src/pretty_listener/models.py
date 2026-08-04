@@ -42,11 +42,15 @@ class SpeakerTurn:
     pcm_bytes: bytes
     device_name: str | None = None
     speaker_voiceprint: list[float] | None = None
+    clustering_voiceprint: list[float] | None = None
     local_cluster_id: int | None = None
     voiceprint_window_count: int = 0
     speech_duration: float | None = None
     merge_reason: str | None = None
     is_confident_voiceprint: bool = False
+    audio_path: str | None = None
+    audio_start_seconds: float | None = None
+    audio_end_seconds: float | None = None
 
     @property
     def duration_ms(self) -> int:
@@ -64,6 +68,7 @@ class TranscriptionResult:
     text: str
     device_name: str | None = None
     speaker_voiceprint: list[float] | None = None
+    clustering_voiceprint: list[float] | None = None
     local_cluster_id: int | None = None
     assigned_speaker_id: int | None = None
     voiceprint_quality: dict[str, Any] | None = None
@@ -101,6 +106,19 @@ class DialogSummary:
 
 
 @dataclass(frozen=True)
+class DialogSummaryResult:
+    id: int
+    dialog_id: int
+    model_name: str
+    model_label: str
+    prompt_version: str
+    summary_text: str
+    source_utterance_count: int
+    created_at: float
+    completed_at: float
+
+
+@dataclass(frozen=True)
 class SpeakerSummary:
     id: int
     display_name: str
@@ -128,6 +146,12 @@ class SpeakerProfile:
             or self.utterance_count >= 3
             or self.voiceprint_count >= 3
         )
+
+
+@dataclass(frozen=True)
+class SpeakerClusterPlan:
+    assignments: dict[int, int | None]
+    provisional_cluster_ids: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -184,6 +208,12 @@ class ModelLoadProgress:
     total_bytes: int | None
     detail: str | None
     updated_at: float
+    speed_bps: float | None = None
+    eta_seconds: float | None = None
+    route: str | None = None
+    engine: str | None = None
+    retry_count: int = 0
+    resumed_bytes: int = 0
 
     @property
     def percent(self) -> int | None:

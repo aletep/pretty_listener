@@ -246,6 +246,7 @@ class SegmenterConfig:
     noise_floor_alpha: float = NOISE_FLOOR_ALPHA
     speech_threshold: float = SILERO_SPEECH_THRESHOLD
     silence_threshold: float = SILERO_SILENCE_THRESHOLD
+    max_segment_ms: int = 30_000
 
     @property
     def frame_bytes(self) -> int:
@@ -262,6 +263,12 @@ class SegmenterConfig:
     @property
     def silence_end_frames(self) -> int:
         return max(1, self.silence_end_ms // self.frame_ms)
+
+    @property
+    def max_segment_frames(self) -> int | None:
+        if self.max_segment_ms <= 0:
+            return None
+        return max(1, self.max_segment_ms // self.frame_ms)
 
 
 class AudioSegmenter:
@@ -351,6 +358,11 @@ class AudioSegmenter:
 
         if self._silent_run >= self.config.silence_end_frames:
             return self._finish(frame_ended_at)
+        if (
+            self.config.max_segment_frames is not None
+            and len(self._frames) >= self.config.max_segment_frames
+        ):
+            return self._finish(frame_ended_at)
         return None
 
     def flush(self, ended_at: float | None = None) -> AudioBatch | None:
@@ -407,4 +419,3 @@ def normalized_pcm_rms(frame: bytes, sample_width_bytes: int = SAMPLE_WIDTH_BYTE
     samples = struct.unpack(f"<{sample_count}h", frame[: sample_count * 2])
     square_sum = sum(sample * sample for sample in samples)
     return min(1.0, math.sqrt(square_sum / sample_count) / 32768.0)
-
