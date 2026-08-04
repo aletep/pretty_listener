@@ -12,10 +12,10 @@ and summarizing conversations. This repository is organized as a product monorep
 | Directory | Purpose | Status |
 | --- | --- | --- |
 | [`desktop`](desktop/README.md) | PySide6 desktop application and native release packages | Active |
-| [`backend`](backend/BACKEND_TECHNICAL_SPEC.md) | Cloud API, synchronization, STT jobs, and administration | Specification |
+| [`backend`](backend/README.md) | Cloud API, synchronization, STT jobs, and administration | MVP |
 | [`frontend`](frontend/README.md) | Future web application | Reserved |
 | [`mobile`](mobile/README.md) | Future mobile clients | Reserved |
-| [`infra`](infra/README.md) | Kubernetes, Kafka, databases, and deployment manifests | Reserved |
+| [`infra`](infra/README.md) | Kubernetes, Kafka, databases, and deployment manifests | MVP |
 
 The desktop application remains fully functional without an account or cloud
 connection. Cloud services are an optional extension for synchronization and remote

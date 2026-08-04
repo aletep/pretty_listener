@@ -1,0 +1,90 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pretty-listener-backend"
+version = "0.1.0"
+description = "Pretty Listener cloud API, synchronization, and transcription worker"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "Proprietary" }
+dependencies = [
+    "aiokafka>=0.12.0,<1",
+    "alembic>=1.14,<2",
+    "asyncpg>=0.30,<1",
+    "boto3>=1.35,<2",
+    "cryptography>=44,<46",
+    "fastapi>=0.115,<1",
+    "httpx>=0.28,<1",
+    "pyjwt[crypto]>=2.10,<3",
+    "pydantic>=2.10,<3",
+    "pydantic-settings>=2.7,<3",
+    "python-multipart>=0.0.20,<1",
+    "redis>=5.2,<7",
+    "sqlalchemy[asyncio]>=2.0.36,<3",
+    "structlog>=24.4,<26",
+    "uuid6>=2024.7.10,<2026",
+    "uvicorn[standard]>=0.34,<1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "aiosqlite>=0.20,<1",
+    "mypy>=1.14,<2",
+    "pytest>=8.3,<9",
+    "pytest-asyncio>=0.25,<1",
+    "pytest-cov>=6,<8",
+    "ruff>=0.9,<1",
+    "testcontainers[postgres]>=4.9,<5",
+    "types-boto3[s3]>=1.35,<2",
+]
+
+[project.scripts]
+pretty-listener-api = "pretty_listener_backend.main:run"
+pretty-listener-worker = "pretty_listener_backend.transcription.entrypoint:run"
+pretty-listener-outbox = "pretty_listener_backend.events.entrypoint:run"
+
+[tool.hatch.build.targets.wheel]
+packages = ["pretty_listener_backend"]
+
+[tool.pytest.ini_options]
+addopts = "-ra --strict-markers"
+asyncio_mode = "auto"
+testpaths = ["tests"]
+markers = [
+    "integration: requires PostgreSQL or other external infrastructure",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+extend-exclude = ["migrations/versions"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "ASYNC", "RUF"]
+ignore = ["B008"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["S101"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+plugins = ["pydantic.mypy"]
+exclude = ["migrations"]
+
+[[tool.mypy.overrides]]
+module = [
+    "aiokafka",
+    "aiokafka.*",
+    "boto3",
+    "boto3.*",
+    "botocore",
+    "botocore.*",
+    "testcontainers",
+    "testcontainers.*",
+    "uuid6",
+    "uuid6.*",
+]
+ignore_missing_imports = true
