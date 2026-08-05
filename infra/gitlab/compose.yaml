@@ -1,0 +1,65 @@
+name: pretty-listener-gitlab
+
+services:
+  gitlab:
+    image: gitlab/gitlab-ce:19.2.1-ce.0@sha256:2777b4a990a05a40947437d3c8e0e03347974d8998663d266064cebaff00ba87
+    container_name: pretty-listener-gitlab
+    hostname: gitlab.192.168.0.237.nip.io
+    restart: unless-stopped
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://192.168.0.237:11080'
+        gitlab_rails['gitlab_shell_ssh_port'] = 10022
+        gitlab_rails['initial_root_password'] = File.read('/run/secrets/gitlab_root_password').strip
+        gitlab_rails['gitlab_signup_enabled'] = false
+        gitlab_rails['password_authentication_enabled_for_git'] = true
+        letsencrypt['enable'] = false
+        registry['enable'] = false
+
+        puma['worker_processes'] = 0
+        sidekiq['concurrency'] = 10
+        alertmanager['enable'] = false
+        gitlab_exporter['enable'] = false
+        gitlab_kas['enable'] = false
+        node_exporter['enable'] = false
+        postgres_exporter['enable'] = false
+        prometheus_monitoring['enable'] = false
+        prometheus['enable'] = false
+        puma['exporter_enabled'] = false
+        redis_exporter['enable'] = false
+        sidekiq['metrics_enabled'] = false
+        gitlab_rails['env'] = {
+          'MALLOC_CONF' => 'dirty_decay_ms:1000,muzzy_decay_ms:1000'
+        }
+        gitaly['env'] = {
+          'MALLOC_CONF' => 'dirty_decay_ms:1000,muzzy_decay_ms:1000',
+          'GITALY_COMMAND_SPAWN_MAX_PARALLEL' => '2'
+        }
+    ports:
+      - "${GITLAB_BIND_ADDRESS:-192.168.0.237}:11080:11080"
+      - "${GITLAB_BIND_ADDRESS:-192.168.0.237}:10022:22"
+    volumes:
+      - ${GITLAB_HOME:-/srv/pretty-listener-gitlab}/config:/etc/gitlab
+      - ${GITLAB_HOME:-/srv/pretty-listener-gitlab}/logs:/var/log/gitlab
+      - ${GITLAB_HOME:-/srv/pretty-listener-gitlab}/data:/var/opt/gitlab
+    secrets:
+      - gitlab_root_password
+    shm_size: 256m
+    mem_limit: 6g
+    mem_reservation: 2g
+    cpus: 6
+    pids_limit: 4096
+    stop_grace_period: 2m
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 65536
+    logging:
+      driver: json-file
+      options:
+        max-size: 100m
+        max-file: "3"
+
+secrets:
+  gitlab_root_password:
+    file: ${GITLAB_HOME:-/srv/pretty-listener-gitlab}/root_password

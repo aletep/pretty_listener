@@ -59,3 +59,10 @@ preparation script limits UFW port `10080` to that subnet. This HTTP overlay is 
 the trusted home LAN only; do not forward it from the router to the public internet.
 Reserve `192.168.0.237` for this workstation in the router's DHCP settings before
 using the cluster as a stable LAN endpoint.
+
+## Local GitLab
+
+The workstation also has a pinned, resource-limited GitLab CE deployment for the
+Pretty Listener source repository. It runs as a separate Docker service so the
+single-container Omnibus installation does not add a second application stack to
+K3s. Setup and operating instructions are in [`gitlab/README.md`](gitlab/README.md).
