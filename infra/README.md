@@ -38,11 +38,18 @@ infra/scripts/cluster-status.sh
 infra/scripts/verify-local-cluster.sh
 ```
 
+The preparation step installs the rootless namespace tools plus Buildah, Skopeo,
+and `fuse-overlayfs`. Bootstrap prefetches dependency images on the host, builds the
+backend as an unprivileged user, imports it into K3s containerd, runs migrations,
+and waits for every service rollout. The cluster is a lingering systemd user service
+and starts automatically after reboot; no root-owned Docker daemon is required.
+
 Rootless K3s maps Traefik's port 80 to host port `10080`. Endpoints are:
 
 - API: <http://pretty-listener.192.168.0.237.nip.io:10080/docs>
 - Admin ingress: <http://admin.pretty-listener.192.168.0.237.nip.io:10080/docs>
 - Keycloak: <http://auth.pretty-listener.192.168.0.237.nip.io:10080>
+- Object API: <http://objects.pretty-listener.192.168.0.237.nip.io:10080>
 - MinIO console: <http://minio.pretty-listener.192.168.0.237.nip.io:10080>
 
 Other devices on `192.168.0.0/24` can use the same URLs when Wi-Fi client isolation

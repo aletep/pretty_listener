@@ -36,6 +36,9 @@ spec:
             httpGet:
               path: /health/ready
               port: http
+              httpHeaders:
+                - name: Host
+                  value: health.pretty-listener.internal
             initialDelaySeconds: 3
             periodSeconds: 5
             timeoutSeconds: 3
@@ -44,6 +47,9 @@ spec:
             httpGet:
               path: /health/live
               port: http
+              httpHeaders:
+                - name: Host
+                  value: health.pretty-listener.internal
             initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 3
@@ -51,6 +57,9 @@ spec:
             httpGet:
               path: /health/live
               port: http
+              httpHeaders:
+                - name: Host
+                  value: health.pretty-listener.internal
             periodSeconds: 2
             failureThreshold: 30
           resources:
@@ -78,4 +87,3 @@ spec:
     - name: http
       port: 80
       targetPort: http
-

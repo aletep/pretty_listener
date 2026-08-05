@@ -11,6 +11,7 @@ if [[ ! -x ${K3S} ]] || ! systemctl --user is-active --quiet pretty-listener-k3s
 fi
 
 mkdir -p "${HOME}/.local/share/pretty-listener/k3s/agent/images"
+"${ROOT}/infra/scripts/prefetch-local-images.sh"
 "${K3S}" kubectl apply -f "${ROOT}/infra/k8s/base/namespaces.yaml"
 "${K3S}" kubectl apply -f "${ROOT}/infra/k8s/dev/dependencies.yaml"
 
@@ -20,27 +21,36 @@ mkdir -p "${HOME}/.local/share/pretty-listener/k3s/agent/images"
 "${K3S}" kubectl -n pretty-listener-data rollout status deployment/redis --timeout=10m
 "${K3S}" kubectl -n pretty-listener-system rollout status deployment/keycloak --timeout=10m
 
-"${K3S}" kubectl create namespace pretty-listener-build --dry-run=client -o yaml \
-  | "${K3S}" kubectl apply -f -
-"${K3S}" kubectl -n pretty-listener-build delete job pretty-listener-image-build \
-  --ignore-not-found
-"${K3S}" kubectl apply -f "${ROOT}/infra/k8s/local/image-builder.yaml"
-"${K3S}" kubectl -n pretty-listener-build wait \
-  --for=condition=complete job/pretty-listener-image-build --timeout=20m
+"${ROOT}/infra/scripts/build-local-image.sh"
 
-for _ in $(seq 1 120); do
-  if journalctl --user -u pretty-listener-k3s.service --since=-10m --no-pager \
-    | grep -q 'Imported images.*backend.tar'; then
+containerd_socket=
+for socket in /proc/[0-9]*/root/run/k3s/containerd/containerd.sock; do
+  if [[ -S ${socket} ]] \
+    && "${K3S}" ctr --address "${socket}" --namespace k8s.io \
+      images list -q >/dev/null 2>&1; then
+    containerd_socket=${socket}
     break
   fi
-  sleep 2
 done
+if [[ -z ${containerd_socket} ]]; then
+  echo "Could not find the rootless K3s containerd socket." >&2
+  exit 1
+fi
+"${K3S}" ctr --address "${containerd_socket}" --namespace k8s.io \
+  images import \
+  "${HOME}/.local/share/pretty-listener/k3s/agent/images/backend.tar"
 
 "${K3S}" kubectl delete job pretty-listener-migrate \
   -n pretty-listener-app --ignore-not-found
 "${K3S}" kubectl apply -k "${ROOT}/infra/k8s/local"
+for deployment in pretty-listener-api pretty-listener-worker pretty-listener-outbox pretty-listener-cleanup; do
+  "${K3S}" kubectl -n pretty-listener-app rollout restart \
+    "deployment/${deployment}"
+done
 "${K3S}" kubectl -n pretty-listener-app wait \
   --for=condition=complete job/pretty-listener-migrate --timeout=10m
+"${K3S}" kubectl -n pretty-listener-system rollout status \
+  deployment/keycloak --timeout=10m
 for deployment in pretty-listener-api pretty-listener-worker pretty-listener-outbox pretty-listener-cleanup; do
   "${K3S}" kubectl -n pretty-listener-app rollout status \
     "deployment/${deployment}" --timeout=10m

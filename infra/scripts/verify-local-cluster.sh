@@ -6,13 +6,14 @@ import json
 import socket
 import urllib.request
 
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 checks = {
     "api": "http://pretty-listener.192.168.0.237.nip.io:10080/health/ready",
     "keycloak": "http://auth.pretty-listener.192.168.0.237.nip.io:10080/realms/pretty-listener/.well-known/openid-configuration",
     "minio": "http://objects.pretty-listener.192.168.0.237.nip.io:10080/minio/health/ready",
 }
 for name, url in checks.items():
-    with urllib.request.urlopen(url, timeout=10) as response:
+    with opener.open(url, timeout=10) as response:
         if response.status != 200:
             raise SystemExit(f"{name}: HTTP {response.status}")
         body = response.read()

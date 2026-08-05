@@ -26,6 +26,18 @@ def test_secure_auth_is_default() -> None:
     assert AppSettings().auth_mode == "keycloak"
 
 
+def test_csv_list_settings_are_read_from_environment(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CORS_ALLOWED_ORIGINS", "https://app.example, http://localhost:3000")
+    monkeypatch.setenv("TRUSTED_HOSTS", "api.example, localhost")
+
+    settings = AppSettings(_env_file=None)
+
+    assert settings.cors_allowed_origins == ["https://app.example", "http://localhost:3000"]
+    assert settings.trusted_hosts == ["api.example", "localhost"]
+
+
 def test_plaintext_service_connections_are_rejected_in_production() -> None:
     with pytest.raises(ValidationError, match="Kafka transport encryption"):
         AppSettings(
