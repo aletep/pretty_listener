@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - ../dev
+  - ingress.yaml
+  - dependency-network-policy.yaml
+patches:
+  - path: backend-config-patch.yaml
+  - path: keycloak-patch.yaml
+images:
+  - name: ghcr.io/example/pretty-listener-backend
+    newName: pretty-listener-backend
+    newTag: local

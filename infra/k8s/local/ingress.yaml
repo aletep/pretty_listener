@@ -1,0 +1,76 @@
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pretty-listener-api
+  namespace: pretty-listener-app
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: pretty-listener.192.168.0.237.nip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pretty-listener-api
+                port:
+                  name: http
+    - host: admin.pretty-listener.192.168.0.237.nip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: pretty-listener-api
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pretty-listener-identity
+  namespace: pretty-listener-system
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: auth.pretty-listener.192.168.0.237.nip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: keycloak
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: pretty-listener-objects
+  namespace: pretty-listener-data
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: objects.pretty-listener.192.168.0.237.nip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: minio
+                port:
+                  name: api
+    - host: minio.pretty-listener.192.168.0.237.nip.io
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: minio
+                port:
+                  name: console

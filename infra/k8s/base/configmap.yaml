@@ -9,13 +9,16 @@ data:
   AUTH_MODE: keycloak
   AUTH_ISSUER: https://identity.example.invalid/realms/pretty-listener
   AUTH_AUDIENCE: pretty-listener-api
-  AUTH_JWKS_URL: http://keycloak.pretty-listener-system.svc.cluster.local:8080/realms/pretty-listener/protocol/openid-connect/certs
+  AUTH_JWKS_URL: https://identity.example.invalid/realms/pretty-listener/protocol/openid-connect/certs
+  CORS_ALLOWED_ORIGINS: https://app.example.invalid
+  TRUSTED_HOSTS: api.example.invalid,admin.example.invalid
+  ADMIN_ALLOWED_HOSTS: admin.example.invalid
   OBJECT_STORAGE_BACKEND: s3
-  S3_ENDPOINT_URL: http://minio.pretty-listener-data.svc.cluster.local:9000
+  S3_ENDPOINT_URL: https://objects.internal.example.invalid
   S3_PUBLIC_ENDPOINT_URL: https://objects.example.invalid
   S3_BUCKET: pretty-listener-audio
   AUDIO_RETENTION_SECONDS: "86400"
   EVENT_BUS_BACKEND: kafka
-  KAFKA_BOOTSTRAP_SERVERS: kafka.pretty-listener-data.svc.cluster.local:9092
-  REDIS_URL: redis://redis.pretty-listener-data.svc.cluster.local:6379/0
-
+  KAFKA_BOOTSTRAP_SERVERS: kafka.internal.example.invalid:9093
+  KAFKA_SECURITY_PROTOCOL: SSL
+  REDIS_URL: rediss://redis.internal.example.invalid:6380/0

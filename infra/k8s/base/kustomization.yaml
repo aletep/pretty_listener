@@ -4,9 +4,10 @@ resources:
   - namespaces.yaml
   - configmap.yaml
   - service-account.yaml
+  - network-policy.yaml
   - migration-job.yaml
   - api.yaml
   - worker.yaml
   - outbox.yaml
+  - cleanup.yaml
   - scaling.yaml
-
