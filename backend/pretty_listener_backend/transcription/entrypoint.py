@@ -3,10 +3,13 @@ from __future__ import annotations
 import asyncio
 import json
 import signal
+from datetime import UTC, datetime
 
-from aiokafka import AIOKafkaConsumer
+from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
+from pydantic import ValidationError
 
 from pretty_listener_backend.db import Database
+from pretty_listener_backend.events.kafka import kafka_client_kwargs
 from pretty_listener_backend.logging import configure_logging, get_logger
 from pretty_listener_backend.providers import ProviderRouter
 from pretty_listener_backend.settings import AppSettings
@@ -33,23 +36,61 @@ async def worker_main(settings: AppSettings | None = None) -> None:
         client_id=f"{resolved.kafka_client_id}-worker",
         enable_auto_commit=False,
         auto_offset_reset="earliest",
-        value_deserializer=lambda value: json.loads(value.decode("utf-8")),
+        max_poll_interval_ms=resolved.kafka_max_poll_interval_seconds * 1000,
+        **kafka_client_kwargs(resolved),
+    )
+    producer = AIOKafkaProducer(
+        bootstrap_servers=resolved.kafka_bootstrap_servers,
+        client_id=f"{resolved.kafka_client_id}-worker-dlq",
+        value_serializer=lambda value: json.dumps(value, separators=(",", ":")).encode(),
+        **kafka_client_kwargs(resolved),
     )
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
     await consumer.start()
+    await producer.start()
     get_logger().info("transcription_worker_started")
     try:
         while not stop.is_set():
-            batch = await consumer.getmany(timeout_ms=1000, max_records=20)
-            for messages in batch.values():
+            batch = await consumer.getmany(timeout_ms=1000, max_records=1)
+            for partition, messages in batch.items():
                 for message in messages:
-                    await worker.process(message.value)
-            if batch:
-                await consumer.commit()
+                    try:
+                        raw_event = json.loads(message.value.decode("utf-8"))
+                        await worker.process(raw_event)
+                    except (json.JSONDecodeError, UnicodeDecodeError, ValidationError) as exc:
+                        await producer.send_and_wait(
+                            resolved.kafka_deadletter_topic,
+                            {
+                                "failed_at": datetime.now(UTC).isoformat(),
+                                "source_topic": message.topic,
+                                "source_partition": message.partition,
+                                "source_offset": message.offset,
+                                "error_class": type(exc).__name__,
+                                "error_message": str(exc)[:1000],
+                                "raw_value": message.value.decode("utf-8", errors="replace")[
+                                    :65536
+                                ],
+                            },
+                            key=message.key,
+                        )
+                        await consumer.commit()
+                    except Exception as exc:
+                        get_logger().exception(
+                            "transcription_event_retry_scheduled",
+                            error_class=type(exc).__name__,
+                            topic=message.topic,
+                            partition=message.partition,
+                            offset=message.offset,
+                        )
+                        consumer.seek(partition, message.offset)
+                        await asyncio.sleep(1)
+                    else:
+                        await consumer.commit()
     finally:
+        await producer.stop()
         await consumer.stop()
         await database.dispose()
         get_logger().info("transcription_worker_stopped")

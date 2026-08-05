@@ -110,3 +110,4 @@ class SessionResults(TranscriptionModel):
 class CancelResponse(TranscriptionModel):
     session: SessionRead
     deleted_objects: int
+    cleanup_queued: int

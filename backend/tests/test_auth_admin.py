@@ -131,3 +131,12 @@ def test_admin_authorization_audit_and_secret_redaction(client: TestClient) -> N
     serialized = json.dumps(audit.json())
     assert "must-never-be-accepted" not in serialized
     assert "secret_value" not in serialized
+
+
+def test_admin_routes_require_admin_ingress_host(client: TestClient) -> None:
+    response = client.get(
+        "/v1/admin/providers",
+        headers={**headers("admin", "platform_admin"), "Host": "api.test"},
+    )
+    assert response.status_code == 403
+    assert response.json()["code"] == "ADMIN_HOST_REQUIRED"

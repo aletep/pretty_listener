@@ -14,6 +14,7 @@ from pretty_listener_backend.db.models import (
     SpeakerVoiceprint,
     SyncChange,
     SyncOperation,
+    UserProfile,
     UtteranceVoiceprint,
 )
 from pretty_listener_backend.domain.schemas import (
@@ -78,6 +79,9 @@ class SyncService:
         self, device_id: UUID, operations: list[SyncMutation]
     ) -> list[SyncOperationResult]:
         await self.require_device(device_id)
+        await self.session.scalar(
+            select(UserProfile.id).where(UserProfile.id == self.owner_id).with_for_update()
+        )
         results: list[SyncOperationResult] = []
         for mutation in operations:
             duplicate = await self.session.scalar(
@@ -118,7 +122,12 @@ class SyncService:
                         "details": jsonable_encoder(exc.details),
                     },
                 )
-            except ValidationError as exc:
+            except (ValidationError, KeyError, TypeError, ValueError) as exc:
+                details = (
+                    {"errors": exc.errors(include_url=False)}
+                    if isinstance(exc, ValidationError)
+                    else {"reason": str(exc)[:500]}
+                )
                 result = SyncOperationResult(
                     operation_id=mutation.operation_id,
                     status="rejected",
@@ -127,7 +136,7 @@ class SyncService:
                     error={
                         "code": "INVALID_SYNC_PAYLOAD",
                         "message": "The mutation payload is invalid",
-                        "details": {"errors": exc.errors(include_url=False)},
+                        "details": details,
                     },
                 )
 

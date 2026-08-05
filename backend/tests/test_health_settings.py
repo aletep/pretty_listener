@@ -24,3 +24,17 @@ def test_development_auth_is_rejected_in_production() -> None:
 
 def test_secure_auth_is_default() -> None:
     assert AppSettings().auth_mode == "keycloak"
+
+
+def test_plaintext_service_connections_are_rejected_in_production() -> None:
+    with pytest.raises(ValidationError, match="Kafka transport encryption"):
+        AppSettings(
+            environment="production",
+            auth_mode="keycloak",
+            auth_issuer="https://identity.example",
+            cursor_signing_key="production-cursor-key",
+            s3_secret_key="production-s3-secret",
+            s3_endpoint_url="https://objects.example",
+            redis_url="rediss://redis.example:6380/0",
+            database_url="postgresql+asyncpg://user:pass@db.example/app?ssl=require",
+        )

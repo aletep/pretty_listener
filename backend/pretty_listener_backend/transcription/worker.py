@@ -4,12 +4,18 @@ import asyncio
 import hashlib
 import time
 from dataclasses import dataclass
-from typing import Any
+from datetime import timedelta
+from typing import Any, cast
 from uuid import UUID
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select, update
+from sqlalchemy.dialects.postgresql import insert as postgresql_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
+from pretty_listener_backend.cleanup import enqueue_audio_cleanup
 from pretty_listener_backend.db.base import as_utc, utc_now
 from pretty_listener_backend.db.models import (
     AudioChunk,
@@ -24,14 +30,17 @@ from pretty_listener_backend.domain.schemas import UtteranceCreate, UtteranceRea
 from pretty_listener_backend.domain.service import DomainService
 from pretty_listener_backend.events.contracts import ChunkQueuedPayload, EventEnvelope
 from pretty_listener_backend.events.outbox import add_realtime_event
+from pretty_listener_backend.ids import new_uuid7
 from pretty_listener_backend.logging import get_logger
 from pretty_listener_backend.providers import ProviderRequest, ProviderResult, ProviderRouter
+from pretty_listener_backend.providers.router import ProviderCandidate
 from pretty_listener_backend.settings import AppSettings
 from pretty_listener_backend.storage import ObjectStorage
 
 from .service import TranscriptionService
 
 CONSUMER_NAME = "transcription-worker-v1"
+TERMINAL_STATES = {"completed", "failed", "cancelled", "empty"}
 
 
 @dataclass(frozen=True)
@@ -58,26 +67,28 @@ class TranscriptionWorker:
 
     async def process(self, raw_event: dict[str, Any]) -> WorkerOutcome:
         envelope = EventEnvelope[ChunkQueuedPayload].model_validate(raw_event)
-        payload = envelope.payload
-        early = await self._claim(envelope)
-        if early is not None:
-            return early
+        claimed = await self._claim(envelope)
+        if isinstance(claimed, WorkerOutcome):
+            return claimed
+        token = claimed
 
         try:
-            audio = await self.storage.read(payload.object_key)
-            if hashlib.sha256(audio).hexdigest() != payload.sha256:
+            audio = await self.storage.read(envelope.payload.object_key)
+            if hashlib.sha256(audio).hexdigest() != envelope.payload.sha256:
                 raise ValueError("audio sha256 no longer matches accepted metadata")
         except Exception as exc:
             return await self._mark_final_failure(
                 envelope,
+                token,
                 error_class=type(exc).__name__,
                 error_message="Audio object could not be read or verified",
             )
 
         async with self.session_factory() as session:
-            transcription_session, chunk = await self._load_work(session, envelope)
+            transcription_session, chunk = await self._load_owned_work(session, envelope, token)
             if transcription_session is None or chunk is None:
-                return WorkerOutcome(envelope.event_id, payload.chunk_id, "ignored", duplicate=True)
+                await session.rollback()
+                return await self._await_terminal(envelope)
             candidates = await self.router.candidates(
                 session,
                 chunk_id=chunk.id,
@@ -87,24 +98,19 @@ class TranscriptionWorker:
             )
 
         last_error: Exception | None = None
-        attempt_no = 0
         for candidate in candidates:
-            for _ in range(candidate.max_attempts):
-                attempt_no += 1
-                attempt_id = await self._start_attempt(
-                    envelope,
-                    candidate.config_id,
-                    candidate.name,
-                    candidate.model,
-                    attempt_no,
-                )
+            used = await self._provider_attempt_count(envelope, candidate)
+            for _ in range(max(0, candidate.max_attempts - used)):
+                attempt_id = await self._start_attempt(envelope, token, candidate)
+                if attempt_id is None:
+                    return await self._await_terminal(envelope)
                 request = ProviderRequest(
-                    chunk_id=payload.chunk_id,
-                    sequence_no=payload.sequence_no,
+                    chunk_id=envelope.payload.chunk_id,
+                    sequence_no=envelope.payload.sequence_no,
                     audio_bytes=audio,
-                    codec=payload.codec,
-                    sample_rate=payload.sample_rate,
-                    channels=payload.channels,
+                    codec=envelope.payload.codec,
+                    sample_rate=envelope.payload.sample_rate,
+                    channels=envelope.payload.channels,
                     language=transcription_session.language,
                     task_type=transcription_session.task_type,
                     content_type=chunk.content_type,
@@ -115,16 +121,20 @@ class TranscriptionWorker:
                         result = await candidate.provider.transcribe(request)
                 except Exception as exc:
                     last_error = exc
-                    await self._fail_attempt(
+                    still_owned = await self._fail_attempt(
                         envelope,
+                        token,
                         attempt_id,
                         type(exc).__name__,
                         str(exc),
                         round((time.perf_counter() - started) * 1000),
                     )
+                    if not still_owned:
+                        return await self._await_terminal(envelope)
                     continue
                 return await self._persist_result(
                     envelope,
+                    token,
                     attempt_id,
                     candidate.name,
                     candidate.model,
@@ -134,29 +144,32 @@ class TranscriptionWorker:
 
         return await self._mark_final_failure(
             envelope,
+            token,
             error_class=type(last_error).__name__ if last_error else "NoHealthyProvider",
             error_message=str(last_error)[:500] if last_error else "No healthy provider route",
         )
 
-    async def _claim(self, envelope: EventEnvelope[ChunkQueuedPayload]) -> WorkerOutcome | None:
+    async def _claim(self, envelope: EventEnvelope[ChunkQueuedPayload]) -> UUID | WorkerOutcome:
+        deadline = time.monotonic() + self.settings.worker_claim_wait_seconds
+        while True:
+            try:
+                result = await self._try_claim(envelope)
+            except OperationalError:
+                result = None
+            if result is not None:
+                return result
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Timed out waiting for the active chunk processing lease")
+            await asyncio.sleep(self.settings.worker_claim_poll_seconds)
+
+    async def _try_claim(
+        self, envelope: EventEnvelope[ChunkQueuedPayload]
+    ) -> UUID | WorkerOutcome | None:
         payload = envelope.payload
         async with self.session_factory() as session:
-            processed = await session.scalar(
-                select(ProcessedEvent).where(
-                    ProcessedEvent.consumer == CONSUMER_NAME,
-                    ProcessedEvent.event_id == envelope.event_id,
-                )
-            )
+            processed = await self._processed_outcome(session, envelope)
             if processed is not None:
-                return WorkerOutcome(
-                    envelope.event_id,
-                    payload.chunk_id,
-                    str(processed.result.get("state", "duplicate")),
-                    UUID(str(processed.result["utterance_id"]))
-                    if processed.result.get("utterance_id")
-                    else None,
-                    duplicate=True,
-                )
+                return processed
             transcription_session, chunk = await self._load_work(session, envelope)
             if transcription_session is None or chunk is None:
                 await self._record_processed(session, envelope, "ignored")
@@ -168,8 +181,10 @@ class TranscriptionWorker:
                     Utterance.audio_chunk_id == payload.chunk_id,
                 )
             )
-            if chunk.state in {"completed", "failed", "cancelled", "empty"} or existing is not None:
+            if chunk.state in TERMINAL_STATES or existing is not None:
                 state = chunk.state
+                if chunk.state in TERMINAL_STATES:
+                    await enqueue_audio_cleanup(session, chunk, f"chunk_{chunk.state}")
                 await self._record_processed(
                     session,
                     envelope,
@@ -184,9 +199,51 @@ class TranscriptionWorker:
                     existing.id if existing is not None else None,
                     duplicate=True,
                 )
-            chunk.state = "processing"
-            chunk.updated_at = utc_now()
-            chunk.server_version += 1
+
+            now = utc_now()
+            token = new_uuid7()
+            claimed = await session.execute(
+                update(AudioChunk)
+                .where(
+                    AudioChunk.id == payload.chunk_id,
+                    AudioChunk.owner_id == envelope.owner_id,
+                    AudioChunk.session_id == payload.session_id,
+                    AudioChunk.generation == payload.generation,
+                    AudioChunk.state.not_in(TERMINAL_STATES),
+                    or_(
+                        AudioChunk.processing_lease_until.is_(None),
+                        AudioChunk.processing_lease_until < now,
+                    ),
+                )
+                .values(
+                    state="processing",
+                    processing_event_id=envelope.event_id,
+                    processing_token=token,
+                    processing_lease_until=now
+                    + timedelta(seconds=self.settings.worker_claim_lease_seconds),
+                    updated_at=now,
+                    server_version=AudioChunk.server_version + 1,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if cast(CursorResult[Any], claimed).rowcount != 1:
+                await session.rollback()
+                return None
+            await session.execute(
+                update(TranscriptionAttempt)
+                .where(
+                    TranscriptionAttempt.chunk_id == payload.chunk_id,
+                    TranscriptionAttempt.generation == payload.generation,
+                    TranscriptionAttempt.state == "processing",
+                )
+                .values(
+                    state="failed",
+                    error_class="WorkerLeaseExpired",
+                    error_message="The previous worker lease expired before completion",
+                    completed_at=now,
+                )
+                .execution_options(synchronize_session=False)
+            )
             await add_realtime_event(
                 session,
                 owner_id=envelope.owner_id,
@@ -200,7 +257,7 @@ class TranscriptionWorker:
                 correlation_id=envelope.correlation_id,
             )
             await session.commit()
-        return None
+            return token
 
     async def _load_work(
         self,
@@ -230,33 +287,76 @@ class TranscriptionWorker:
             return None, None
         return transcription_session, chunk
 
+    async def _load_owned_work(
+        self,
+        session: AsyncSession,
+        envelope: EventEnvelope[ChunkQueuedPayload],
+        token: UUID,
+    ) -> tuple[TranscriptionSession | None, AudioChunk | None]:
+        transcription_session, chunk = await self._load_work(session, envelope)
+        if (
+            chunk is None
+            or chunk.processing_event_id != envelope.event_id
+            or chunk.processing_token != token
+            or chunk.state in TERMINAL_STATES
+        ):
+            return None, None
+        return transcription_session, chunk
+
+    async def _provider_attempt_count(
+        self,
+        envelope: EventEnvelope[ChunkQueuedPayload],
+        candidate: ProviderCandidate,
+    ) -> int:
+        async with self.session_factory() as session:
+            config_filter = (
+                TranscriptionAttempt.provider_config_id.is_(None)
+                if candidate.config_id is None
+                else TranscriptionAttempt.provider_config_id == candidate.config_id
+            )
+            value = await session.scalar(
+                select(func.count(TranscriptionAttempt.id)).where(
+                    TranscriptionAttempt.chunk_id == envelope.payload.chunk_id,
+                    TranscriptionAttempt.generation == envelope.payload.generation,
+                    TranscriptionAttempt.provider_name == candidate.name,
+                    config_filter,
+                )
+            )
+            return int(value or 0)
+
     async def _start_attempt(
         self,
         envelope: EventEnvelope[ChunkQueuedPayload],
-        config_id: UUID | None,
-        provider_name: str,
-        model: str | None,
-        attempt_no: int,
-    ) -> UUID:
+        token: UUID,
+        candidate: ProviderCandidate,
+    ) -> UUID | None:
         async with self.session_factory() as session:
-            chunk = await session.scalar(
-                select(AudioChunk).where(
-                    AudioChunk.id == envelope.payload.chunk_id,
-                    AudioChunk.owner_id == envelope.owner_id,
+            transcription_session, chunk = await self._load_owned_work(session, envelope, token)
+            if transcription_session is None or chunk is None:
+                return None
+            maximum = await session.scalar(
+                select(func.max(TranscriptionAttempt.attempt_no)).where(
+                    TranscriptionAttempt.chunk_id == chunk.id,
+                    TranscriptionAttempt.generation == chunk.generation,
                 )
             )
-            if chunk is None:
-                raise RuntimeError("Chunk disappeared before provider attempt")
+            now = utc_now()
             chunk.state = "processing"
-            chunk.updated_at = utc_now()
+            chunk.updated_at = now
+            chunk.processing_lease_until = now + timedelta(
+                seconds=max(
+                    self.settings.worker_claim_lease_seconds,
+                    round(candidate.timeout_seconds) + self.settings.worker_claim_grace_seconds,
+                )
+            )
             attempt = TranscriptionAttempt(
                 owner_id=envelope.owner_id,
                 chunk_id=chunk.id,
                 generation=chunk.generation,
-                attempt_no=attempt_no,
-                provider_config_id=config_id,
-                provider_name=provider_name,
-                model=model,
+                attempt_no=int(maximum or 0) + 1,
+                provider_config_id=candidate.config_id,
+                provider_name=candidate.name,
+                model=candidate.model,
                 state="processing",
             )
             session.add(attempt)
@@ -266,29 +366,30 @@ class TranscriptionWorker:
     async def _fail_attempt(
         self,
         envelope: EventEnvelope[ChunkQueuedPayload],
+        token: UUID,
         attempt_id: UUID,
         error_class: str,
         error_message: str,
         latency_ms: int,
-    ) -> None:
+    ) -> bool:
         async with self.session_factory() as session:
+            transcription_session, chunk = await self._load_owned_work(session, envelope, token)
+            if transcription_session is None or chunk is None:
+                return False
             attempt = await session.get(TranscriptionAttempt, attempt_id)
-            chunk = await session.scalar(
-                select(AudioChunk).where(
-                    AudioChunk.id == envelope.payload.chunk_id,
-                    AudioChunk.owner_id == envelope.owner_id,
-                )
-            )
             if attempt is not None:
                 attempt.state = "failed"
                 attempt.error_class = error_class[:255]
                 attempt.error_message = error_message[:1000]
                 attempt.latency_ms = latency_ms
                 attempt.completed_at = utc_now()
-            if chunk is not None and chunk.state not in {"cancelled", "completed"}:
-                chunk.state = "retrying"
-                chunk.updated_at = utc_now()
-                chunk.server_version += 1
+            now = utc_now()
+            chunk.state = "retrying"
+            chunk.updated_at = now
+            chunk.server_version += 1
+            chunk.processing_lease_until = now + timedelta(
+                seconds=self.settings.worker_claim_lease_seconds
+            )
             await add_realtime_event(
                 session,
                 owner_id=envelope.owner_id,
@@ -303,10 +404,12 @@ class TranscriptionWorker:
                 correlation_id=envelope.correlation_id,
             )
             await session.commit()
+            return True
 
     async def _persist_result(
         self,
         envelope: EventEnvelope[ChunkQueuedPayload],
+        token: UUID,
         attempt_id: UUID,
         provider_name: str,
         model: str | None,
@@ -315,11 +418,10 @@ class TranscriptionWorker:
     ) -> WorkerOutcome:
         payload = envelope.payload
         async with self.session_factory() as session:
-            transcription_session, chunk = await self._load_work(session, envelope)
-            if transcription_session is None or chunk is None or chunk.state == "cancelled":
-                await self._record_processed(session, envelope, "cancelled")
-                await session.commit()
-                return WorkerOutcome(envelope.event_id, payload.chunk_id, "cancelled")
+            transcription_session, chunk = await self._load_owned_work(session, envelope, token)
+            if transcription_session is None or chunk is None:
+                await session.rollback()
+                return await self._await_terminal(envelope)
             existing = await session.scalar(
                 select(Utterance).where(
                     Utterance.owner_id == envelope.owner_id,
@@ -368,6 +470,7 @@ class TranscriptionWorker:
             chunk.terminal_at = now
             chunk.updated_at = now
             chunk.server_version += 1
+            self._release_claim(chunk)
             attempt = await session.get(TranscriptionAttempt, attempt_id)
             if attempt is not None:
                 attempt.state = "completed"
@@ -420,6 +523,7 @@ class TranscriptionWorker:
                 payload=result_payload,
                 correlation_id=envelope.correlation_id,
             )
+            await enqueue_audio_cleanup(session, chunk, f"chunk_{state}")
             await self._record_processed(
                 session,
                 envelope,
@@ -427,70 +531,135 @@ class TranscriptionWorker:
                 utterance.id if utterance is not None else None,
             )
             await session.commit()
-        await self.storage.delete(payload.object_key)
-        return WorkerOutcome(
-            envelope.event_id,
-            payload.chunk_id,
-            state,
-            utterance.id if utterance is not None else None,
-        )
+            return WorkerOutcome(
+                envelope.event_id,
+                payload.chunk_id,
+                state,
+                utterance.id if utterance is not None else None,
+            )
 
     async def _mark_final_failure(
         self,
         envelope: EventEnvelope[ChunkQueuedPayload],
+        token: UUID,
         *,
         error_class: str,
         error_message: str,
     ) -> WorkerOutcome:
         payload = envelope.payload
         async with self.session_factory() as session:
-            transcription_session, chunk = await self._load_work(session, envelope)
+            transcription_session, chunk = await self._load_owned_work(session, envelope, token)
             if transcription_session is None or chunk is None:
-                await self._record_processed(session, envelope, "ignored")
-                await session.commit()
-                return WorkerOutcome(envelope.event_id, payload.chunk_id, "ignored")
-            if chunk.state != "cancelled":
-                now = utc_now()
-                chunk.state = "failed"
-                chunk.terminal_at = now
-                chunk.updated_at = now
-                chunk.server_version += 1
-                transcription = TranscriptionService(
-                    session,
-                    self.settings,
-                    self.storage,
-                    envelope.owner_id,
-                    envelope.correlation_id,
-                )
-                await session.flush()
-                await transcription.refresh_counts(transcription_session)
-                if (
-                    transcription_session.finished_upload_at
-                    and await transcription.pending_count(transcription_session.id) == 0
-                ):
-                    transcription._set_terminal_state(transcription_session, now)
-                await add_realtime_event(
-                    session,
-                    owner_id=envelope.owner_id,
-                    event_type="transcription.chunk.failed",
-                    payload={
-                        "session_id": str(payload.session_id),
-                        "chunk_id": str(payload.chunk_id),
-                        "sequence_no": payload.sequence_no,
-                        "state": "failed",
-                        "error_class": error_class[:255],
-                    },
-                    correlation_id=envelope.correlation_id,
-                )
-            await self._record_processed(session, envelope, chunk.state)
+                await session.rollback()
+                return await self._await_terminal(envelope)
+            now = utc_now()
+            chunk.state = "failed"
+            chunk.terminal_at = now
+            chunk.updated_at = now
+            chunk.server_version += 1
+            self._release_claim(chunk)
+            transcription = TranscriptionService(
+                session,
+                self.settings,
+                self.storage,
+                envelope.owner_id,
+                envelope.correlation_id,
+            )
+            await session.flush()
+            await transcription.refresh_counts(transcription_session)
+            if (
+                transcription_session.finished_upload_at
+                and await transcription.pending_count(transcription_session.id) == 0
+            ):
+                transcription._set_terminal_state(transcription_session, now)
+            await add_realtime_event(
+                session,
+                owner_id=envelope.owner_id,
+                event_type="transcription.chunk.failed",
+                payload={
+                    "session_id": str(payload.session_id),
+                    "chunk_id": str(payload.chunk_id),
+                    "sequence_no": payload.sequence_no,
+                    "state": "failed",
+                    "error_class": error_class[:255],
+                },
+                correlation_id=envelope.correlation_id,
+            )
+            await enqueue_audio_cleanup(session, chunk, "chunk_failed")
+            await self._record_processed(session, envelope, "failed")
             await session.commit()
-        await self.storage.delete(payload.object_key)
         get_logger(chunk_id=str(payload.chunk_id), session_id=str(payload.session_id)).warning(
             "transcription_chunk_failed",
             error_class=error_class,
             error_message=error_message[:500],
         )
         return WorkerOutcome(envelope.event_id, payload.chunk_id, "failed")
+
+    async def _await_terminal(self, envelope: EventEnvelope[ChunkQueuedPayload]) -> WorkerOutcome:
+        deadline = time.monotonic() + self.settings.worker_claim_wait_seconds
+        while time.monotonic() < deadline:
+            async with self.session_factory() as session:
+                processed = await self._processed_outcome(session, envelope)
+                if processed is not None:
+                    return processed
+                _, chunk = await self._load_work(session, envelope)
+                if chunk is None:
+                    return WorkerOutcome(
+                        envelope.event_id,
+                        envelope.payload.chunk_id,
+                        "ignored",
+                        duplicate=True,
+                    )
+                if chunk.state in TERMINAL_STATES:
+                    existing = await session.scalar(
+                        select(Utterance).where(Utterance.audio_chunk_id == chunk.id)
+                    )
+                    await enqueue_audio_cleanup(session, chunk, f"chunk_{chunk.state}")
+                    await self._record_processed(
+                        session,
+                        envelope,
+                        chunk.state,
+                        existing.id if existing else None,
+                    )
+                    await session.commit()
+                    return WorkerOutcome(
+                        envelope.event_id,
+                        chunk.id,
+                        chunk.state,
+                        existing.id if existing else None,
+                        duplicate=True,
+                    )
+            await asyncio.sleep(self.settings.worker_claim_poll_seconds)
+        raise RuntimeError("Timed out waiting for the chunk's terminal result")
+
+    async def _processed_outcome(
+        self,
+        session: AsyncSession,
+        envelope: EventEnvelope[ChunkQueuedPayload],
+    ) -> WorkerOutcome | None:
+        processed = await session.scalar(
+            select(ProcessedEvent).where(
+                ProcessedEvent.consumer == CONSUMER_NAME,
+                ProcessedEvent.event_id == envelope.event_id,
+            )
+        )
+        if processed is None:
+            return None
+        return WorkerOutcome(
+            envelope.event_id,
+            envelope.payload.chunk_id,
+            str(processed.result.get("state", "duplicate")),
+            UUID(str(processed.result["utterance_id"]))
+            if processed.result.get("utterance_id")
+            else None,
+            duplicate=True,
+        )
+
+    @staticmethod
+    def _release_claim(chunk: AudioChunk) -> None:
+        chunk.processing_event_id = None
+        chunk.processing_token = None
+        chunk.processing_lease_until = None
 
     @staticmethod
     async def _record_processed(
@@ -499,20 +668,43 @@ class TranscriptionWorker:
         state: str,
         utterance_id: UUID | None = None,
     ) -> None:
+        now = utc_now()
+        values: dict[str, Any] = {
+            "id": new_uuid7(),
+            "consumer": CONSUMER_NAME,
+            "event_id": envelope.event_id,
+            "result": {
+                "state": state,
+                "utterance_id": str(utterance_id) if utterance_id else None,
+            },
+            "created_at": now,
+            "updated_at": now,
+        }
+        dialect = session.get_bind().dialect.name
+        if dialect == "postgresql":
+            pg_statement = postgresql_insert(ProcessedEvent).values(**values)
+            pg_statement = pg_statement.on_conflict_do_update(
+                index_elements=["consumer", "event_id"],
+                set_={"result": values["result"], "updated_at": now},
+            )
+            await session.execute(pg_statement)
+            return
+        if dialect == "sqlite":
+            sqlite_statement = sqlite_insert(ProcessedEvent).values(**values)
+            sqlite_statement = sqlite_statement.on_conflict_do_update(
+                index_elements=["consumer", "event_id"],
+                set_={"result": values["result"], "updated_at": now},
+            )
+            await session.execute(sqlite_statement)
+            return
         existing = await session.scalar(
-            select(ProcessedEvent.id).where(
+            select(ProcessedEvent).where(
                 ProcessedEvent.consumer == CONSUMER_NAME,
                 ProcessedEvent.event_id == envelope.event_id,
             )
         )
         if existing is None:
-            session.add(
-                ProcessedEvent(
-                    consumer=CONSUMER_NAME,
-                    event_id=envelope.event_id,
-                    result={
-                        "state": state,
-                        "utterance_id": str(utterance_id) if utterance_id else None,
-                    },
-                )
-            )
+            session.add(ProcessedEvent(**values))
+        else:
+            existing.result = values["result"]
+            existing.updated_at = now

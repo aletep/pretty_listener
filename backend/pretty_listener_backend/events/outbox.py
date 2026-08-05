@@ -8,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from pretty_listener_backend.db.models import RealtimeEvent, SyncChange, SyncOutbox
 from pretty_listener_backend.ids import new_uuid7
 from pretty_listener_backend.settings import AppSettings
+from pretty_listener_backend.sync.cursor import CursorCodec
 
 from .contracts import DomainChangePayload, EventEnvelope
 
@@ -86,6 +87,14 @@ async def add_domain_change(
         payload=event_payload,
         correlation_id=correlation_id,
         causation_id=change.id,
+    )
+    cursor = CursorCodec(settings.cursor_signing_key.get_secret_value()).encode(change.cursor)
+    await add_realtime_event(
+        session,
+        owner_id=owner_id,
+        event_type="sync.change.available",
+        payload={"cursor": cursor},
+        correlation_id=correlation_id,
     )
     return change
 

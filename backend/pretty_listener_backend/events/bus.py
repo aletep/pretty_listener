@@ -9,6 +9,8 @@ from aiokafka import AIOKafkaProducer
 
 from pretty_listener_backend.settings import AppSettings
 
+from .kafka import kafka_client_kwargs
+
 
 @dataclass(frozen=True)
 class PublishedMessage:
@@ -53,6 +55,7 @@ class KafkaEventBus:
                 value, separators=(",", ":"), ensure_ascii=False
             ).encode("utf-8"),
             key_serializer=lambda value: value.encode("utf-8"),
+            **kafka_client_kwargs(settings),
         )
         self._started = False
 

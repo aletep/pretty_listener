@@ -148,3 +148,4 @@ class RetryJobRequest(AdminModel):
 class RetryJobResponse(AdminModel):
     job: AdminJobRead
     queued_chunk_ids: list[UUID]
+    reupload_required_chunk_ids: list[UUID]

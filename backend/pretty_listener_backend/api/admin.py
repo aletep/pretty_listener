@@ -31,13 +31,26 @@ from pretty_listener_backend.db.models import (
     ProviderRoute,
     TranscriptionSession,
 )
+from pretty_listener_backend.errors import AppError
 from pretty_listener_backend.events.publisher import publish_outbox_event
 from pretty_listener_backend.providers.router import ProviderRegistry
+
+
+def require_admin_host(request: Request) -> None:
+    allowed = {host.lower() for host in request.app.state.settings.admin_allowed_hosts}
+    hostname = (request.url.hostname or "").lower()
+    if "*" not in allowed and hostname not in allowed:
+        raise AppError(
+            "ADMIN_HOST_REQUIRED",
+            "Administrative endpoints are available only on the admin ingress",
+            status_code=403,
+        )
+
 
 router = APIRouter(
     prefix="/v1/admin",
     tags=["admin"],
-    dependencies=[require_roles("platform_admin")],
+    dependencies=[Depends(require_admin_host), require_roles("platform_admin")],
 )
 
 
@@ -205,7 +218,9 @@ async def retry_job(
     settings: SettingsDep,
     principal: Annotated[AuthPrincipal, Depends(get_principal)],
 ) -> RetryJobResponse:
-    job, chunks, outboxes = await service(request, session, settings, principal).retry_job(
+    job, queued, reupload_required, outboxes = await service(
+        request, session, settings, principal
+    ).retry_job(
         job_id,
         request.app.state.object_storage,
         data.chunk_ids,
@@ -216,7 +231,8 @@ async def retry_job(
     await session.commit()
     return RetryJobResponse(
         job=AdminJobRead.model_validate(job),
-        queued_chunk_ids=[chunk.id for chunk in chunks],
+        queued_chunk_ids=[chunk.id for chunk in queued],
+        reupload_required_chunk_ids=[chunk.id for chunk in reupload_required],
     )
 
 
@@ -228,12 +244,9 @@ async def cancel_job(
     settings: SettingsDep,
     principal: Annotated[AuthPrincipal, Depends(get_principal)],
 ) -> TranscriptionSession:
-    job, keys = await service(request, session, settings, principal).cancel_job(
+    job, _cleanup_queued = await service(request, session, settings, principal).cancel_job(
         job_id, request.app.state.object_storage
     )
-    await session.commit()
-    for key in keys:
-        await request.app.state.object_storage.delete(key)
     return job
 
 

@@ -21,6 +21,7 @@ from pretty_listener_backend.db.base import utc_now
 from pretty_listener_backend.db.models import (
     AudioChunk,
     AuditEvent,
+    ObjectCleanupTask,
     ProviderConfig,
     ProviderRoute,
     SyncOutbox,
@@ -195,8 +196,11 @@ class AdminService:
         )
         return list(rows)
 
-    async def get_job(self, job_id: UUID) -> TranscriptionSession:
-        job = await self.session.get(TranscriptionSession, job_id)
+    async def get_job(self, job_id: UUID, *, lock: bool = False) -> TranscriptionSession:
+        query = select(TranscriptionSession).where(TranscriptionSession.id == job_id)
+        if lock:
+            query = query.with_for_update()
+        job = await self.session.scalar(query)
         if job is None:
             raise not_found("Transcription job")
         return job
@@ -206,8 +210,13 @@ class AdminService:
         job_id: UUID,
         storage: ObjectStorage,
         chunk_ids: list[UUID] | None,
-    ) -> tuple[TranscriptionSession, list[AudioChunk], list[SyncOutbox]]:
-        job = await self.get_job(job_id)
+    ) -> tuple[
+        TranscriptionSession,
+        list[AudioChunk],
+        list[AudioChunk],
+        list[SyncOutbox],
+    ]:
+        job = await self.get_job(job_id, lock=True)
         query = select(AudioChunk).where(
             AudioChunk.session_id == job.id,
             AudioChunk.owner_id == job.owner_id,
@@ -222,32 +231,75 @@ class AdminService:
                 "The job has no failed chunks matching the request",
                 status_code=409,
             )
-        retryable: list[AudioChunk] = []
-        for chunk in failed_chunks:
-            try:
-                await storage.head(chunk.object_key)
-            except AppError:
-                continue
-            retryable.append(chunk)
-        if not retryable:
-            raise AppError(
-                "RETRY_AUDIO_UNAVAILABLE",
-                "Raw audio has already been removed and cannot be retried",
-                status_code=409,
-            )
         before = AdminJobRead.model_validate(job).model_dump(mode="json")
         now = utc_now()
         job.state = "processing"
         job.terminal_at = None
         job.updated_at = now
         job.server_version += 1
+        queued: list[AudioChunk] = []
+        reupload_required: list[AudioChunk] = []
         outboxes: list[SyncOutbox] = []
-        for chunk in retryable:
+        transcription = TranscriptionService(
+            self.session,
+            self.settings,
+            storage,
+            job.owner_id,
+            self.correlation_id,
+        )
+        for chunk in failed_chunks:
+            cleanup = await self.session.scalar(
+                select(ObjectCleanupTask)
+                .where(
+                    ObjectCleanupTask.chunk_id == chunk.id,
+                    ObjectCleanupTask.generation == chunk.generation,
+                )
+                .with_for_update()
+            )
+            object_available = cleanup is None or cleanup.state in {"pending", "cancelled"}
+            if cleanup is not None and cleanup.state == "pending":
+                cleanup.state = "cancelled"
+                cleanup.updated_at = now
+            if object_available:
+                try:
+                    await storage.head(chunk.object_key)
+                except AppError:
+                    object_available = False
             chunk.generation += 1
-            chunk.state = "queued"
             chunk.terminal_at = None
             chunk.updated_at = now
             chunk.server_version += 1
+            chunk.processing_event_id = None
+            chunk.processing_token = None
+            chunk.processing_lease_until = None
+            if not object_available:
+                chunk.state = "prepared"
+                chunk.object_key = transcription._object_key(
+                    job.id,
+                    chunk.id,
+                    chunk.codec,
+                    generation=chunk.generation,
+                )
+                chunk.sha256 = None
+                chunk.size_bytes = None
+                chunk.uploaded_at = None
+                reupload_required.append(chunk)
+                await add_realtime_event(
+                    self.session,
+                    owner_id=job.owner_id,
+                    event_type="transcription.chunk.reupload_required",
+                    payload={
+                        "session_id": str(job.id),
+                        "chunk_id": str(chunk.id),
+                        "sequence_no": chunk.sequence_no,
+                        "state": "prepared",
+                        "generation": chunk.generation,
+                    },
+                    correlation_id=self.correlation_id,
+                )
+                continue
+            chunk.state = "queued"
+            queued.append(chunk)
             payload = ChunkQueuedPayload(
                 session_id=job.id,
                 chunk_id=chunk.id,
@@ -290,13 +342,9 @@ class AdminService:
                 },
                 correlation_id=self.correlation_id,
             )
-        transcription = TranscriptionService(
-            self.session,
-            self.settings,
-            storage,
-            job.owner_id,
-            self.correlation_id,
-        )
+        if reupload_required:
+            job.state = "accepting"
+            job.finished_upload_at = None
         await self.session.flush()
         await transcription.refresh_counts(job)
         await self.audit(
@@ -306,14 +354,14 @@ class AdminService:
             before=before,
             after=AdminJobRead.model_validate(job).model_dump(mode="json"),
         )
-        return job, retryable, outboxes
+        return job, queued, reupload_required, outboxes
 
     async def cancel_job(
         self,
         job_id: UUID,
         storage: ObjectStorage,
-    ) -> tuple[TranscriptionSession, list[str]]:
-        job = await self.get_job(job_id)
+    ) -> tuple[TranscriptionSession, int]:
+        job = await self.get_job(job_id, lock=True)
         before = AdminJobRead.model_validate(job).model_dump(mode="json")
         transcription = TranscriptionService(
             self.session,

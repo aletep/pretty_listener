@@ -15,10 +15,28 @@ router = APIRouter(tags=["events"])
 
 @router.websocket("/v1/events")
 async def events(websocket: WebSocket) -> None:
+    origin = websocket.headers.get("origin")
+    allowed_origins = set(websocket.app.state.settings.cors_allowed_origins)
+    if origin and origin not in allowed_origins:
+        await websocket.close(code=4403, reason="ORIGIN_NOT_ALLOWED")
+        return
+    subprotocols = [
+        value.strip()
+        for value in websocket.headers.get("sec-websocket-protocol", "").split(",")
+        if value.strip()
+    ]
     try:
-        subject, _roles = await websocket.app.state.authenticator.authenticate_headers(
-            websocket.headers
+        bearer_protocol = next(
+            (protocol for protocol in subprotocols if protocol.startswith("bearer.")), None
         )
+        if bearer_protocol is not None:
+            subject, _roles = await websocket.app.state.authenticator.authenticate_access_token(
+                bearer_protocol.removeprefix("bearer.")
+            )
+        else:
+            subject, _roles = await websocket.app.state.authenticator.authenticate_headers(
+                websocket.headers
+            )
     except AppError as exc:
         await websocket.close(code=4401, reason=exc.code)
         return
@@ -42,7 +60,8 @@ async def events(websocket: WebSocket) -> None:
         await websocket.close(code=4400, reason=exc.code)
         return
 
-    await websocket.accept()
+    accepted_protocol = "pretty-listener" if "pretty-listener" in subprotocols else None
+    await websocket.accept(subprotocol=accepted_protocol)
     presence_key = f"pretty-listener:presence:{owner_id}:{uuid4()}"
     redis = websocket.app.state.redis
     if redis is not None:

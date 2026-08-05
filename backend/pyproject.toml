@@ -14,7 +14,7 @@ dependencies = [
     "alembic>=1.14,<2",
     "asyncpg>=0.30,<1",
     "boto3>=1.35,<2",
-    "cryptography>=44,<46",
+    "cryptography>=50,<51",
     "fastapi>=0.115,<1",
     "httpx>=0.28,<1",
     "pyjwt[crypto]>=2.10,<3",
@@ -31,9 +31,10 @@ dependencies = [
 [project.optional-dependencies]
 dev = [
     "aiosqlite>=0.20,<1",
+    "httpx2>=2.9,<3",
     "mypy>=1.14,<2",
-    "pytest>=8.3,<9",
-    "pytest-asyncio>=0.25,<1",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=1.1,<2",
     "pytest-cov>=6,<8",
     "ruff>=0.9,<1",
     "testcontainers[postgres]>=4.9,<5",
@@ -44,6 +45,7 @@ dev = [
 pretty-listener-api = "pretty_listener_backend.main:run"
 pretty-listener-worker = "pretty_listener_backend.transcription.entrypoint:run"
 pretty-listener-outbox = "pretty_listener_backend.events.entrypoint:run"
+pretty-listener-cleanup = "pretty_listener_backend.cleanup.entrypoint:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["pretty_listener_backend"]

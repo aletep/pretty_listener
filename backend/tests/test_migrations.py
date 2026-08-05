@@ -43,9 +43,18 @@ def test_alembic_upgrade_on_empty_database(tmp_path: Path) -> None:
         "sync_change",
         "transcription_session",
         "audio_chunk",
+        "object_cleanup_task",
         "provider_config",
         "audit_event",
     }.issubset(tables)
+
+
+def test_initial_migration_is_static() -> None:
+    migration = (BACKEND_ROOT / "migrations/versions/20260804_0001_initial.py").read_text(
+        encoding="utf-8"
+    )
+    assert "Base.metadata" not in migration
+    assert "op.create_table" in migration
 
 
 @pytest.mark.integration

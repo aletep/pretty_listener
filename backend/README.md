@@ -8,11 +8,10 @@ are optional after Keycloak authentication.
 
 Python 3.11 or newer is required.
 
-The full local stack, including migrations, API, worker, outbox publisher,
+The full local stack, including migrations, API, worker, cleanup worker, outbox publisher,
 PostgreSQL, Kafka, MinIO, Redis, and Keycloak, starts with:
 
 ```bash
-cp backend/.env.example backend/.env
 docker compose -f infra/compose.yaml up --build
 ```
 
@@ -30,10 +29,12 @@ backend/.venv/bin/alembic -c backend/alembic.ini upgrade head
 backend/.venv/bin/uvicorn pretty_listener_backend.main:app --app-dir backend --reload
 ```
 
-The transcription worker and transactional outbox publisher are separate processes:
+The transcription, durable object-cleanup, and transactional outbox workers are separate
+processes:
 
 ```bash
 backend/.venv/bin/pretty-listener-worker
+backend/.venv/bin/pretty-listener-cleanup
 backend/.venv/bin/pretty-listener-outbox
 ```
 
@@ -46,9 +47,9 @@ backend/.venv/bin/ruff format --check backend
 backend/.venv/bin/mypy --config-file backend/pyproject.toml backend/pretty_listener_backend
 ```
 
-Set `TEST_POSTGRES_URL` to run the PostgreSQL integration test against an existing
-database. Otherwise it uses Testcontainers when Docker is available and skips when
-neither option exists.
+Set `TEST_DATABASE_URL` to run the PostgreSQL integration test against an existing
+disposable database. Set `RUN_TESTCONTAINERS=1` to create one with Testcontainers;
+otherwise that integration test is skipped.
 
 The default `AUTH_MODE=keycloak` is secure. Development headers are accepted only
 when `AUTH_MODE=development`; use `X-Dev-User` and optionally `X-Dev-Roles` locally.

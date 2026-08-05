@@ -122,3 +122,27 @@ def test_two_device_bootstrap_and_tombstone(client: TestClient) -> None:
         if item["entity_id"] == dialog_id and item["operation"] == "delete"
     ]
     assert len(tombstones) == 1
+
+
+def test_malformed_entity_payload_is_rejected_per_operation(client: TestClient) -> None:
+    device_id = register_device(client, "malformed-payload")
+    response = client.post(
+        "/v1/sync/push",
+        headers=headers(),
+        json={
+            "device_id": device_id,
+            "operations": [
+                {
+                    "operation_id": str(uuid4()),
+                    "entity_type": "utterance",
+                    "entity_id": str(uuid4()),
+                    "operation": "create",
+                    "payload": {"text": "missing dialog and timestamps"},
+                }
+            ],
+        },
+    )
+    assert response.status_code == 200
+    result = response.json()["results"][0]
+    assert result["status"] == "rejected"
+    assert result["error"]["code"] == "INVALID_SYNC_PAYLOAD"

@@ -14,6 +14,7 @@ from pretty_listener_backend.db.base import utc_now
 from pretty_listener_backend.db.models import (
     Speaker,
     SpeakerVoiceprint,
+    UserProfile,
     Utterance,
     UtteranceVoiceprint,
     VoiceprintConsent,
@@ -97,6 +98,7 @@ class VoiceprintService:
         )
 
     async def grant_consent(self, data: VoiceprintConsentCreate) -> VoiceprintConsent:
+        await self._lock_owner()
         existing = await self.active_consent()
         if existing is not None:
             if existing.policy_version == data.policy_version:
@@ -132,14 +134,24 @@ class VoiceprintService:
         return consent
 
     async def withdraw_consent(self) -> None:
-        consent = await self.active_consent()
-        if consent is None:
+        await self._lock_owner()
+        consents = list(
+            await self.session.scalars(
+                select(VoiceprintConsent).where(
+                    VoiceprintConsent.owner_id == self.owner_id,
+                    VoiceprintConsent.withdrawn_at.is_(None),
+                    VoiceprintConsent.deleted_at.is_(None),
+                )
+            )
+        )
+        if not consents:
             return
         now = utc_now()
-        consent.withdrawn_at = now
-        consent.deleted_at = now
-        consent.updated_at = now
-        consent.server_version += 1
+        for consent in consents:
+            consent.withdrawn_at = now
+            consent.deleted_at = now
+            consent.updated_at = now
+            consent.server_version += 1
 
         speaker_prints = list(
             await self.session.scalars(
@@ -173,17 +185,18 @@ class VoiceprintService:
         await self.session.execute(
             delete(UtteranceVoiceprint).where(UtteranceVoiceprint.owner_id == self.owner_id)
         )
-        await add_domain_change(
-            self.session,
-            self.settings,
-            owner_id=self.owner_id,
-            entity_type="voiceprint_consent",
-            entity_id=consent.id,
-            operation="delete",
-            server_version=consent.server_version,
-            payload={"id": str(consent.id), "withdrawn_at": now.isoformat()},
-            correlation_id=self.correlation_id,
-        )
+        for consent in consents:
+            await add_domain_change(
+                self.session,
+                self.settings,
+                owner_id=self.owner_id,
+                entity_type="voiceprint_consent",
+                entity_id=consent.id,
+                operation="delete",
+                server_version=consent.server_version,
+                payload={"id": str(consent.id), "withdrawn_at": now.isoformat()},
+                correlation_id=self.correlation_id,
+            )
 
     async def upload_speaker_voiceprint(
         self, speaker_id: UUID, data: VoiceprintCreate
@@ -365,6 +378,11 @@ class VoiceprintService:
                 status_code=403,
             )
         return consent
+
+    async def _lock_owner(self) -> None:
+        await self.session.scalar(
+            select(UserProfile.id).where(UserProfile.id == self.owner_id).with_for_update()
+        )
 
     async def _owned_utterance(self, utterance_id: UUID) -> Utterance | None:
         return cast(

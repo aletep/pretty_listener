@@ -98,6 +98,29 @@ async def complete_upload(
     return chunk
 
 
+@router.post(
+    "/sessions/{session_id}/chunks/{chunk_id}:prepare-retry-upload",
+    response_model=ChunkPrepareResponse,
+)
+async def prepare_retry_upload(
+    session_id: UUID,
+    chunk_id: UUID,
+    request: Request,
+    session: SessionDep,
+    settings: SettingsDep,
+    user: CurrentUserDep,
+) -> ChunkPrepareResponse:
+    chunk, upload = await service(request, session, settings, user).prepare_retry_upload(
+        session_id, chunk_id
+    )
+    return ChunkPrepareResponse(
+        chunk=ChunkRead.model_validate(chunk),
+        upload_url=upload.url,
+        headers=upload.headers,
+        expires_in=upload.expires_in,
+    )
+
+
 @router.post("/sessions/{session_id}:finish", response_model=SessionRead)
 async def finish_session(
     session_id: UUID,
@@ -120,15 +143,11 @@ async def cancel_session(
     user: CurrentUserDep,
 ) -> CancelResponse:
     transcription = service(request, session, settings, user)
-    cancelled, object_keys = await transcription.cancel(session_id)
-    await session.commit()
-    deleted = 0
-    for object_key in object_keys:
-        await request.app.state.object_storage.delete(object_key)
-        deleted += 1
+    cancelled, cleanup_queued = await transcription.cancel(session_id)
     return CancelResponse(
         session=await transcription.session_read_async(cancelled),
-        deleted_objects=deleted,
+        deleted_objects=0,
+        cleanup_queued=cleanup_queued,
     )
 
 

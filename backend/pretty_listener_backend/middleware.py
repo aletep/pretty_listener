@@ -8,6 +8,7 @@ from uuid import uuid4
 import structlog
 from fastapi import Request, Response
 from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.responses import JSONResponse
 
 from pretty_listener_backend.logging import get_logger
 
@@ -43,3 +44,37 @@ class CorrelationIdMiddleware(BaseHTTPMiddleware):
             duration_ms=duration_ms,
         )
         return response
+
+
+class RateLimitMiddleware(BaseHTTPMiddleware):
+    async def dispatch(
+        self,
+        request: Request,
+        call_next: Callable[[Request], Awaitable[Response]],
+    ) -> Response:
+        settings = request.app.state.settings
+        redis = getattr(request.app.state, "redis", None)
+        if redis is None or request.url.path.startswith(("/health/", "/version")):
+            return await call_next(request)
+        client = request.client.host if request.client else "unknown"
+        window = int(time.time() // 60)
+        key = f"pretty-listener:rate:{client}:{window}"
+        try:
+            async with redis.pipeline(transaction=True) as pipeline:
+                pipeline.incr(key)
+                pipeline.expire(key, 120)
+                count, _ = await pipeline.execute()
+        except Exception as exc:
+            get_logger().warning("rate_limit_backend_unavailable", error_class=type(exc).__name__)
+            return await call_next(request)
+        if int(count) > settings.rate_limit_requests_per_minute:
+            return JSONResponse(
+                status_code=429,
+                content={
+                    "code": "RATE_LIMIT_EXCEEDED",
+                    "message": "Too many requests",
+                    "details": {"retry_after_seconds": 60},
+                },
+                headers={"Retry-After": "60"},
+            )
+        return await call_next(request)

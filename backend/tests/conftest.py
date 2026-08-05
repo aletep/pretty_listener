@@ -24,6 +24,7 @@ def settings(tmp_path: pytest.TempPathFactory) -> AppSettings:
         voiceprint_master_key=base64.b64encode(b"v" * 32).decode(),
         cursor_signing_key="test-cursor-signing-key",
         verify_uploaded_objects=True,
+        trusted_hosts=["localhost", "127.0.0.1", "testserver", "api.test"],
         log_level="WARNING",
     )
 

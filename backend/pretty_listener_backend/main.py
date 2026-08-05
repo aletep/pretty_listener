@@ -7,6 +7,8 @@ from typing import Any
 import uvicorn
 from fastapi import FastAPI
 from redis.asyncio import Redis
+from starlette.middleware.cors import CORSMiddleware
+from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from pretty_listener_backend.api.account import router as account_router
 from pretty_listener_backend.api.admin import router as admin_router
@@ -21,7 +23,7 @@ from pretty_listener_backend.db import Database
 from pretty_listener_backend.errors import AppError, app_error_handler
 from pretty_listener_backend.events.bus import build_event_bus
 from pretty_listener_backend.logging import configure_logging
-from pretty_listener_backend.middleware import CorrelationIdMiddleware
+from pretty_listener_backend.middleware import CorrelationIdMiddleware, RateLimitMiddleware
 from pretty_listener_backend.settings import AppSettings, get_settings
 from pretty_listener_backend.storage import build_object_storage
 
@@ -62,6 +64,17 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
     )
     app.state.settings = resolved_settings
     app.add_middleware(CorrelationIdMiddleware)
+    app.add_middleware(RateLimitMiddleware)
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=resolved_settings.trusted_hosts)
+    if resolved_settings.cors_allowed_origins:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=resolved_settings.cors_allowed_origins,
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Authorization", "Content-Type", "X-Correlation-ID"],
+            expose_headers=["X-Correlation-ID"],
+        )
     app.add_exception_handler(AppError, app_error_handler)  # type: ignore[arg-type]
     app.include_router(health_router)
     app.include_router(account_router)

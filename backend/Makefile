@@ -2,7 +2,7 @@ PYTHON ?= python3.11
 VENV ?= .venv
 BIN := $(VENV)/bin
 
-.PHONY: install stack-up stack-down migrate api worker outbox test lint format typecheck check
+.PHONY: install stack-up stack-down migrate api worker cleanup outbox test lint format typecheck check
 
 install:
 	$(PYTHON) -m venv $(VENV)
@@ -23,6 +23,9 @@ api:
 worker:
 	$(BIN)/pretty-listener-worker
 
+cleanup:
+	$(BIN)/pretty-listener-cleanup
+
 outbox:
 	$(BIN)/pretty-listener-outbox
 
@@ -39,4 +42,3 @@ typecheck:
 	$(BIN)/mypy pretty_listener_backend
 
 check: lint typecheck test
-

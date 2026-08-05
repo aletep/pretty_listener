@@ -9,6 +9,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 
+from pretty_listener_backend.cleanup import CleanupWorker
 from pretty_listener_backend.events.bus import InMemoryEventBus
 from pretty_listener_backend.providers import MockSttProvider, ProviderCandidate
 from pretty_listener_backend.storage import InMemoryObjectStorage
@@ -108,6 +109,14 @@ def test_presigned_upload_to_idempotent_mock_result(client: TestClient) -> None:
         f"/v1/transcription/sessions/{session_id}/results", headers=headers()
     ).json()["items"]
     assert [item["text"] for item in results] == ["hello from mock"]
+    cleanup = CleanupWorker(
+        client.app.state.database.session_factory,
+        client.app.state.settings,
+        client.app.state.object_storage,
+    )
+    cleanup_outcome = client.portal.call(cleanup.process_one)
+    assert cleanup_outcome is not None
+    assert cleanup_outcome.state == "completed"
     assert object_key not in client.app.state.object_storage.objects
     status = client.get(f"/v1/transcription/sessions/{session_id}", headers=headers()).json()
     assert status["state"] == "completed"
@@ -169,15 +178,125 @@ def test_worker_retry_and_fallback(client: TestClient) -> None:
 def test_websocket_reconnect_replays_durable_events(client: TestClient) -> None:
     session_id = create_session(client)
     with client.websocket_connect("/v1/events", headers=headers()) as websocket:
-        created = websocket.receive_json()
-        assert created["event_type"] == "transcription.session.created"
+        while True:
+            created = websocket.receive_json()
+            if created["event_type"] == "transcription.session.created":
+                break
         cursor = created["cursor"]
 
     prepare_and_upload(client, session_id, 0, b"TEXT:reconnect")
     with client.websocket_connect(f"/v1/events?cursor={cursor}", headers=headers()) as websocket:
-        queued = websocket.receive_json()
-        assert queued["event_type"] == "transcription.chunk.queued"
+        while True:
+            queued = websocket.receive_json()
+            if queued["event_type"] == "transcription.chunk.queued":
+                break
         assert queued["payload"]["session_id"] == session_id
+
+
+def test_concurrent_delivery_is_claimed_once(client: TestClient) -> None:
+    session_id = create_session(client)
+    _, event, _ = prepare_and_upload(client, session_id, 0, b"TEXT:claimed once")
+    client.post(f"/v1/transcription/sessions/{session_id}:finish", headers=headers())
+    candidate = ProviderCandidate(
+        None,
+        "slow-mock",
+        "test",
+        MockSttProvider(delay_by_sequence={0: 0.1}),
+        2,
+        1,
+        1,
+        1,
+    )
+    transcription_worker = worker(client, StaticRouter([candidate]))
+
+    async def deliver_twice() -> list[Any]:
+        return list(
+            await asyncio.gather(
+                transcription_worker.process(event),
+                transcription_worker.process(event),
+            )
+        )
+
+    outcomes = client.portal.call(deliver_twice)
+    assert sorted(outcome.duplicate for outcome in outcomes) == [False, True]
+    results = client.get(
+        f"/v1/transcription/sessions/{session_id}/results", headers=headers()
+    ).json()["items"]
+    assert [item["text"] for item in results] == ["claimed once"]
+
+
+def test_cleanup_failure_remains_retryable(client: TestClient) -> None:
+    session_id = create_session(client)
+    _, event, object_key = prepare_and_upload(client, session_id, 0, b"TEXT:cleanup")
+    client.post(f"/v1/transcription/sessions/{session_id}:finish", headers=headers())
+    client.portal.call(worker(client).process, event)
+    delegate = client.app.state.object_storage
+
+    class FailOnceStorage:
+        def __init__(self) -> None:
+            self.failed = False
+
+        async def delete(self, key: str) -> None:
+            if not self.failed:
+                self.failed = True
+                raise RuntimeError("temporary object-store failure")
+            await delegate.delete(key)
+
+    client.app.state.settings.cleanup_max_backoff_seconds = 0
+    cleanup = CleanupWorker(
+        client.app.state.database.session_factory,
+        client.app.state.settings,
+        FailOnceStorage(),
+    )
+    first = client.portal.call(cleanup.process_one)
+    second = client.portal.call(cleanup.process_one)
+    assert first is not None and first.state == "pending"
+    assert second is not None and second.state == "completed"
+    assert object_key not in delegate.objects
+
+
+def test_admin_retry_requests_reupload_after_cleanup(client: TestClient) -> None:
+    session_id = create_session(client)
+    chunk_id, event, _ = prepare_and_upload(client, session_id, 0, b"TEXT:retry")
+    client.post(f"/v1/transcription/sessions/{session_id}:finish", headers=headers())
+    failing = ProviderCandidate(
+        None,
+        "always-fails",
+        "test",
+        MockSttProvider(fail_attempts_by_sequence={0: 99}),
+        2,
+        1,
+        1,
+        1,
+    )
+    outcome = client.portal.call(worker(client, StaticRouter([failing])).process, event)
+    assert outcome.state == "failed"
+    cleanup = CleanupWorker(
+        client.app.state.database.session_factory,
+        client.app.state.settings,
+        client.app.state.object_storage,
+    )
+    client.portal.call(cleanup.process_one)
+
+    retried = client.post(
+        f"/v1/admin/jobs/{session_id}:retry",
+        headers=headers("admin", "platform_admin"),
+        json={"chunk_ids": [chunk_id]},
+    )
+    assert retried.status_code == 200, retried.text
+    assert retried.json()["queued_chunk_ids"] == []
+    assert retried.json()["reupload_required_chunk_ids"] == [chunk_id]
+    assert retried.json()["job"]["state"] == "accepting"
+
+    prepared = client.post(
+        f"/v1/transcription/sessions/{session_id}/chunks/{chunk_id}:prepare-retry-upload",
+        headers=headers(),
+    )
+    assert prepared.status_code == 200, prepared.text
+    assert prepared.json()["chunk"]["generation"] == 2
+    assert "/g2.wav" in next(
+        key for key in client.app.state.object_storage.object_metadata if "/g2.wav" in key
+    )
 
 
 def test_upload_hash_mismatch_is_rejected(client: TestClient) -> None:
@@ -206,3 +325,36 @@ def test_upload_hash_mismatch_is_rejected(client: TestClient) -> None:
     )
     assert response.status_code == 409
     assert response.json()["code"] == "AUDIO_HASH_MISMATCH"
+
+
+def test_finish_queues_unconfirmed_upload_for_cleanup(client: TestClient) -> None:
+    session_id = create_session(client)
+    prepared = client.post(
+        f"/v1/transcription/sessions/{session_id}/chunks:prepare",
+        headers=headers(),
+        json={
+            "sequence_no": 0,
+            "source": "self",
+            "audio_started_at": "2026-08-04T12:00:00Z",
+            "audio_ended_at": "2026-08-04T12:00:01Z",
+            "codec": "wav",
+            "content_type": "audio/wav",
+            "sample_rate": 16000,
+        },
+    ).json()
+    chunk_id = prepared["chunk"]["id"]
+    storage = client.app.state.object_storage
+    object_key = next(key for key in storage.object_metadata if chunk_id in key)
+    client.portal.call(partial(storage.put, object_key, b"orphan", content_type="audio/wav"))
+
+    finished = client.post(f"/v1/transcription/sessions/{session_id}:finish", headers=headers())
+    assert finished.status_code == 200
+    assert finished.json()["state"] == "completed"
+    assert finished.json()["accepted_chunks"] == 0
+    cleanup = CleanupWorker(
+        client.app.state.database.session_factory,
+        client.app.state.settings,
+        storage,
+    )
+    assert client.portal.call(cleanup.process_one).state == "completed"
+    assert object_key not in storage.objects

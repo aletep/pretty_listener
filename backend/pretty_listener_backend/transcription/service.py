@@ -1,20 +1,23 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pretty_listener_backend.cleanup import enqueue_audio_cleanup
 from pretty_listener_backend.db.base import as_utc, utc_now
 from pretty_listener_backend.db.models import (
     AudioChunk,
     Dialog,
     Speaker,
     SyncOutbox,
+    TranscriptionAttempt,
     TranscriptionSession,
+    UserProfile,
     Utterance,
 )
 from pretty_listener_backend.errors import AppError, not_found
@@ -51,6 +54,18 @@ class TranscriptionService:
         self.correlation_id = correlation_id
 
     async def create_session(self, data: SessionCreate) -> TranscriptionSession:
+        active = await self.session.scalar(
+            select(func.count(TranscriptionSession.id)).where(
+                TranscriptionSession.owner_id == self.owner_id,
+                TranscriptionSession.state.in_(ACTIVE_SESSION_STATES),
+            )
+        )
+        if int(active or 0) >= self.settings.max_active_transcription_sessions:
+            raise AppError(
+                "ACTIVE_SESSION_QUOTA_EXCEEDED",
+                "The account has too many active transcription sessions",
+                status_code=429,
+            )
         dialog = await self.session.scalar(
             select(Dialog.id).where(
                 Dialog.id == data.dialog_id,
@@ -148,7 +163,7 @@ class TranscriptionService:
                     "The supplied chunk ID is unavailable",
                     status_code=409,
                 )
-            object_key = self._object_key(session_id, entity_id, data.codec)
+            object_key = self._object_key(session_id, entity_id, data.codec, generation=1)
             chunk = AudioChunk(
                 id=entity_id,
                 owner_id=self.owner_id,
@@ -212,6 +227,7 @@ class TranscriptionService:
                 status_code=413,
                 details={"max_bytes": self.settings.max_audio_chunk_bytes},
             )
+        await self._require_audio_quota(data.size_bytes)
         metadata = await self.storage.head(chunk.object_key)
         if metadata.size_bytes != data.size_bytes:
             raise AppError(
@@ -288,6 +304,22 @@ class TranscriptionService:
         transcription_session.state = "processing"
         transcription_session.updated_at = now
         transcription_session.server_version += 1
+        prepared_chunks = list(
+            await self.session.scalars(
+                select(AudioChunk).where(
+                    AudioChunk.owner_id == self.owner_id,
+                    AudioChunk.session_id == session_id,
+                    AudioChunk.state == "prepared",
+                )
+            )
+        )
+        for chunk in prepared_chunks:
+            chunk.state = "cancelled"
+            chunk.terminal_at = now
+            chunk.updated_at = now
+            chunk.server_version += 1
+            await enqueue_audio_cleanup(self.session, chunk, "session_finished_unconfirmed")
+        await self.session.flush()
         await self.refresh_counts(transcription_session)
         if transcription_session.accepted_chunks == 0:
             transcription_session.state = "completed"
@@ -303,10 +335,10 @@ class TranscriptionService:
         )
         return transcription_session
 
-    async def cancel(self, session_id: UUID) -> tuple[TranscriptionSession, list[str]]:
+    async def cancel(self, session_id: UUID) -> tuple[TranscriptionSession, int]:
         transcription_session = await self.get_session(session_id)
         if transcription_session.state == "cancelled":
-            return transcription_session, []
+            return transcription_session, 0
         if transcription_session.state in {"completed", "failed"}:
             raise AppError(
                 "SESSION_ALREADY_TERMINAL",
@@ -326,14 +358,30 @@ class TranscriptionService:
                 )
             )
         )
-        keys: list[str] = []
+        cleanup_queued = 0
         for chunk in chunks:
             if chunk.state not in TERMINAL_CHUNK_STATES:
                 chunk.state = "cancelled"
                 chunk.terminal_at = now
                 chunk.updated_at = now
                 chunk.server_version += 1
-            keys.append(chunk.object_key)
+            chunk.processing_event_id = None
+            chunk.processing_token = None
+            chunk.processing_lease_until = None
+            cleanup_queued += int(
+                await enqueue_audio_cleanup(self.session, chunk, "session_cancelled")
+            )
+        if chunks:
+            await self.session.execute(
+                update(TranscriptionAttempt)
+                .where(
+                    TranscriptionAttempt.chunk_id.in_([chunk.id for chunk in chunks]),
+                    TranscriptionAttempt.state == "processing",
+                )
+                .values(state="cancelled", completed_at=now)
+                .execution_options(synchronize_session=False)
+            )
+        await self.session.flush()
         await self.refresh_counts(transcription_session)
         await add_realtime_event(
             self.session,
@@ -342,7 +390,32 @@ class TranscriptionService:
             payload=self.session_read(transcription_session).model_dump(mode="json"),
             correlation_id=self.correlation_id,
         )
-        return transcription_session, keys
+        return transcription_session, cleanup_queued
+
+    async def prepare_retry_upload(
+        self, session_id: UUID, chunk_id: UUID
+    ) -> tuple[AudioChunk, PresignedUpload]:
+        transcription_session = await self.get_session(session_id)
+        chunk = await self._get_chunk(session_id, chunk_id)
+        if chunk.state != "prepared" or transcription_session.state != "accepting":
+            raise AppError(
+                "CHUNK_NOT_AWAITING_REUPLOAD",
+                "The chunk is not awaiting a retry upload",
+                status_code=409,
+                details={"chunk_state": chunk.state, "session_state": transcription_session.state},
+            )
+        upload = await self.storage.prepare_upload(
+            chunk.object_key,
+            content_type=chunk.content_type,
+            expires_in=self.settings.upload_url_ttl_seconds,
+            metadata={
+                "session-id": str(session_id),
+                "chunk-id": str(chunk.id),
+                "owner-id": str(self.owner_id),
+                "generation": str(chunk.generation),
+            },
+        )
+        return chunk, upload
 
     async def results(self, session_id: UUID) -> list[Utterance]:
         await self.get_session(session_id)
@@ -360,14 +433,13 @@ class TranscriptionService:
     async def refresh_counts(self, transcription_session: TranscriptionSession) -> None:
         counts = await self.session.execute(
             select(
-                func.count(AudioChunk.id),
+                func.sum(case((AudioChunk.uploaded_at.is_not(None), 1), else_=0)),
                 func.sum(case((AudioChunk.state == "completed", 1), else_=0)),
                 func.sum(case((AudioChunk.state == "failed", 1), else_=0)),
                 func.sum(case((AudioChunk.state == "empty", 1), else_=0)),
             ).where(
                 AudioChunk.owner_id == self.owner_id,
                 AudioChunk.session_id == transcription_session.id,
-                AudioChunk.state != "prepared",
             )
         )
         accepted, completed, failed, empty = counts.one()
@@ -425,8 +497,37 @@ class TranscriptionService:
             raise not_found("Audio chunk")
         return chunk
 
-    def _object_key(self, session_id: UUID, chunk_id: UUID, codec: str) -> str:
-        return f"audio/{self.owner_id}/{session_id}/{chunk_id}.{codec}"
+    async def _require_audio_quota(self, incoming_bytes: int) -> None:
+        entitlement = await self.session.scalar(
+            select(UserProfile.entitlement).where(UserProfile.id == self.owner_id)
+        )
+        if entitlement != "free":
+            return
+        now = datetime.now(UTC)
+        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+        used = await self.session.scalar(
+            select(func.sum(AudioChunk.size_bytes)).where(
+                AudioChunk.owner_id == self.owner_id,
+                AudioChunk.uploaded_at >= month_start,
+            )
+        )
+        if int(used or 0) + incoming_bytes > self.settings.free_monthly_audio_bytes:
+            raise AppError(
+                "MONTHLY_AUDIO_QUOTA_EXCEEDED",
+                "The monthly audio quota has been reached",
+                status_code=429,
+                details={"limit_bytes": self.settings.free_monthly_audio_bytes},
+            )
+
+    def _object_key(
+        self,
+        session_id: UUID,
+        chunk_id: UUID,
+        codec: str,
+        *,
+        generation: int,
+    ) -> str:
+        return f"audio/{self.owner_id}/{session_id}/{chunk_id}/g{generation}.{codec}"
 
     @staticmethod
     def _set_terminal_state(transcription_session: TranscriptionSession, now: Any) -> None:

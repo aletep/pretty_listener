@@ -5,7 +5,7 @@ from typing import Any, TypeVar
 from uuid import UUID
 
 from fastapi.encoders import jsonable_encoder
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pretty_listener_backend.db.base import utc_now
@@ -313,11 +313,26 @@ class DomainService:
         )
         ids = list(family_ids)
         now = utc_now()
-        await self.session.execute(
-            update(Utterance)
-            .where(Utterance.owner_id == self.owner_id, Utterance.speaker_id.in_(ids))
-            .values(speaker_id=None, updated_at=now)
+        voiceprints = list(
+            await self.session.scalars(
+                select(SpeakerVoiceprint).where(
+                    SpeakerVoiceprint.owner_id == self.owner_id,
+                    SpeakerVoiceprint.speaker_id.in_(ids),
+                )
+            )
         )
+        for voiceprint in voiceprints:
+            await add_domain_change(
+                self.session,
+                self.settings,
+                owner_id=self.owner_id,
+                entity_type="speaker_voiceprint",
+                entity_id=voiceprint.id,
+                operation="delete",
+                server_version=voiceprint.server_version + 1,
+                payload={"id": str(voiceprint.id), "deleted_at": now.isoformat()},
+                correlation_id=self.correlation_id,
+            )
         await self.session.execute(
             delete(SpeakerVoiceprint).where(
                 SpeakerVoiceprint.owner_id == self.owner_id,
@@ -350,25 +365,18 @@ class DomainService:
                 sources[canonical.id] = canonical
         now = utc_now()
         for source in sources.values():
-            source.canonical_speaker_id = target.id
-            self._bump(source, now)
-            await self.session.execute(
-                update(Speaker)
-                .where(
-                    Speaker.owner_id == self.owner_id,
-                    Speaker.canonical_speaker_id == source.id,
+            family = list(
+                await self.session.scalars(
+                    select(Speaker).where(
+                        Speaker.owner_id == self.owner_id,
+                        (Speaker.id == source.id) | (Speaker.canonical_speaker_id == source.id),
+                    )
                 )
-                .values(canonical_speaker_id=target.id, updated_at=now)
             )
-            await self.session.execute(
-                update(Utterance)
-                .where(
-                    Utterance.owner_id == self.owner_id,
-                    Utterance.speaker_id == source.id,
-                )
-                .values(speaker_id=target.id, updated_at=now)
-            )
-            await self._record("speaker", source, "merge", SpeakerRead)
+            for member in family:
+                member.canonical_speaker_id = target.id
+                self._bump(member, now)
+                await self._record("speaker", member, "merge", SpeakerRead)
         self._bump(target, now)
         await self.session.flush()
         await self._record("speaker", target, "upsert", SpeakerRead)

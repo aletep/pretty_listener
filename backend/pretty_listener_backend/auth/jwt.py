@@ -43,6 +43,15 @@ class Authenticator:
                 "A bearer access token is required",
                 status_code=401,
             )
+        return await self.authenticate_access_token(token)
+
+    async def authenticate_access_token(self, token: str) -> tuple[str, frozenset[str]]:
+        if self.settings.auth_mode == "development":
+            raise AppError(
+                "AUTHENTICATION_REQUIRED",
+                "Development authentication requires request headers",
+                status_code=401,
+            )
         jwks = await self._get_jwks()
         claims = self.validate_token(token, jwks)
         subject = str(claims["sub"])

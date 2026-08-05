@@ -20,6 +20,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     Uuid,
+    text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -171,7 +172,16 @@ class UtteranceVoiceprint(UUIDPrimaryKeyMixin, OwnedMixin, VersionedMixin, Base)
 
 class VoiceprintConsent(UUIDPrimaryKeyMixin, OwnedMixin, VersionedMixin, Base):
     __tablename__ = "voiceprint_consent"
-    __table_args__ = (Index("ix_voiceprint_consent_owner_active", "owner_id", "withdrawn_at"),)
+    __table_args__ = (
+        Index("ix_voiceprint_consent_owner_active", "owner_id", "withdrawn_at"),
+        Index(
+            "uq_voiceprint_consent_owner_active",
+            "owner_id",
+            unique=True,
+            postgresql_where=text("withdrawn_at IS NULL AND deleted_at IS NULL"),
+            sqlite_where=text("withdrawn_at IS NULL AND deleted_at IS NULL"),
+        ),
+    )
 
     policy_version: Mapped[str] = mapped_column(String(64), nullable=False)
     granted_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
@@ -300,6 +310,33 @@ class AudioChunk(UUIDPrimaryKeyMixin, OwnedMixin, VersionedMixin, Base):
     uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     terminal_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     generation: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    processing_event_id: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    processing_token: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    processing_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class ObjectCleanupTask(UUIDPrimaryKeyMixin, OwnedMixin, TimestampMixin, Base):
+    __tablename__ = "object_cleanup_task"
+    __table_args__ = (
+        UniqueConstraint("chunk_id", "generation"),
+        Index("ix_object_cleanup_task_due", "state", "next_attempt_at"),
+    )
+
+    chunk_id: Mapped[UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("audio_chunk.id", ondelete="CASCADE"), nullable=False
+    )
+    generation: Mapped[int] = mapped_column(Integer, nullable=False)
+    object_key: Mapped[str] = mapped_column(String(1024), nullable=False)
+    reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    next_attempt_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, nullable=False
+    )
+    lease_token: Mapped[UUID | None] = mapped_column(Uuid(as_uuid=True))
+    lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+    last_error: Mapped[str | None] = mapped_column(String(1000))
+    completed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
 
 
 class TranscriptionAttempt(UUIDPrimaryKeyMixin, OwnedMixin, TimestampMixin, Base):
@@ -423,6 +460,7 @@ __all__ = [
     "Device",
     "Dialog",
     "DialogSummary",
+    "ObjectCleanupTask",
     "ProcessedEvent",
     "ProviderConfig",
     "ProviderRoute",
