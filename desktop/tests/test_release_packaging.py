@@ -109,6 +109,7 @@ class ReleasePackagingTest(unittest.TestCase):
         self.assertIn('"pretty-listener.png"', source)
         self.assertIn("version=project_version", source)
         self.assertIn("stage_flat_package", source)
+        self.assertIn('"backports.tarfile"', source)
 
     def test_flat_package_staging_creates_importable_layout(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:

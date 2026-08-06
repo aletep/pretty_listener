@@ -102,6 +102,8 @@ for package_name in (
     binaries += collect_dynamic_libs(package_name)
 
 hiddenimports += [
+    "backports",
+    "backports.tarfile",
     "hf_xet",
     "webrtcvad",
 ]
