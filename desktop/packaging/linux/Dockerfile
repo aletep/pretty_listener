@@ -2,7 +2,7 @@ FROM ubuntu:22.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    software-properties-common ca-certificates curl file git build-essential cmake ninja-build \
+    software-properties-common gpg-agent ca-certificates curl file git build-essential cmake ninja-build \
     dpkg-dev desktop-file-utils patchelf libfuse2 pulseaudio-utils libpulse0 \
     xvfb xauth libxcb-cursor0 libxcb-icccm4 libxcb-util1 libxcb-image0 \
     libxcb-keysyms1 libxcb-randr0 libxcb-render0 libxcb-render-util0 \
