@@ -71,7 +71,7 @@ export PRETTY_LISTENER_BUILD_MODE=onedir
 export PRETTY_LISTENER_EXECUTABLE_NAME=pretty-listener
 export PRETTY_LISTENER_DISTRIBUTION_NAME=PrettyListener
 rm -rf "$PYINSTALLER_DIST"
-"$VENV/bin/pyinstaller" --noconfirm --clean --distpath "$PYINSTALLER_DIST" --workpath "$BUILD_ROOT/work" packaging/pretty_listener.spec
+"$VENV/bin/python" -m PyInstaller --noconfirm --clean --distpath "$PYINSTALLER_DIST" --workpath "$BUILD_ROOT/work" packaging/pretty_listener.spec
 xvfb-run -a env QT_QPA_PLATFORM=xcb "$PYINSTALLER_DIST/PrettyListener/pretty-listener" --self-test --data-dir "$BUILD_ROOT/self-test-payload" --self-test-report "$BUILD_ROOT/self-test-linux-payload.json"
 
 DEB_ROOT="$BUILD_ROOT/deb"
