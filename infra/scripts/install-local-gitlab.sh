@@ -54,10 +54,11 @@ fi
 sudo systemctl enable --now docker.service
 sudo install -d -m 750 \
   "${GITLAB_HOME}" \
-  "${GITLAB_HOME}/config" \
-  "${GITLAB_HOME}/logs"
-# Nginx runs as gitlab-www and must traverse this bind-mount root to reach Workhorse.
-sudo install -d -m 755 "${GITLAB_HOME}/data"
+  "${GITLAB_HOME}/config"
+# GitLab services run as dedicated users and must traverse these bind-mount roots.
+sudo install -d -m 755 \
+  "${GITLAB_HOME}/logs" \
+  "${GITLAB_HOME}/data"
 if ! sudo test -s "${ROOT_PASSWORD_FILE}"; then
   root_password=$(openssl rand -base64 36 | tr -d '\n')
   printf '%s\n' "${root_password}" | sudo tee "${ROOT_PASSWORD_FILE}" >/dev/null
