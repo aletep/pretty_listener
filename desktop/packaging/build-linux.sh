@@ -5,15 +5,37 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
 if [[ "${1:-}" != "--inside-container" ]]; then
+    REPOSITORY_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || printf '%s\n' "$ROOT")"
+    CONTAINER_ROOT=/workspace
+    if [[ "$ROOT" != "$REPOSITORY_ROOT" ]]; then
+        CONTAINER_ROOT="/workspace/${ROOT#"$REPOSITORY_ROOT"/}"
+    fi
+
     python3 packaging/release_tools.py check-arch x86_64
     docker build -t pretty-listener-release-linux -f packaging/linux/Dockerfile .
-    docker run --rm \
-        --user "$(id -u):$(id -g)" \
-        -e HOME=/tmp/pretty-listener-home \
-        -e PRETTY_LISTENER_FFMPEG_DIR=/workspace/packaging/vendor/ffmpeg/linux-x64/bin \
-        -e PRETTY_LISTENER_FFMPEG_MANIFEST=/workspace/packaging/ffmpeg-manifest.json \
-        -v "$ROOT:/workspace" \
-        pretty-listener-release-linux
+    DOCKER_RUN_ARGS=(
+        --rm
+        --user "$(id -u):$(id -g)"
+        --workdir "$CONTAINER_ROOT"
+        -e HOME=/tmp/pretty-listener-home
+        -e PRETTY_LISTENER_FFMPEG_DIR="$CONTAINER_ROOT/packaging/vendor/ffmpeg/linux-x64/bin"
+        -e PRETTY_LISTENER_FFMPEG_MANIFEST="$CONTAINER_ROOT/packaging/ffmpeg-manifest.json"
+        -v "$REPOSITORY_ROOT:/workspace"
+    )
+    USE_HOST_NETWORK=0
+    for PROXY_VARIABLE in HTTP_PROXY HTTPS_PROXY NO_PROXY http_proxy https_proxy no_proxy; do
+        PROXY_VALUE="${!PROXY_VARIABLE:-}"
+        if [[ -n "$PROXY_VALUE" ]]; then
+            DOCKER_RUN_ARGS+=(-e "$PROXY_VARIABLE=$PROXY_VALUE")
+        fi
+        if [[ "$PROXY_VALUE" =~ ^https?://(127\.0\.0\.1|localhost)(:[0-9]+)?(/|$) ]]; then
+            USE_HOST_NETWORK=1
+        fi
+    done
+    if [[ "$USE_HOST_NETWORK" == 1 ]]; then
+        DOCKER_RUN_ARGS+=(--network host)
+    fi
+    docker run "${DOCKER_RUN_ARGS[@]}" pretty-listener-release-linux
     exit 0
 fi
 
