@@ -30,7 +30,7 @@ runtime checks. The deployed frontend is available at:
 | Astro static build | PASS | 29 localized/legal pages |
 | npm dependency audit | PASS | 0 known vulnerabilities |
 | Demo functional browser suite | PASS | 6/6 workflows |
-| Responsive visual suite | PASS | 9/9 desktop/mobile cases, no browser errors or horizontal overflow |
+| Responsive visual suite | PASS | 10/10 desktop/mobile cases, including a 1600px-tall dark viewport |
 | Deployed public visual suite | PASS | Landing and login at desktop/mobile sizes |
 | Production OIDC and API smoke | PASS | PKCE login, user info, dialog create/search/delete, temporary-user cleanup |
 | Desktop Python suite | PASS | 243 tests, 1 deprecation warning |
@@ -92,6 +92,12 @@ and requests only the expected Internet and microphone permissions.
    build time.
 10. The deployment health request could race ingress endpoint replacement. It
     now uses a bounded retry after a successful Kubernetes rollout.
+11. The landing language selector hid its current value and left native option
+    contrast to the browser. Its label and options now use explicit theme-aware
+    colors with automated WCAG contrast checks.
+12. The hero inherited the full viewport height on tall displays, leaving a
+    large empty area below the product preview. Its height now follows content,
+    with an automated maximum-gap regression check.
 
 ## Screenshots
 
@@ -99,6 +105,7 @@ Deployed production views:
 
 - [Landing desktop](screenshots/deployed/landing-desktop-viewport.png)
 - [Landing mobile](screenshots/deployed/landing-mobile-viewport.png)
+- [Landing tall dark](screenshots/deployed/landing-tall-dark-viewport.png)
 - [Login desktop](screenshots/deployed/login-desktop.png)
 - [Login mobile](screenshots/deployed/login-mobile.png)
 - [Authenticated backend dialog](screenshots/deployed/authenticated-dialogs-desktop.png)

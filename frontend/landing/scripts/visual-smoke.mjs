@@ -14,6 +14,7 @@ const browser = await chromium.launch({
 const allCases = [
   { name: 'landing-desktop', path: '/en/', viewport: { width: 1440, height: 900 } },
   { name: 'landing-mobile', path: '/ru/', viewport: { width: 390, height: 844 } },
+  { name: 'landing-tall-dark', path: '/ru/', viewport: { width: 1440, height: 1600 }, colorScheme: 'dark' },
   { name: 'login-desktop', path: '/app/login', viewport: { width: 1440, height: 900 }, flutter: true },
   { name: 'login-mobile', path: '/app/login', viewport: { width: 390, height: 844 }, flutter: true },
   { name: 'app-desktop', path: '/app/dialogs', viewport: { width: 1440, height: 900 }, flutter: true, signedIn: true },
@@ -30,7 +31,7 @@ const failures = [];
 for (const item of cases) {
   const context = await browser.newContext({
     viewport: item.viewport,
-    colorScheme: item.name.includes('mobile') ? 'dark' : 'light',
+    colorScheme: item.colorScheme ?? (item.name.includes('mobile') ? 'dark' : 'light'),
     deviceScaleFactor: 1,
   });
   if (item.signedIn) {
@@ -53,6 +54,7 @@ for (const item of cases) {
     await page.waitForSelector('flutter-view', { timeout: 30_000 });
     await page.waitForTimeout(4_000);
   } else {
+    await page.waitForSelector('.hero-copy[data-visible]', { timeout: 5_000 });
     await page.waitForTimeout(500);
     await page.screenshot({ path: `${output}/${item.name}-viewport.png` });
     await page.evaluate(async () => {
@@ -76,6 +78,79 @@ for (const item of cases) {
   }));
   if (layout.scrollWidth > layout.width + 1) {
     failures.push(`${item.name}: horizontal overflow ${layout.scrollWidth - layout.width}px`);
+  }
+  if (!item.flutter) {
+    const landing = await page.evaluate(() => {
+      const parseColor = (value) => {
+        const channels = value.match(/[\d.]+/g)?.map(Number) ?? [];
+        return {
+          red: channels[0] ?? 0,
+          green: channels[1] ?? 0,
+          blue: channels[2] ?? 0,
+          alpha: channels[3] ?? 1,
+        };
+      };
+      const composite = (foreground, background) => {
+        const alpha = foreground.alpha + background.alpha * (1 - foreground.alpha);
+        if (alpha === 0) return { red: 0, green: 0, blue: 0, alpha: 0 };
+        return {
+          red: (foreground.red * foreground.alpha + background.red * background.alpha * (1 - foreground.alpha)) / alpha,
+          green: (foreground.green * foreground.alpha + background.green * background.alpha * (1 - foreground.alpha)) / alpha,
+          blue: (foreground.blue * foreground.alpha + background.blue * background.alpha * (1 - foreground.alpha)) / alpha,
+          alpha,
+        };
+      };
+      const backgroundFor = (element) => {
+        const layers = [];
+        for (let node = element; node; node = node.parentElement) {
+          layers.push(parseColor(getComputedStyle(node).backgroundColor));
+        }
+        return layers.reverse().reduce(
+          (background, foreground) => composite(foreground, background),
+          { red: 255, green: 255, blue: 255, alpha: 1 },
+        );
+      };
+      const luminance = (color) => {
+        const linear = [color.red, color.green, color.blue].map((channel) => {
+          const value = channel / 255;
+          return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+        });
+        return linear[0] * 0.2126 + linear[1] * 0.7152 + linear[2] * 0.0722;
+      };
+      const contrast = (foreground, background) => {
+        const lighter = Math.max(luminance(foreground), luminance(background));
+        const darker = Math.min(luminance(foreground), luminance(background));
+        return (lighter + 0.05) / (darker + 0.05);
+      };
+
+      const select = document.querySelector('[data-locale-select]');
+      const option = select?.querySelector('option');
+      const hero = document.querySelector('.hero');
+      const product = document.querySelector('.hero-product');
+      const heroBox = hero?.getBoundingClientRect();
+      const productBox = product?.getBoundingClientRect();
+      return {
+        selectContrast: select
+          ? contrast(parseColor(getComputedStyle(select).color), backgroundFor(select))
+          : 0,
+        optionContrast: option
+          ? contrast(
+              parseColor(getComputedStyle(option).color),
+              parseColor(getComputedStyle(option).backgroundColor),
+            )
+          : 0,
+        heroBottomGap: heroBox && productBox ? heroBox.bottom - productBox.bottom : Number.POSITIVE_INFINITY,
+      };
+    });
+    if (landing.selectContrast < 4.5) {
+      failures.push(`${item.name}: language label contrast ${landing.selectContrast.toFixed(2)}:1`);
+    }
+    if (landing.optionContrast < 4.5) {
+      failures.push(`${item.name}: language option contrast ${landing.optionContrast.toFixed(2)}:1`);
+    }
+    if (landing.heroBottomGap > 80) {
+      failures.push(`${item.name}: hero bottom gap ${Math.round(landing.heroBottomGap)}px`);
+    }
   }
   await page.screenshot({ path: `${output}/${item.name}.png`, fullPage: !item.flutter });
   console.log(`${item.name}: ${layout.width}x${layout.height}, scroll ${layout.scrollWidth}x${layout.scrollHeight}`);

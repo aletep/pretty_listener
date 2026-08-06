@@ -458,7 +458,7 @@ Landing должен за 5-10 секунд ответить на вопросы
 3. Где работает: browser, mobile и desktop под одной учетной записью.
 4. Сколько стоит: базовый cloud product бесплатен на условиях текущего free entitlement.
 5. Что происходит с данными: processing выполняется backend, raw audio временное, voiceprints требуют отдельного consent.
-6. Что нажать: попробовать бесплатно через Google или Yandex.
+6. Что нажать: использовать бесплатно через Google или Yandex.
 
 Primary conversion: клик «Try for free» -> успешная авторизация -> первый dialog.
 
@@ -488,7 +488,7 @@ Tone:
 - value line EN: «Turn conversations into clear transcripts and useful summaries.»;
 - supporting copy RU: «Записывайте встречи, находите точные формулировки, различайте собеседников и получайте структурированные итоги на любом устройстве.»;
 - supporting copy EN: «Record meetings, find the exact words, organize speakers, and get a structured summary on any device.»;
-- primary CTA RU/EN: «Попробовать бесплатно» / «Try for free»;
+- primary CTA RU/EN: «Использовать бесплатно» / «Try for free»;
 - CTA reassurance RU/EN: «Без оплаты и банковской карты» / «No payment or card required»;
 - secondary CTA: «Посмотреть, как это работает» / «See how it works»;
 - optional download CTA показывается только при опубликованном signed release;
