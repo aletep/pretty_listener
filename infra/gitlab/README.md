@@ -37,6 +37,11 @@ publishes ports `11080` and `10022` only on the workstation's `192.168.0.237` LA
 address. Never forward those ports from the router to the public internet. Reserve
 `192.168.0.237` for this workstation in DHCP.
 
+The installer also adds the home LAN and local `nip.io` hostnames to the GNOME
+desktop proxy bypass. Without that exception, system-proxy applications such as
+Chrome can send the private address through Hiddify and receive an HTTP 502 even
+while GitLab itself is healthy.
+
 Operational commands:
 
 ```bash
