@@ -26,6 +26,7 @@ runtime checks. The deployed frontend is available at:
 | Dart formatting | PASS | 41 files, no pending formatting changes |
 | Dart static analysis | PASS | No issues found |
 | Flutter unit/widget tests | PASS | 11/11 |
+| Brand asset consistency | PASS | Web, PWA, Android, iOS, and desktop variants regenerated from the updated master |
 | Astro diagnostics | PASS | 22 files, 0 errors, 0 warnings, 0 hints |
 | Astro static build | PASS | 29 localized/legal pages |
 | npm dependency audit | PASS | 0 known vulnerabilities |
@@ -55,9 +56,9 @@ the PulseAudio backend from each distributable package.
 
 | Artifact | Size | SHA-256 | Download |
 | --- | ---: | --- | --- |
-| Android universal APK 1.0.0 | 57,665,276 bytes | `b9d379994d9a0d5f29b713d3e0daf53ee944625e7d12ab336f39084c6cb2228a` | [APK](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/PrettyListener-1.0.0-android-universal.apk) |
-| Linux DEB 0.1.0 amd64 | 242,273,298 bytes | `1a403f04142a8a02bf7177ab19df251e74bdc543198bfd05082b4083fdd0c0b3` | [DEB](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/pretty-listener_0.1.0_amd64.deb) |
-| Linux AppImage 0.1.0 x86_64 | 331,860,472 bytes | `4b12d7ce5c5c4f4793f9874d68d5638898b08c9aa1c169c3444a33abb33691a8` | [AppImage](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/PrettyListener-0.1.0-x86_64.AppImage) |
+| Android universal APK 1.0.0 | 57,672,860 bytes | `cb5588c4c51ce801edaf5efa3a4b207d0abcce5cd725c74fb2b6c634671e7ac0` | [APK](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/PrettyListener-1.0.0-android-universal.apk) |
+| Linux DEB 0.1.0 amd64 | 238,840,292 bytes | `67ad907a5eb6a8dd97a2fa631867a0c21cfe7408938c24537841c8c41be86895` | [DEB](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/pretty-listener_0.1.0_amd64.deb) |
+| Linux AppImage 0.1.0 x86_64 | 328,305,144 bytes | `3b01a30a0a52005a72f84682770fdcc789d0fcf729d93ca7e9c6c9acac2c98b7` | [AppImage](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/PrettyListener-0.1.0-x86_64.AppImage) |
 
 Published checksums: [SHA256SUMS](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/SHA256SUMS).
 
@@ -98,6 +99,18 @@ and requests only the expected Internet and microphone permissions.
 12. The hero inherited the full viewport height on tall displays, leaving a
     large empty area below the product preview. Its height now follows content,
     with an automated maximum-gap regression check.
+13. The red lower-right chat-bubble tail was too subtle at launcher and favicon
+    sizes. It is now larger while the arrows and remaining logo geometry stay
+    unchanged, and every platform icon variant was regenerated.
+14. The Linux release container assumed a standalone desktop repository and a
+    relocatable virtual-environment launcher. It now mounts the monorepo root,
+    forwards local proxy settings, recreates incompatible environments, and
+    invokes PyInstaller through Python.
+15. Fresh Ubuntu release images lacked the GPG agent needed to add the Python
+    repository. The builder now installs it explicitly.
+16. Qt 6.11 AppImage packaging required Wayland and GTK runtime libraries that
+    were absent from the builder. They are now bundled, and the resulting
+    AppImage passes its packaged self-test.
 
 ## Screenshots
 
