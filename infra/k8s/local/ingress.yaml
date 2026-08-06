@@ -58,6 +58,27 @@ spec:
 apiVersion: networking.k8s.io/v1
 kind: Ingress
 metadata:
+  name: pretty-listener-frontend-health
+  namespace: pretty-listener-app
+  annotations:
+    traefik.ingress.kubernetes.io/router.priority: "1000"
+spec:
+  ingressClassName: traefik
+  rules:
+    - host: pretty-listener.192.168.0.237.nip.io
+      http:
+        paths:
+          - path: /healthz
+            pathType: Exact
+            backend:
+              service:
+                name: pretty-listener-frontend
+                port:
+                  name: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
   name: pretty-listener-frontend
   namespace: pretty-listener-app
 spec:

@@ -1,0 +1,130 @@
+# Frontend Release QA Report
+
+Date: 2026-08-06
+
+## Verdict
+
+The Flutter web/mobile client, Astro landing, Android release APK, Linux desktop
+packages, and LAN k3s deployment passed the available automated and packaged
+runtime checks. The deployed frontend is available at:
+
+- `http://pretty-listener.192.168.0.237.nip.io:8080/`
+
+## Test environment
+
+- Ubuntu 22.04 x86_64
+- Flutter 3.44.8 / Dart 3.12.2
+- Node.js 24.19.0
+- Google Chrome 149.0.7827.155
+- k3s v1.36.1+k3s1, rootless
+- Android compile/target SDK 36, minimum SDK 24
+
+## Results
+
+| Area | Result | Coverage |
+| --- | --- | --- |
+| Dart formatting | PASS | 41 files, no pending formatting changes |
+| Dart static analysis | PASS | No issues found |
+| Flutter unit/widget tests | PASS | 11/11 |
+| Astro diagnostics | PASS | 22 files, 0 errors, 0 warnings, 0 hints |
+| Astro static build | PASS | 29 localized/legal pages |
+| npm dependency audit | PASS | 0 known vulnerabilities |
+| Demo functional browser suite | PASS | 6/6 workflows |
+| Responsive visual suite | PASS | 9/9 desktop/mobile cases, no browser errors or horizontal overflow |
+| Deployed public visual suite | PASS | Landing and login at desktop/mobile sizes |
+| Production OIDC and API smoke | PASS | PKCE login, user info, dialog create/search/delete, temporary-user cleanup |
+| Desktop Python suite | PASS | 243 tests, 1 deprecation warning |
+| Frozen desktop payload | PASS | 10/10 required runtime checks |
+| Linux DEB self-test | PASS | 10/10 required runtime checks |
+| Linux AppImage self-test | PASS | 10/10 required runtime checks |
+| APK verification | PASS | RSA-4096 signer, APK Signature Scheme v2, zipalign |
+| LAN HTTP acceptance | PASS | All 7 locales, Flutter deep links, API, OIDC, security headers, byte ranges |
+| k3s rollout | PASS | 2/2 frontend replicas ready; API, Keycloak, MinIO healthy |
+
+The functional browser suite covers theme/language detection and persistence,
+the auth guard, dialog create/rename/search/delete, microphone
+start/pause/resume/stop, import UI, settings, and clean deep links. The
+production auth smoke creates a temporary Keycloak user, exercises the real
+backend, deletes the created dialog, and removes the temporary user.
+
+Desktop packaged self-tests load Qt 6.11.1, SQLite, process spawning, Silero
+ONNX, CTranslate2, llama.cpp, the model-download runtime, FFmpeg, ffprobe, and
+the PulseAudio backend from each distributable package.
+
+## Release artifacts
+
+| Artifact | Size | SHA-256 | Download |
+| --- | ---: | --- | --- |
+| Android universal APK 1.0.0 | 57,665,276 bytes | `b9d379994d9a0d5f29b713d3e0daf53ee944625e7d12ab336f39084c6cb2228a` | [APK](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/PrettyListener-1.0.0-android-universal.apk) |
+| Linux DEB 0.1.0 amd64 | 242,273,298 bytes | `1a403f04142a8a02bf7177ab19df251e74bdc543198bfd05082b4083fdd0c0b3` | [DEB](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/pretty-listener_0.1.0_amd64.deb) |
+| Linux AppImage 0.1.0 x86_64 | 331,860,472 bytes | `4b12d7ce5c5c4f4793f9874d68d5638898b08c9aa1c169c3444a33abb33691a8` | [AppImage](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/PrettyListener-0.1.0-x86_64.AppImage) |
+
+Published checksums: [SHA256SUMS](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/SHA256SUMS).
+
+The APK package is `com.prettylistener.pretty_listener`, version code 1,
+version name 1.0.0. It contains arm64-v8a, armeabi-v7a, and x86_64 native code
+and requests only the expected Internet and microphone permissions.
+
+## Bugs found and fixed
+
+1. Chromium blocked the original rootless ingress port `10080`; the Traefik
+   service is now exposed directly on browser-safe LAN port `8080`.
+2. Web OIDC completed the authorization-code redirect but could not persist a
+   credential on LAN HTTP because WebCrypto requires a secure context. HTTPS
+   still uses secure storage; explicitly enabled LAN HTTP now uses tab-scoped
+   `sessionStorage`.
+3. A paused recording could leave a partial audio chunk unsent. Pause now
+   flushes the current chunk before stopping capture.
+4. The frozen desktop package omitted the `backports.tarfile` runtime module.
+   The PyInstaller specification now bundles the required backports modules.
+5. linuxdeploy could not resolve Pillow's hashed private libraries and tried to
+   strip the AppImage launcher as an ELF binary. Its library path and executable
+   discovery are now configured correctly.
+6. Non-root nginx could not create temporary files with a read-only root
+   filesystem. A size-limited `/tmp` emptyDir preserves the hardened container
+   policy while allowing nginx to run.
+7. API `/health` routing intercepted frontend `/healthz`. A dedicated,
+   high-priority exact health ingress removes the ambiguity.
+8. Location-level cache headers suppressed inherited security headers. Cache
+   behavior now uses `expires`, preserving all security headers.
+9. Rootless Buildah rejected the unqualified nginx base image. The Dockerfile
+   now uses a fully qualified, digest-pinned image and validates nginx config at
+   build time.
+10. The deployment health request could race ingress endpoint replacement. It
+    now uses a bounded retry after a successful Kubernetes rollout.
+
+## Screenshots
+
+Deployed production views:
+
+- [Landing desktop](screenshots/deployed/landing-desktop-viewport.png)
+- [Landing mobile](screenshots/deployed/landing-mobile-viewport.png)
+- [Login desktop](screenshots/deployed/login-desktop.png)
+- [Login mobile](screenshots/deployed/login-mobile.png)
+- [Authenticated backend dialog](screenshots/deployed/authenticated-dialogs-desktop.png)
+
+Functional and responsive views:
+
+- [Dialogs desktop](screenshots/app-desktop.png)
+- [Dialogs mobile](screenshots/app-mobile.png)
+- [Dialog detail](screenshots/detail-desktop.png)
+- [Active mobile recording](screenshots/record-mobile-active.png)
+- [Import](screenshots/import-desktop-functional.png)
+- [Settings mobile](screenshots/settings-mobile.png)
+
+## Remaining external checks
+
+- No Android device or emulator was connected, so installation and microphone
+  capture on physical Android hardware were not exercised. APK structure,
+  metadata, signing, alignment, and native ABIs were verified.
+- Google and Yandex buttons use Keycloak identity-provider hints, but live login
+  requires OAuth client IDs/secrets that are not present in the repository.
+  Generic Keycloak OIDC and the same PKCE callback/token path passed end to end.
+- The operating-system file chooser cannot be driven in headless Chrome. The
+  import contract and audio metadata/parser tests passed, but a native chooser
+  interaction remains manual.
+- Windows and macOS packages require native signed runners. This Linux host
+  produced and verified the DEB and AppImage advertised by the landing.
+- LAN binding and `nip.io` resolution were verified through `192.168.0.237:8080`
+  on the host. Reachability from a second physical device and router firewall
+  behavior remain environment-specific.

@@ -39,9 +39,9 @@ void main() {
 
   test('release endpoints require an explicit override for private HTTP', () {
     final local = config(
-      api: 'http://pretty-listener.192.168.0.237.nip.io:10080',
+      api: 'http://pretty-listener.192.168.0.237.nip.io:8080',
       issuer:
-          'http://auth.pretty-listener.192.168.0.237.nip.io:10080/realms/pretty-listener',
+          'http://auth.pretty-listener.192.168.0.237.nip.io:8080/realms/pretty-listener',
     );
     expect(
       () => local.validateForProduction(releaseMode: true),
@@ -51,9 +51,9 @@ void main() {
 
   test('explicit private-LAN HTTP is accepted for local releases', () {
     final local = config(
-      api: 'http://pretty-listener.192.168.0.237.nip.io:10080',
+      api: 'http://pretty-listener.192.168.0.237.nip.io:8080',
       issuer:
-          'http://auth.pretty-listener.192.168.0.237.nip.io:10080/realms/pretty-listener',
+          'http://auth.pretty-listener.192.168.0.237.nip.io:8080/realms/pretty-listener',
       allowInsecureLocalHttp: true,
     );
     expect(

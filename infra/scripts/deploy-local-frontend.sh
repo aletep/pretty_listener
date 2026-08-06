@@ -33,7 +33,18 @@ fi
 "${K3S}" kubectl -n pretty-listener-app rollout status \
   deployment/pretty-listener-frontend --timeout=5m
 
-url=http://pretty-listener.192.168.0.237.nip.io:10080/healthz
-NO_PROXY=192.168.0.237,.nip.io no_proxy=192.168.0.237,.nip.io \
-  wget --quiet --output-document=- "${url}"
-echo "Frontend deployed: http://pretty-listener.192.168.0.237.nip.io:10080/"
+url=http://pretty-listener.192.168.0.237.nip.io:8080/healthz
+healthy=false
+for _ in $(seq 1 30); do
+  if NO_PROXY=192.168.0.237,.nip.io no_proxy=192.168.0.237,.nip.io \
+    wget --quiet --output-document=- "${url}"; then
+    healthy=true
+    break
+  fi
+  sleep 2
+done
+if [[ ${healthy} != true ]]; then
+  echo "Frontend health check failed: ${url}" >&2
+  exit 1
+fi
+echo "Frontend deployed: http://pretty-listener.192.168.0.237.nip.io:8080/"

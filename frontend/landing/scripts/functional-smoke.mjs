@@ -147,6 +147,10 @@ await run('dialog create rename search and delete', { signedIn: true }, async (p
   await page.getByRole('menuitem', { name: 'Rename' }).click();
   await page.getByLabel('Dialog title').fill('QA renamed dialog');
   await page.getByRole('button', { name: 'Save' }).click();
+  await page.waitForFunction(
+    (title) => Object.values(localStorage).some((value) => value?.includes(title)),
+    'QA renamed dialog',
+  );
   await page.goto(`${baseUrl}/app/dialogs`);
   await page.waitForTimeout(2_000);
   await reactivateSemantics(page);

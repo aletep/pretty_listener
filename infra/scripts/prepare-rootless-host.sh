@@ -33,7 +33,7 @@ systemctl --user daemon-reexec
 
 sudo loginctl enable-linger "${USER}"
 if command -v ufw >/dev/null; then
-  sudo ufw allow from 192.168.0.0/24 to any port 10080 proto tcp
+  sudo ufw allow from 192.168.0.0/24 to any port 8080 proto tcp
 fi
 
 echo "Rootless K3s host prerequisites are installed."

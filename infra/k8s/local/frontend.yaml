@@ -53,6 +53,13 @@ spec:
             runAsNonRoot: true
             runAsUser: 101
             runAsGroup: 101
+          volumeMounts:
+            - name: nginx-temp
+              mountPath: /tmp
+      volumes:
+        - name: nginx-temp
+          emptyDir:
+            sizeLimit: 32Mi
 ---
 apiVersion: v1
 kind: Service

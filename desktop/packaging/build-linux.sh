@@ -87,10 +87,8 @@ install -m 0644 packaging/linux/pretty-listener.desktop "$APPDIR/usr/share/appli
 install -m 0644 "$ICONS_DIR/pretty-listener-256.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/pretty-listener.png"
 export APPIMAGE_EXTRACT_AND_RUN=1
 export OUTPUT="$RELEASE_DIR/PrettyListener-${VERSION}-x86_64.AppImage"
-"$LINUXDEPLOY" --appdir "$APPDIR" \
-    --executable "$APPDIR/usr/lib/pretty-listener/pretty-listener" \
-    --executable "$APPDIR/usr/bin/pactl" \
-    --executable "$APPDIR/usr/bin/parec" \
+APPIMAGE_LIBRARY_PATH="$APPDIR/usr/lib/pretty-listener/_internal/pillow.libs:$APPDIR/usr/lib/pretty-listener/_internal${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+env LD_LIBRARY_PATH="$APPIMAGE_LIBRARY_PATH" "$LINUXDEPLOY" --appdir "$APPDIR" \
     --desktop-file "$APPDIR/usr/share/applications/pretty-listener.desktop" \
     --icon-file "$APPDIR/usr/share/icons/hicolor/256x256/apps/pretty-listener.png" \
     --output appimage

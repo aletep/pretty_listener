@@ -61,11 +61,11 @@
       "directAccessGrantsEnabled": false,
       "redirectUris": [
         "http://localhost:3000/*",
-        "http://pretty-listener.192.168.0.237.nip.io:10080/*"
+        "http://pretty-listener.192.168.0.237.nip.io:8080/*"
       ],
       "webOrigins": [
         "http://localhost:3000",
-        "http://pretty-listener.192.168.0.237.nip.io:10080"
+        "http://pretty-listener.192.168.0.237.nip.io:8080"
       ],
       "attributes": {"pkce.code.challenge.method": "S256"},
       "protocolMappers": [

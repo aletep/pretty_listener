@@ -7,6 +7,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 
 import '../core/app_config.dart';
 import '../models/models.dart';
+import 'credential_store.dart';
 import 'oidc_flow.dart';
 
 enum AuthStatus { checking, signedOut, signingIn, signedIn, failed }
@@ -16,7 +17,9 @@ class AuthController extends ChangeNotifier {
     this._config,
     this._preferences, {
     FlutterSecureStorage? secureStorage,
-  }) : _secureStorage = secureStorage ?? const FlutterSecureStorage();
+  }) : _credentialStore = createCredentialStore(
+         secureStorage ?? const FlutterSecureStorage(),
+       );
 
   static const _credentialKey = 'pl_oidc_credential';
   static const _demoSignedInKey = 'pl_demo_signed_in';
@@ -24,7 +27,7 @@ class AuthController extends ChangeNotifier {
 
   final AppConfig _config;
   final SharedPreferences _preferences;
-  final FlutterSecureStorage _secureStorage;
+  final CredentialStore _credentialStore;
 
   AuthStatus _status = AuthStatus.checking;
   AppUser? _user;
@@ -64,7 +67,7 @@ class AuthController extends ChangeNotifier {
         return;
       }
 
-      final saved = await _secureStorage.read(key: _credentialKey);
+      final saved = await _credentialStore.read(_credentialKey);
       if (saved != null) {
         _credential = Credential.fromJson(
           Map<String, dynamic>.from(jsonDecode(saved) as Map),
@@ -124,7 +127,7 @@ class AuthController extends ChangeNotifier {
     _user = null;
     _error = null;
     await _preferences.remove(_demoSignedInKey);
-    await _secureStorage.delete(key: _credentialKey);
+    await _credentialStore.delete(_credentialKey);
     _status = AuthStatus.signedOut;
     notifyListeners();
     if (credential != null) {
@@ -141,9 +144,9 @@ class AuthController extends ChangeNotifier {
     final credential = _credential;
     if (credential == null) return null;
     final response = await credential.getTokenResponse();
-    await _secureStorage.write(
-      key: _credentialKey,
-      value: jsonEncode(credential.toJson()),
+    await _credentialStore.write(
+      _credentialKey,
+      jsonEncode(credential.toJson()),
     );
     return response.accessToken;
   }
@@ -157,9 +160,9 @@ class AuthController extends ChangeNotifier {
   Future<void> _acceptCredential(Credential credential, String provider) async {
     _credential = credential;
     await _loadUser(credential, provider: provider);
-    await _secureStorage.write(
-      key: _credentialKey,
-      value: jsonEncode(credential.toJson()),
+    await _credentialStore.write(
+      _credentialKey,
+      jsonEncode(credential.toJson()),
     );
     _status = AuthStatus.signedIn;
   }

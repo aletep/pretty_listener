@@ -44,19 +44,20 @@ backend as an unprivileged user, imports it into K3s containerd, runs migrations
 and waits for every service rollout. The cluster is a lingering systemd user service
 and starts automatically after reboot; no root-owned Docker daemon is required.
 
-Rootless K3s maps Traefik's port 80 to host port `10080`. Endpoints are:
+The local overlay exposes Traefik's HTTP service directly on host port `8080`.
+Endpoints are:
 
-- API: <http://pretty-listener.192.168.0.237.nip.io:10080/docs>
-- Frontend: <http://pretty-listener.192.168.0.237.nip.io:10080/>
-- Admin ingress: <http://admin.pretty-listener.192.168.0.237.nip.io:10080/docs>
-- Keycloak: <http://auth.pretty-listener.192.168.0.237.nip.io:10080>
-- Object API: <http://objects.pretty-listener.192.168.0.237.nip.io:10080>
-- MinIO console: <http://minio.pretty-listener.192.168.0.237.nip.io:10080>
+- API: <http://pretty-listener.192.168.0.237.nip.io:8080/docs>
+- Frontend: <http://pretty-listener.192.168.0.237.nip.io:8080/>
+- Admin ingress: <http://admin.pretty-listener.192.168.0.237.nip.io:8080/docs>
+- Keycloak: <http://auth.pretty-listener.192.168.0.237.nip.io:8080>
+- Object API: <http://objects.pretty-listener.192.168.0.237.nip.io:8080>
+- MinIO console: <http://minio.pretty-listener.192.168.0.237.nip.io:8080>
 
 Other devices on `192.168.0.0/24` can use the same URLs when Wi-Fi client isolation
 is disabled. If the router blocks wildcard DNS/rebinding responses, add these names
 to its local DNS or the client hosts file, all pointing to `192.168.0.237`. The host
-preparation script limits UFW port `10080` to that subnet. This HTTP overlay is for
+preparation script limits UFW port `8080` to that subnet. This HTTP overlay is for
 the trusted home LAN only; do not forward it from the router to the public internet.
 Reserve `192.168.0.237` for this workstation in the router's DHCP settings before
 using the cluster as a stable LAN endpoint.

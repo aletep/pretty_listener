@@ -11,6 +11,7 @@
     "mount:app": "node scripts/mount-app.mjs",
     "preview:site": "node scripts/preview-site.mjs",
     "test:functional": "node scripts/functional-smoke.mjs",
+    "test:production-auth": "node scripts/production-auth-smoke.mjs",
     "test:visual": "node scripts/visual-smoke.mjs"
   },
   "dependencies": {

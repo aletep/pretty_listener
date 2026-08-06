@@ -8,9 +8,9 @@ import urllib.request
 
 opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 checks = {
-    "api": "http://pretty-listener.192.168.0.237.nip.io:10080/health/ready",
-    "keycloak": "http://auth.pretty-listener.192.168.0.237.nip.io:10080/realms/pretty-listener/.well-known/openid-configuration",
-    "minio": "http://objects.pretty-listener.192.168.0.237.nip.io:10080/minio/health/ready",
+    "api": "http://pretty-listener.192.168.0.237.nip.io:8080/health/ready",
+    "keycloak": "http://auth.pretty-listener.192.168.0.237.nip.io:8080/realms/pretty-listener/.well-known/openid-configuration",
+    "minio": "http://objects.pretty-listener.192.168.0.237.nip.io:8080/minio/health/ready",
 }
 for name, url in checks.items():
     with opener.open(url, timeout=10) as response:
@@ -22,5 +22,5 @@ for name, url in checks.items():
 address = socket.gethostbyname("pretty-listener.192.168.0.237.nip.io")
 if address != "192.168.0.237":
     raise SystemExit(f"unexpected nip.io address: {address}")
-print(json.dumps({"lan_address": address, "ingress_port": 10080}))
+print(json.dumps({"lan_address": address, "ingress_port": 8080}))
 PY
