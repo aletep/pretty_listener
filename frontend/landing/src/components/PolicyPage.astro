@@ -1,0 +1,61 @@
+---
+import { ArrowLeft, CalendarDays, ShieldCheck } from 'lucide-astro';
+import Header from '@/components/Header.astro';
+import Footer from '@/components/Footer.astro';
+import SiteLayout from '@/layouts/SiteLayout.astro';
+import { content, type Locale } from '@/i18n/content';
+import { policies, type PolicyKind } from '@/i18n/policies';
+
+interface Props { locale: Locale; kind: PolicyKind }
+const { locale, kind } = Astro.props;
+const copy = content[locale];
+const bundle = policies[locale];
+const policy = bundle[kind];
+---
+
+<SiteLayout locale={locale} title={`${policy.title} - Pretty Listener`} description={policy.intro} path={`${kind}/`}>
+  <Header locale={locale} copy={copy} />
+  <main class="policy-page">
+    <div class="policy-inner">
+      <a class="policy-back" href={`/${locale}/`}><ArrowLeft size={17} /> {bundle.back}</a>
+      <header class="policy-header">
+        <ShieldCheck size={32} aria-hidden="true" />
+        <h1>{policy.title}</h1>
+        <p>{policy.intro}</p>
+        <span><CalendarDays size={15} /> {bundle.updated}</span>
+      </header>
+      <aside class="policy-notice">{bundle.notice}</aside>
+      <div class="policy-sections">
+        {policy.sections.map((section, index) => (
+          <section>
+            <span>0{index + 1}</span>
+            <div><h2>{section.title}</h2><p>{section.text}</p></div>
+          </section>
+        ))}
+      </div>
+    </div>
+  </main>
+  <Footer locale={locale} copy={copy} />
+</SiteLayout>
+
+<style>
+  .policy-page { padding: 70px 0 110px; }
+  .policy-inner { width: min(calc(100% - 40px), 880px); margin: 0 auto; }
+  .policy-back { display: inline-flex; align-items: center; gap: 8px; color: var(--text-muted); font-size: 14px; }
+  .policy-header { padding: 58px 0 45px; border-bottom: 1px solid var(--border); }
+  .policy-header > svg { margin-bottom: 22px; color: var(--blue); }
+  .policy-header h1 { max-width: 760px; font-size: 52px; }
+  .policy-header p { max-width: 700px; color: var(--text-muted); font-size: 19px; }
+  .policy-header span { display: inline-flex; align-items: center; gap: 7px; color: var(--text-muted); font-size: 12px; }
+  .policy-notice { margin: 34px 0 10px; padding: 16px 18px; border-left: 3px solid var(--amber); background: var(--surface); color: var(--text-muted); font-size: 13px; }
+  .policy-sections section { display: grid; grid-template-columns: 52px 1fr; gap: 24px; padding: 36px 0; border-bottom: 1px solid var(--border); }
+  .policy-sections section > span { display: grid; width: 42px; height: 42px; place-items: center; border-radius: 7px; background: var(--blue-soft); color: var(--blue); font-size: 11px; font-weight: 800; }
+  .policy-sections h2 { margin-bottom: 10px; font-size: 24px; }
+  .policy-sections p { margin: 0; color: var(--text-muted); }
+  @media (max-width: 600px) {
+    .policy-page { padding-top: 42px; }
+    .policy-header { padding-top: 42px; }
+    .policy-header h1 { font-size: 38px; }
+    .policy-sections section { grid-template-columns: 42px 1fr; gap: 14px; }
+  }
+</style>

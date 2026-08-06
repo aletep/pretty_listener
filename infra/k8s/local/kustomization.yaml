@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
   - ../dev
   - ingress.yaml
+  - frontend.yaml
   - dependency-network-policy.yaml
 patches:
   - path: backend-config-patch.yaml
@@ -10,4 +11,7 @@ patches:
 images:
   - name: ghcr.io/example/pretty-listener-backend
     newName: pretty-listener-backend
+    newTag: local
+  - name: docker.io/library/pretty-listener-frontend
+    newName: pretty-listener-frontend
     newTag: local

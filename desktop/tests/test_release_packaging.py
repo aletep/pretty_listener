@@ -230,9 +230,11 @@ class ReleasePackagingTest(unittest.TestCase):
                 source_archive,
                 "https://example.test/source.tar.xz",
                 "--disable-gpl",
+                "LGPL-3.0-or-later",
             )
             verified = release_tools.verify_ffmpeg_bundle(
                 "linux-x64", manifest_path, binary_dir
             )
 
         self.assertEqual("1.0", verified["version"])
+        self.assertEqual("LGPL-3.0-or-later", verified["license"])

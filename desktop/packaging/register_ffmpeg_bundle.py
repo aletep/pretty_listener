@@ -17,6 +17,7 @@ def register_bundle(
     source_archive: Path,
     source_archive_url: str,
     build_configuration: str,
+    license_expression: str,
 ) -> None:
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     files = {
@@ -38,7 +39,7 @@ def register_bundle(
         "binary_archive_sha256": sha256(binary_archive),
         "source_archive_url": source_archive_url,
         "source_archive_sha256": sha256(source_archive),
-        "license": "LGPL-2.1-or-later",
+        "license": license_expression,
         "build_configuration": build_configuration,
         "files": files,
     }
@@ -64,6 +65,12 @@ def main() -> int:
     parser.add_argument("--source-archive", type=Path, required=True)
     parser.add_argument("--source-archive-url", required=True)
     parser.add_argument("--build-configuration", required=True)
+    parser.add_argument(
+        "--license",
+        dest="license_expression",
+        choices=("LGPL-2.1-or-later", "LGPL-3.0-or-later"),
+        default="LGPL-2.1-or-later",
+    )
     args = parser.parse_args()
     register_bundle(
         args.manifest,
@@ -75,6 +82,7 @@ def main() -> int:
         args.source_archive,
         args.source_archive_url,
         args.build_configuration,
+        args.license_expression,
     )
     return 0
 

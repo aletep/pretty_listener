@@ -62,6 +62,8 @@ datas = [
     (str(project_root / "THIRD_PARTY_NOTICES.md"), "."),
     (str(ffmpeg_manifest), "licenses"),
     (str(project_root / "packaging" / "licenses" / "LGPL-2.1.txt"), "licenses"),
+    (str(project_root / "packaging" / "licenses" / "LGPL-3.0.txt"), "licenses"),
+    (str(project_root / "packaging" / "licenses" / "GPL-3.0.txt"), "licenses"),
 ]
 binaries = []
 hiddenimports = []

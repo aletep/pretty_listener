@@ -1,0 +1,66 @@
+---
+import '@/styles/global.css';
+import { locales, type Locale } from '@/i18n/content';
+
+interface Props {
+  locale: Locale;
+  title: string;
+  description: string;
+  path?: string;
+  noindex?: boolean;
+}
+
+const { locale, title, description, path = '', noindex = false } = Astro.props;
+const site = Astro.site ?? new URL('http://localhost:4321');
+const localizedPath = `/${locale}/${path}`.replace(/\/+/g, '/');
+const canonical = new URL(localizedPath, site);
+const socialImage = new URL('/assets/pretty-listener-1024.png', site);
+---
+
+<!doctype html>
+<html lang={locale} data-theme="system">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="description" content={description} />
+    <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#090909" media="(prefers-color-scheme: dark)" />
+    <meta name="color-scheme" content="light dark" />
+    {noindex && <meta name="robots" content="noindex,nofollow" />}
+    <link rel="canonical" href={canonical} />
+    {locales.map((lang) => (
+      <link rel="alternate" hreflang={lang} href={new URL(`/${lang}/${path}`, site)} />
+    ))}
+    <link rel="alternate" hreflang="x-default" href={new URL(`/en/${path}`, site)} />
+    <link rel="icon" href="/favicon.png" type="image/png" />
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Pretty Listener" />
+    <meta property="og:locale" content={locale} />
+    <meta property="og:title" content={title} />
+    <meta property="og:description" content={description} />
+    <meta property="og:url" content={canonical} />
+    <meta property="og:image" content={socialImage} />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content={title} />
+    <meta name="twitter:description" content={description} />
+    <meta name="twitter:image" content={socialImage} />
+    <title>{title}</title>
+    <script is:inline>
+      (() => {
+        document.documentElement.classList.add('js');
+        const saved = localStorage.getItem('pl-theme');
+        const mode = saved === 'light' || saved === 'dark' ? saved : 'system';
+        const resolved = mode === 'system'
+          ? (matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light')
+          : mode;
+        document.documentElement.dataset.theme = resolved;
+        document.documentElement.dataset.themeMode = mode;
+      })();
+    </script>
+  </head>
+  <body>
+    <slot />
+    <script is:inline src="/scripts/site.js" defer></script>
+  </body>
+</html>

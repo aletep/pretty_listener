@@ -1,0 +1,60 @@
+---
+import { ArrowRight, Globe2, Menu, Moon, Sun, X } from 'lucide-astro';
+import { downloadLabels, localeNames, locales, uiLabels, type LandingCopy, type Locale } from '@/i18n/content';
+
+interface Props {
+  locale: Locale;
+  copy: LandingCopy;
+}
+
+const { locale, copy } = Astro.props;
+const ui = uiLabels[locale];
+const downloads = downloadLabels[locale];
+---
+
+<header class="site-header" data-site-header>
+  <div class="header-inner">
+    <a class="brand" href={`/${locale}/`} aria-label="Pretty Listener">
+      <img src="/assets/pretty-listener-64.png" alt="" width="34" height="34" />
+      <span>Pretty Listener</span>
+    </a>
+
+    <nav class="desktop-nav" aria-label={ui.primaryNavigation}>
+      <a href={`/${locale}/#product`}>{copy.nav.product}</a>
+      <a href={`/${locale}/#workflow`}>{copy.nav.workflow}</a>
+      <a href={`/${locale}/#privacy`}>{copy.nav.privacy}</a>
+      <a href={`/${locale}/#downloads`}>{downloads.nav}</a>
+      <a href={`/${locale}/#faq`}>{copy.nav.faq}</a>
+    </nav>
+
+    <div class="header-actions">
+      <label class="locale-control" title={copy.controls.language}>
+        <Globe2 size={17} aria-hidden="true" />
+        <span class="sr-only">{copy.controls.language}</span>
+        <select data-locale-select aria-label={copy.controls.language}>
+          {locales.map((lang) => <option value={lang} selected={lang === locale}>{localeNames[lang]}</option>)}
+        </select>
+      </label>
+      <button class="icon-button theme-toggle" type="button" data-theme-toggle aria-label={copy.controls.theme} title={copy.controls.theme}>
+        <Sun class="theme-icon-light" size={19} aria-hidden="true" />
+        <Moon class="theme-icon-dark" size={19} aria-hidden="true" />
+      </button>
+      <a class="button button-quiet header-sign-in" href={`/app/login?locale=${locale}&source=header`}>
+        <span>{copy.nav.signIn}</span>
+        <ArrowRight size={17} aria-hidden="true" />
+      </a>
+      <button class="icon-button menu-toggle" type="button" data-menu-toggle aria-label={copy.controls.menu} aria-expanded="false">
+        <Menu class="menu-open-icon" size={21} aria-hidden="true" />
+        <X class="menu-close-icon" size={21} aria-hidden="true" />
+      </button>
+    </div>
+  </div>
+  <nav class="mobile-nav" data-mobile-nav aria-label={ui.mobileNavigation}>
+    <a href={`/${locale}/#product`}>{copy.nav.product}</a>
+    <a href={`/${locale}/#workflow`}>{copy.nav.workflow}</a>
+    <a href={`/${locale}/#privacy`}>{copy.nav.privacy}</a>
+    <a href={`/${locale}/#downloads`}>{downloads.nav}</a>
+    <a href={`/${locale}/#faq`}>{copy.nav.faq}</a>
+    <a class="button button-primary" href={`/app/login?locale=${locale}&source=mobile-nav`}>{copy.nav.signIn}</a>
+  </nav>
+</header>

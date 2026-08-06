@@ -16,16 +16,16 @@
       }
     },
     "linux-x64": {
-      "version": "REPLACE_ME",
-      "binary_archive_url": "REPLACE_ME",
-      "binary_archive_sha256": "REPLACE_ME",
-      "source_archive_url": "REPLACE_ME",
-      "source_archive_sha256": "REPLACE_ME",
-      "license": "LGPL-2.1-or-later",
-      "build_configuration": "REPLACE_ME",
+      "version": "N-125972-ge13b2e00e8-20260805",
+      "binary_archive_url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-lgpl.tar.xz",
+      "binary_archive_sha256": "445b29224d16f49fc9444aa138b017ad3fd064d6c6579b4903fd1363b8d17d04",
+      "source_archive_url": "https://github.com/FFmpeg/FFmpeg/archive/e13b2e00e89dc8cdbb05cca7c22ebbbf8d9fd171.tar.gz",
+      "source_archive_sha256": "923ffd9992ca4ef51e6d6c078fbc123fb2bd603e94a3a42ba2c26681f3cc796c",
+      "license": "LGPL-3.0-or-later",
+      "build_configuration": "--prefix=/ffbuild/prefix --pkg-config-flags=--static --pkg-config=pkg-config --cross-prefix=x86_64-ffbuild-linux-gnu- --arch=x86_64 --target-os=linux --enable-version3 --disable-debug --enable-iconv --enable-zlib --enable-libxml2 --enable-libsoxr --enable-openssl --enable-libvmaf --enable-fontconfig --enable-libharfbuzz --enable-libfreetype --enable-libfribidi --enable-vulkan --enable-libvorbis --enable-libxcb --enable-xlib --enable-libpulse --enable-gmp --enable-lzma --enable-liblcevc-dec --enable-opencl --enable-amf --enable-libaom --enable-libaribb24 --disable-avisynth --enable-chromaprint --enable-libdav1d --disable-libdavs2 --disable-libdvdread --disable-libdvdnav --disable-libfdk-aac --enable-ffnvcodec --enable-cuda-llvm --disable-frei0r --enable-libgme --enable-libkvazaar --enable-libaribcaption --enable-libass --enable-libbluray --enable-libjxl --enable-libmp3lame --enable-libopus --enable-libplacebo --enable-librist --enable-libssh --enable-libtheora --enable-libvpx --enable-libwebp --enable-libzmq --enable-lv2 --enable-libvpl --enable-openal --enable-liboapv --enable-libopencore-amrnb --enable-libopencore-amrwb --enable-libopenh264 --enable-libopenjpeg --enable-libopenmpt --enable-librav1e --disable-librubberband --disable-schannel --enable-sdl2 --enable-libsnappy --enable-libsrt --enable-libsvtav1 --enable-libtwolame --enable-libuavs3d --enable-libdrm --enable-vaapi --disable-libvidstab --enable-libvvenc --disable-whisper --disable-libx264 --disable-libx265 --disable-libxavs2 --disable-libxvid --enable-libzimg --enable-libzvbi --extra-cflags=-DLIBTWOLAME_STATIC --extra-cxxflags= --extra-libs='-lgomp -ldl' --extra-ldflags=-pthread --extra-ldexeflags=-pie --cc=x86_64-ffbuild-linux-gnu-gcc --cxx=x86_64-ffbuild-linux-gnu-g++ --ar=x86_64-ffbuild-linux-gnu-gcc-ar --ranlib=x86_64-ffbuild-linux-gnu-gcc-ranlib --nm=x86_64-ffbuild-linux-gnu-gcc-nm --extra-version=20260805",
       "files": {
-        "ffmpeg": "REPLACE_ME",
-        "ffprobe": "REPLACE_ME"
+        "ffmpeg": "e0c7aedaa5f3004382625c6fef7a605a0fbb13fef5b539f9cd8a2b43e60cf9a7",
+        "ffprobe": "26bf7166ddc90fa3a14c1b2c5cb781bf172f165a94887e9b6cee439d00920118"
       }
     },
     "macos-arm64": {

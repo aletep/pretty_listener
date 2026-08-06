@@ -1,0 +1,69 @@
+---
+import { localeNames, locales } from '@/i18n/content';
+import SiteLayout from '@/layouts/SiteLayout.astro';
+---
+
+<SiteLayout
+  locale="en"
+  title="Pretty Listener"
+  description="Choose your language to learn about Pretty Listener."
+  noindex={false}
+>
+  <main class="locale-gateway">
+    <img src="/assets/pretty-listener-256.png" width="112" height="112" alt="Pretty Listener" />
+    <h1>Pretty Listener</h1>
+    <p>Choose your language</p>
+    <nav aria-label="Language">
+      {locales.map((locale) => <a href={`/${locale}/`}>{localeNames[locale]}</a>)}
+    </nav>
+  </main>
+  <script is:inline>
+    (() => {
+      const supported = ['en', 'ru', 'de', 'fr', 'it', 'es', 'pt'];
+      const saved = localStorage.getItem('pl-locale');
+      const browser = navigator.languages?.map((value) => value.split('-')[0]).find((value) => supported.includes(value));
+      const locale = supported.includes(saved) ? saved : (browser || 'en');
+      location.replace(`/${locale}/`);
+    })();
+  </script>
+</SiteLayout>
+
+<style>
+  .locale-gateway {
+    display: grid;
+    min-height: 100svh;
+    place-content: center;
+    padding: 32px;
+    text-align: center;
+  }
+
+  .locale-gateway img {
+    margin: 0 auto 22px;
+    border-radius: 8px;
+  }
+
+  .locale-gateway h1 {
+    margin-bottom: 8px;
+    font-size: 42px;
+  }
+
+  .locale-gateway p {
+    color: var(--text-muted);
+  }
+
+  .locale-gateway nav {
+    display: flex;
+    max-width: 560px;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 8px;
+    margin-top: 14px;
+  }
+
+  .locale-gateway a {
+    padding: 9px 13px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--surface);
+  }
+</style>

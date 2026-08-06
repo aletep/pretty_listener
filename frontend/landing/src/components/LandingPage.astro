@@ -1,0 +1,381 @@
+---
+import {
+  ArrowDown,
+  ArrowRight,
+  Check,
+  CircleStop,
+  Cloud,
+  Download,
+  FileAudio,
+  Laptop,
+  ListChecks,
+  Mic,
+  Monitor,
+  MoreHorizontal,
+  Pause,
+  Play,
+  Search,
+  ShieldCheck,
+  Smartphone,
+  Upload,
+  UsersRound,
+  Wifi,
+} from 'lucide-astro';
+import Header from '@/components/Header.astro';
+import Footer from '@/components/Footer.astro';
+import SiteLayout from '@/layouts/SiteLayout.astro';
+import { downloadLabels, demoLabels, uiLabels, type LandingCopy, type Locale } from '@/i18n/content';
+
+interface Props {
+  locale: Locale;
+  copy: LandingCopy;
+}
+
+const { locale, copy } = Astro.props;
+const demo = demoLabels[locale];
+const ui = uiLabels[locale];
+const downloads = downloadLabels[locale];
+const iconSet = [Search, UsersRound, ListChecks];
+const benefitIcons = [Search, UsersRound, ListChecks, Download];
+const useCaseIcons = [Monitor, Mic, FileAudio];
+const schema = {
+  '@context': 'https://schema.org',
+  '@type': 'SoftwareApplication',
+  name: 'Pretty Listener',
+  applicationCategory: 'ProductivityApplication',
+  operatingSystem: 'Web, Android, iOS, Windows, Linux, macOS',
+  offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
+  description: copy.meta.description,
+};
+---
+
+<SiteLayout locale={locale} title={copy.meta.title} description={copy.meta.description}>
+  <script is:inline type="application/ld+json" set:html={JSON.stringify(schema)} />
+  <a class="skip-link" href="#main">{ui.skip}</a>
+  <Header locale={locale} copy={copy} />
+
+  <main id="main">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy" data-reveal>
+        <div class="hero-brand-mark" aria-hidden="true">
+          <span class="signal signal-blue"></span>
+          <span class="signal signal-white"></span>
+          <span class="signal signal-coral"></span>
+        </div>
+        <h1 id="hero-title">Pretty Listener</h1>
+        <p class="hero-value">{copy.hero.value}</p>
+        <p class="hero-body">{copy.hero.body}</p>
+        <div class="hero-actions">
+          <a class="button button-primary button-large" href={`/app/login?locale=${locale}&source=hero`}>
+            <span>{copy.hero.primary}</span>
+            <ArrowRight size={19} aria-hidden="true" />
+          </a>
+          <a class="button button-secondary button-large" href="#workflow">
+            <Play size={18} aria-hidden="true" />
+            <span>{copy.hero.secondary}</span>
+          </a>
+        </div>
+        <p class="hero-reassurance"><Check size={16} aria-hidden="true" /> {copy.hero.reassurance}</p>
+      </div>
+
+      <div class="hero-product" id="product" data-reveal>
+        <div class="product-window" aria-label={ui.productPreview}>
+          <div class="window-bar">
+            <div class="window-brand">
+              <img src="/assets/pretty-listener-64.png" alt="" width="25" height="25" />
+              <span>Pretty Listener</span>
+            </div>
+            <div class="window-status"><Wifi size={14} /> {demo.synced}</div>
+            <MoreHorizontal size={20} aria-hidden="true" />
+          </div>
+          <div class="window-body">
+            <aside class="preview-sidebar">
+              <div class="sidebar-title">
+                <strong>{demo.dialogs}</strong>
+                <button aria-label={ui.addDialog}>+</button>
+              </div>
+              <div class="dialog-row is-active">
+                <span class="dialog-dot is-live"></span>
+                <div><strong>{copy.proof.dialog}</strong><small>{demo.today} · 18:24</small></div>
+              </div>
+              <div class="dialog-row">
+                <span class="dialog-dot"></span>
+                <div><strong>{demo.interview}</strong><small>42:10</small></div>
+              </div>
+              <div class="dialog-row">
+                <span class="dialog-dot"></span>
+                <div><strong>{demo.weekly}</strong><small>25:02</small></div>
+              </div>
+            </aside>
+            <div class="preview-main">
+              <div class="preview-toolbar">
+                <div class="dialog-heading">
+                  <strong>{copy.proof.dialog}</strong>
+                  <span>{copy.proof.recording}</span>
+                </div>
+                <div class="transport-controls" aria-hidden="true">
+                  <span class="transport transport-pause"><Pause size={15} /></span>
+                  <span class="transport transport-stop"><CircleStop size={15} /></span>
+                </div>
+              </div>
+              <div class="meters" aria-label={ui.audioActivity}>
+                <div class="meter-row"><span>{demo.input}</span><i><b style="width: 72%"></b></i><small>-12 dB</small></div>
+                <div class="meter-row output"><span>{demo.output}</span><i><b style="width: 43%"></b></i><small>-24 dB</small></div>
+              </div>
+              <div class="preview-tabs">
+                <span class="is-active">{demo.transcript}</span><span>{demo.speakers}</span><span>{demo.summary}</span>
+                <div class="preview-search"><Search size={14} /><span>{copy.proof.search}</span><kbd>{copy.proof.match}</kbd></div>
+              </div>
+              <div class="preview-chat">
+                <div class="utterance remote">
+                  <div class="utterance-meta"><strong>{copy.proof.remote}</strong><time>18:39:12</time></div>
+                  <p>{copy.proof.remoteText}</p>
+                </div>
+                <div class="utterance self">
+                  <div class="utterance-meta"><strong>{copy.proof.self}</strong><time>18:39:28</time></div>
+                  <p>{copy.proof.selfText}</p>
+                </div>
+                <div class="processing-line"><Cloud size={15} /><span>{demo.processing}</span><i><b></b></i></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <a class="next-cue" href="#outcomes" aria-label={ui.continue}>
+        <ArrowDown size={20} aria-hidden="true" />
+      </a>
+    </section>
+
+    <section class="outcome-strip" id="outcomes" aria-label={ui.outcomes}>
+      <div class="section-inner outcome-grid">
+        {copy.outcomes.map((item, index) => {
+          const Icon = iconSet[index];
+          return (
+            <article data-reveal>
+              <Icon size={22} aria-hidden="true" />
+              <div><h2>{item.title}</h2><p>{item.text}</p></div>
+            </article>
+          );
+        })}
+      </div>
+    </section>
+
+    <section class="workflow section" id="workflow">
+      <div class="section-inner">
+        <div class="section-heading" data-reveal>
+          <span class="kicker">{copy.workflow.kicker}</span>
+          <h2>{copy.workflow.title}</h2>
+          <p>{copy.workflow.lead}</p>
+        </div>
+        <div class="workflow-steps">
+          {copy.workflow.steps.map((step, index) => (
+            <article data-reveal>
+              <span class="step-number">0{index + 1}</span>
+              <div class="step-icon" aria-hidden="true">
+                {index === 0 ? <Upload size={25} /> : index === 1 ? <Cloud size={25} /> : <ListChecks size={25} />}
+              </div>
+              <h3>{step.title}</h3>
+              <p>{step.text}</p>
+            </article>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="proof section section-contrast">
+      <div class="section-inner proof-layout">
+        <div class="proof-copy" data-reveal>
+          <span class="kicker">{copy.proof.kicker}</span>
+          <h2>{copy.proof.title}</h2>
+          <p>{copy.proof.lead}</p>
+          <ul class="proof-points">
+            <li><Check size={17} /> {demo.liveProgress}</li>
+            <li><Check size={17} /> {demo.orderedConversation}</li>
+            <li><Check size={17} /> {demo.searchAndSummary}</li>
+          </ul>
+        </div>
+        <div class="summary-preview" data-reveal>
+          <div class="summary-topbar">
+            <div><span>{demo.summary}</span><strong>{copy.proof.summaryTitle}</strong></div>
+            <span class="status-ready"><Check size={14} /> {demo.ready}</span>
+          </div>
+          <div class="summary-document">
+            <span class="summary-label">{demo.decision}</span>
+            <p>{copy.proof.summaryText}</p>
+            <span class="summary-label coral">{demo.action}</span>
+            <div class="task-row"><span class="task-check"></span><p>{copy.proof.remoteText}</p></div>
+            <span class="summary-label green">{demo.question}</span>
+            <p>{demo.mobileQuestion}</p>
+          </div>
+          <div class="summary-footer"><span>{demo.version} · {demo.utterances}</span><button><Download size={15} /> {demo.export}</button></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="benefits section">
+      <div class="section-inner">
+        <div class="section-heading" data-reveal>
+          <span class="kicker">{copy.benefits.kicker}</span>
+          <h2>{copy.benefits.title}</h2>
+        </div>
+        <div class="benefit-grid">
+          {copy.benefits.items.map((item, index) => {
+            const Icon = benefitIcons[index];
+            return (
+              <article data-reveal>
+                <Icon size={23} aria-hidden="true" />
+                <h3>{item.title}</h3>
+                <p>{item.text}</p>
+              </article>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+
+    <section class="use-cases section">
+      <div class="section-inner">
+        <div class="section-heading compact" data-reveal><h2>{copy.useCases.title}</h2></div>
+        <div class="case-grid">
+          {copy.useCases.items.map((item, index) => {
+            const Icon = useCaseIcons[index];
+            return (
+              <article data-reveal>
+                <div class="case-icon"><Icon size={25} aria-hidden="true" /></div>
+                <h3>{item.title}</h3>
+                <p>{item.text}</p>
+                <ArrowRight size={18} aria-hidden="true" />
+              </article>
+            );
+          })}
+        </div>
+      </div>
+    </section>
+
+    <section class="platform-band section">
+      <div class="section-inner platform-layout">
+        <div data-reveal>
+          <span class="kicker">{copy.platforms.kicker}</span>
+          <h2>{copy.platforms.title}</h2>
+          <p>{copy.platforms.text}</p>
+        </div>
+        <div class="platform-list" data-reveal>
+          {copy.platforms.labels.map((label, index) => (
+            <span>
+              {index === 0 ? <Monitor size={21} /> : index < 3 ? <Smartphone size={21} /> : <Laptop size={21} />}
+              {label}
+            </span>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="downloads section" id="downloads">
+      <div class="section-inner">
+        <div class="section-heading" data-reveal>
+          <span class="kicker">{downloads.kicker}</span>
+          <h2>{downloads.title}</h2>
+          <p>{downloads.text}</p>
+        </div>
+        <div class="download-grid">
+          <article class="download-item" data-reveal>
+            <div class="download-icon android"><Smartphone size={25} aria-hidden="true" /></div>
+            <div class="download-copy">
+              <div class="download-title"><h3>{downloads.androidTitle}</h3><span><Check size={14} />{downloads.verified}</span></div>
+              <p>{downloads.androidText}</p>
+            </div>
+            <a class="button button-primary" href="/downloads/PrettyListener-1.0.0-android-universal.apk" download>
+              <Download size={18} aria-hidden="true" />{downloads.apk}
+            </a>
+          </article>
+          <article class="download-item" data-reveal>
+            <div class="download-icon linux"><Laptop size={25} aria-hidden="true" /></div>
+            <div class="download-copy">
+              <div class="download-title"><h3>{downloads.linuxTitle}</h3><span><Check size={14} />{downloads.verified}</span></div>
+              <p>{downloads.linuxText}</p>
+            </div>
+            <div class="download-actions">
+              <a class="button button-primary" href="/downloads/pretty-listener_0.1.0_amd64.deb" download>
+                <Download size={18} aria-hidden="true" />{downloads.deb}
+              </a>
+              <a class="button button-secondary" href="/downloads/PrettyListener-0.1.0-x86_64.AppImage" download>
+                <Download size={18} aria-hidden="true" />{downloads.appImage}
+              </a>
+            </div>
+          </article>
+        </div>
+        <div class="download-foot" data-reveal>
+          <a class="text-link" href="/downloads/SHA256SUMS" download>{downloads.checksum}<Download size={16} /></a>
+          <div><strong>{downloads.otherTitle}</strong><span>{downloads.otherText}</span></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="privacy section" id="privacy">
+      <div class="section-inner privacy-layout">
+        <div class="privacy-copy" data-reveal>
+          <span class="kicker">{copy.privacy.kicker}</span>
+          <h2>{copy.privacy.title}</h2>
+          <p>{copy.privacy.text}</p>
+          <a class="text-link" href={`/${locale}/privacy/`}>
+            {copy.privacy.link}<ArrowRight size={17} />
+          </a>
+        </div>
+        <div class="privacy-list">
+          {copy.privacy.items.map((item, index) => (
+            <article data-reveal>
+              <span class:list={["privacy-index", index === 1 && "is-coral", index === 2 && "is-green"]}>0{index + 1}</span>
+              <div><h3>{item.title}</h3><p>{item.text}</p></div>
+            </article>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="free-band section">
+      <div class="section-inner free-layout" data-reveal>
+        <div class="free-icon"><ShieldCheck size={34} aria-hidden="true" /></div>
+        <div>
+          <span class="kicker">{copy.free.kicker}</span>
+          <h2>{copy.free.title}</h2>
+          <p>{copy.free.text}</p>
+          <small>{copy.free.note}</small>
+        </div>
+        <a class="button button-primary" href={`/app/login?locale=${locale}&source=free-band`}>
+          {copy.hero.primary}<ArrowRight size={18} />
+        </a>
+      </div>
+    </section>
+
+    <section class="faq section" id="faq">
+      <div class="section-inner faq-layout">
+        <div class="section-heading sticky-heading" data-reveal>
+          <span class="kicker">{copy.faq.kicker}</span>
+          <h2>{copy.faq.title}</h2>
+        </div>
+        <div class="faq-list">
+          {copy.faq.items.map((item, index) => (
+            <details data-reveal open={index === 0}>
+              <summary><span>{item.question}</span><span class="faq-plus" aria-hidden="true">+</span></summary>
+              <p>{item.answer}</p>
+            </details>
+          ))}
+        </div>
+      </div>
+    </section>
+
+    <section class="final-cta section">
+      <div class="section-inner final-inner" data-reveal>
+        <img src="/assets/pretty-listener-256.png" width="112" height="112" alt="" />
+        <h2>{copy.final.title}</h2>
+        <p>{copy.final.text}</p>
+        <a class="button button-primary button-large" href={`/app/login?locale=${locale}&source=final`}>
+          {copy.final.primary}<ArrowRight size={19} />
+        </a>
+      </div>
+    </section>
+  </main>
+
+  <Footer locale={locale} copy={copy} />
+</SiteLayout>

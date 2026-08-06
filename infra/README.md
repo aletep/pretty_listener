@@ -47,6 +47,7 @@ and starts automatically after reboot; no root-owned Docker daemon is required.
 Rootless K3s maps Traefik's port 80 to host port `10080`. Endpoints are:
 
 - API: <http://pretty-listener.192.168.0.237.nip.io:10080/docs>
+- Frontend: <http://pretty-listener.192.168.0.237.nip.io:10080/>
 - Admin ingress: <http://admin.pretty-listener.192.168.0.237.nip.io:10080/docs>
 - Keycloak: <http://auth.pretty-listener.192.168.0.237.nip.io:10080>
 - Object API: <http://objects.pretty-listener.192.168.0.237.nip.io:10080>
@@ -59,6 +60,12 @@ preparation script limits UFW port `10080` to that subnet. This HTTP overlay is 
 the trusted home LAN only; do not forward it from the router to the public internet.
 Reserve `192.168.0.237` for this workstation in the router's DHCP settings before
 using the cluster as a stable LAN endpoint.
+
+Build the integrated static frontend, then publish or update only its workload:
+
+```bash
+infra/scripts/deploy-local-frontend.sh
+```
 
 ## Local GitLab
 

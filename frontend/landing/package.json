@@ -1,0 +1,28 @@
+{
+  "name": "pretty-listener-landing",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev --host 0.0.0.0",
+    "build": "astro check && astro build",
+    "check": "astro check",
+    "stage:downloads": "node scripts/stage-downloads.mjs",
+    "mount:app": "node scripts/mount-app.mjs",
+    "preview:site": "node scripts/preview-site.mjs",
+    "test:functional": "node scripts/functional-smoke.mjs",
+    "test:visual": "node scripts/visual-smoke.mjs"
+  },
+  "dependencies": {
+    "astro": "7.1.6",
+    "lucide-astro": "0.556.0"
+  },
+  "devDependencies": {
+    "@astrojs/check": "0.9.10",
+    "playwright-core": "^1.62.1",
+    "typescript": "6.0.3"
+  },
+  "engines": {
+    "node": ">=24.0.0"
+  }
+}

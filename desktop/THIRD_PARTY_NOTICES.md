@@ -13,8 +13,9 @@ release provenance. FFmpeg is a separate work and is available from
 
 No GPL-only FFmpeg components may be enabled in Pretty Listener release binaries.
 The packaging scripts reject binaries whose pinned hashes do not match the release
-manifest. The full GNU Lesser General Public License 2.1 text is bundled as
-`licenses/LGPL-2.1.txt`.
+manifest. GNU Lesser General Public License 2.1 and 3.0 texts, together with the
+GNU General Public License 3.0 terms incorporated by LGPL 3.0, are bundled in the
+`licenses` directory. The manifest identifies the terms selected by each binary.
 
 ## Qt, CTranslate2, ONNX Runtime, llama.cpp, and other libraries
 
