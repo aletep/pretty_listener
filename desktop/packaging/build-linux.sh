@@ -30,6 +30,7 @@ CAPABILITIES="$BUILD_ROOT/build-capabilities.json"
 
 mkdir -p "$BUILD_ROOT" "$RELEASE_DIR" "$ICONS_DIR" /tmp/pretty-listener-home
 if [[ ! -x "$VENV/bin/python" ]]; then
+    rm -rf "$VENV"
     python3.11 -m venv "$VENV"
 fi
 "$VENV/bin/python" -m pip install --upgrade pip
