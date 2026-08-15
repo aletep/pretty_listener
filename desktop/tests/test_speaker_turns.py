@@ -6,13 +6,43 @@ from dataclasses import replace
 
 from pretty_listener.models import SpeakerTurn
 from pretty_listener.speaker_turns import (
+    SPEAKER_RECLUSTER_THRESHOLD,
     SpeakerTurnAnalyzer,
     SpeakerTurnCoalescer,
+    VoiceWindow,
+    _iterative_cluster_vectors,
+    combine_turns,
     split_long_turns,
 )
 
 
 class SpeakerTurnAnalyzerTest(unittest.TestCase):
+    def test_default_neural_threshold_groups_moderately_similar_embeddings(self) -> None:
+        vectors = [
+            [1.0, 0.0, 0.0],
+            [0.35, 0.93675, 0.0],
+            [-1.0, 0.0, 0.0],
+            [-0.35, -0.93675, 0.0],
+        ]
+
+        clusters = _iterative_cluster_vectors(vectors, SPEAKER_RECLUSTER_THRESHOLD)
+
+        self.assertEqual(clusters[0], clusters[1])
+        self.assertEqual(clusters[2], clusters[3])
+        self.assertNotEqual(clusters[0], clusters[2])
+
+    def test_global_clustering_joins_non_adjacent_identity_fragments(self) -> None:
+        vectors = [
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.98, 0.2],
+            [-0.1, 0.995],
+        ]
+
+        clusters = _iterative_cluster_vectors(vectors, 0.8)
+
+        self.assertEqual([1, 2, 1, 2], clusters)
+
     def test_one_speaker_without_pause_is_one_turn(self) -> None:
         analyzer = _fake_analyzer()
 
@@ -111,6 +141,24 @@ class SpeakerTurnAnalyzerTest(unittest.TestCase):
         self.assertEqual((5, 5), voice_events[-1][1:3])
         self.assertIn("turn_cutting", [event[0] for event in events])
 
+    def test_neural_boundaries_account_for_overlapping_window_centres(self) -> None:
+        analyzer = SpeakerTurnAnalyzer(
+            window_seconds=1.5,
+            step_seconds=0.5,
+            change_debounce_windows=2,
+            change_confirm_seconds=1.2,
+        )
+        windows = [
+            VoiceWindow(0.0, 1.5, [1.0], 1),
+            VoiceWindow(0.5, 2.0, [1.0], 1),
+            VoiceWindow(1.0, 2.5, [0.0], 2),
+            VoiceWindow(1.5, 3.0, [0.0], 2),
+        ]
+
+        boundaries = analyzer._turn_boundaries(windows, 0.0, 3.0)
+
+        self.assertEqual([(0.0, 1.5, 1), (1.5, 3.0, 2)], boundaries)
+
 
 class SpeakerTurnCoalescerTest(unittest.TestCase):
     def test_short_unknown_after_speaker_attaches_to_previous(self) -> None:
@@ -128,7 +176,23 @@ class SpeakerTurnCoalescerTest(unittest.TestCase):
         self.assertEqual(2.8, turns[0].ended_at)
         self.assertEqual("missing_voiceprint_continuity", turns[0].merge_reason)
 
-    def test_weak_middle_between_same_speaker_is_merged(self) -> None:
+    def test_vectorless_weak_middle_between_same_speaker_is_merged(self) -> None:
+        coalescer = _fake_coalescer()
+
+        turns = coalescer.coalesce(
+            [
+                _turn(0.0, 2.0, [1.0, 0.0], cluster_id=1, windows=3),
+                _turn(2.0, 3.0, None, cluster_id=None, windows=0),
+                _turn(3.0, 5.0, [1.0, 0.0], cluster_id=1, windows=3),
+            ]
+        )
+
+        self.assertEqual(1, len(turns))
+        self.assertEqual(0.0, turns[0].started_at)
+        self.assertEqual(5.0, turns[0].ended_at)
+        self.assertEqual(1, turns[0].local_cluster_id)
+
+    def test_different_weak_middle_between_same_speaker_is_preserved(self) -> None:
         coalescer = _fake_coalescer()
 
         turns = coalescer.coalesce(
@@ -139,10 +203,27 @@ class SpeakerTurnCoalescerTest(unittest.TestCase):
             ]
         )
 
-        self.assertEqual(1, len(turns))
-        self.assertEqual(0.0, turns[0].started_at)
-        self.assertEqual(5.0, turns[0].ended_at)
-        self.assertEqual(1, turns[0].local_cluster_id)
+        self.assertEqual(3, len(turns))
+        self.assertEqual([1, 2, 1], [turn.local_cluster_id for turn in turns])
+
+    def test_combined_neural_voiceprint_can_be_confident_without_legacy_vector(self) -> None:
+        left = replace(
+            _turn(0.0, 1.0, None, cluster_id=1, windows=1),
+            clustering_voiceprint=[1.0, 0.0],
+        )
+        right = replace(
+            _turn(1.0, 2.0, None, cluster_id=1, windows=1),
+            clustering_voiceprint=[1.0, 0.0],
+        )
+
+        combined = combine_turns(
+            left,
+            right,
+            "same_cluster",
+            voiceprint_extractor=lambda pcm, rate, width: None,
+        )
+
+        self.assertTrue(combined.is_confident_voiceprint)
 
     def test_confident_different_speaker_is_not_merged(self) -> None:
         coalescer = _fake_coalescer()

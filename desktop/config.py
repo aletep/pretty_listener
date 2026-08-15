@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 APP_NAME = "Pretty Listener"
@@ -20,7 +21,7 @@ SILERO_SILENCE_THRESHOLD = 0.35
 SILERO_WINDOW_SAMPLES = 512
 SILERO_CONTEXT_SAMPLES = 64
 PRE_ROLL_MS = 300
-SILENCE_END_MS = 3_000
+SILENCE_END_MS = 1_500
 START_VOICED_FRAMES = 3
 MIN_VOICE_RMS = 0.01
 SELF_VOICE_RMS_MARGIN = 0.02
@@ -28,38 +29,84 @@ NOISE_FLOOR_ALPHA = 0.05
 DEVICE_RECONCILE_SECONDS = 2.0
 ACTIVITY_IDLE_SECONDS = 1.5
 
-DEFAULT_MODEL_SIZE = "small"
+TRANSCRIPTION_BACKEND_FASTER_WHISPER = "faster-whisper"
+TRANSCRIPTION_BACKEND_NEMO_SPEECH = "nemo-speech"
+
+
+@dataclass(frozen=True)
+class TranscriptionModelSpec:
+    model_id: str
+    label: str
+    backend: str
+    memory_mb: int
+    download_mb: int
+    worker_cap: int
+    supports_cuda: bool = True
+
+
+TRANSCRIPTION_MODEL_SPECS = (
+    TranscriptionModelSpec(
+        "tiny", "tiny", TRANSCRIPTION_BACKEND_FASTER_WHISPER, 700, 80, 6
+    ),
+    TranscriptionModelSpec(
+        "base", "base", TRANSCRIPTION_BACKEND_FASTER_WHISPER, 1_100, 150, 4
+    ),
+    TranscriptionModelSpec(
+        "small", "small", TRANSCRIPTION_BACKEND_FASTER_WHISPER, 2_200, 500, 3
+    ),
+    TranscriptionModelSpec(
+        "medium", "medium", TRANSCRIPTION_BACKEND_FASTER_WHISPER, 5_200, 1_500, 2
+    ),
+    TranscriptionModelSpec(
+        "turbo", "turbo", TRANSCRIPTION_BACKEND_FASTER_WHISPER, 6_500, 1_600, 1
+    ),
+    TranscriptionModelSpec(
+        "parakeet",
+        "Parakeet TDT v3 Q8",
+        TRANSCRIPTION_BACKEND_NEMO_SPEECH,
+        1_400,
+        700,
+        1,
+        supports_cuda=False,
+    ),
+    TranscriptionModelSpec(
+        "large", "large", TRANSCRIPTION_BACKEND_FASTER_WHISPER, 8_500, 3_100, 1
+    ),
+)
+DEFAULT_MODEL_SIZE = "parakeet"
+DEFAULT_LIVE_MODEL_SIZE = "turbo"
 DEFAULT_DEVICE = "cpu"
 DEFAULT_COMPUTE_TYPE = "int8"
-MODEL_CHOICES = ("tiny", "base", "small", "medium", "turbo", "large")
+MODEL_CHOICES = tuple(spec.model_id for spec in TRANSCRIPTION_MODEL_SPECS)
+LIVE_MODEL_CHOICES = tuple(
+    spec.model_id
+    for spec in TRANSCRIPTION_MODEL_SPECS
+    if spec.backend == TRANSCRIPTION_BACKEND_FASTER_WHISPER
+)
+_TRANSCRIPTION_MODEL_BY_ID = {
+    spec.model_id: spec for spec in TRANSCRIPTION_MODEL_SPECS
+}
 
 MEMORY_RESERVE_MB = 3_072
 LARGE_MODEL_MEMORY_RESERVE_MB = 6_144
 MEMORY_GUARD_BUFFER_MB = 1_024
 TRANSCRIPTION_MODEL_MEMORY_MB = {
-    "tiny": 700,
-    "base": 1_100,
-    "small": 2_200,
-    "medium": 5_200,
-    "turbo": 6_500,
-    "large": 8_500,
+    spec.model_id: spec.memory_mb for spec in TRANSCRIPTION_MODEL_SPECS
 }
 TRANSCRIPTION_MODEL_DOWNLOAD_MB = {
-    "tiny": 80,
-    "base": 150,
-    "small": 500,
-    "medium": 1_500,
-    "turbo": 1_600,
-    "large": 3_100,
+    spec.model_id: spec.download_mb for spec in TRANSCRIPTION_MODEL_SPECS
 }
 TRANSCRIPTION_MODEL_WORKER_CAPS = {
-    "tiny": 6,
-    "base": 4,
-    "small": 3,
-    "medium": 2,
-    "turbo": 1,
-    "large": 1,
+    spec.model_id: spec.worker_cap for spec in TRANSCRIPTION_MODEL_SPECS
 }
+
+
+def transcription_model_spec(model_size: str | None = None) -> TranscriptionModelSpec:
+    model_id = (model_size or DEFAULT_MODEL_SIZE).strip().lower()
+    return _TRANSCRIPTION_MODEL_BY_ID.get(
+        model_id,
+        _TRANSCRIPTION_MODEL_BY_ID[DEFAULT_MODEL_SIZE],
+    )
 
 
 def _cpu_worker_count(minimum: int = 1) -> int:
@@ -212,6 +259,8 @@ def memory_safe_worker_count(
     env_limit = _env_worker_limit()
     if env_limit is not None:
         workers = min(workers, env_limit)
+    if model == "parakeet":
+        workers = 1
     return max(1, workers)
 
 
@@ -229,6 +278,13 @@ def transcription_worker_count(
     runtime: object | None = None,
     user_limit: int | None = None,
 ) -> int:
+    model = _normalized_model_size(model_size)
+    # A worker process owns its own model instance. Multiple workers on the
+    # same CUDA device duplicate the full Whisper model in VRAM and can turn a
+    # previously saved CPU limit into an immediate GPU OOM. Keep one process
+    # per selected CUDA device even when the user/environment requested more.
+    if _runtime_device(runtime) == "cuda":
+        return 1
     if user_limit is not None:
         try:
             workers = int(user_limit)
@@ -238,8 +294,10 @@ def transcription_worker_count(
             env_limit = _env_worker_limit()
             if env_limit is not None:
                 workers = min(workers, env_limit)
+            if model == "parakeet":
+                workers = 1
             return max(1, min(workers, os.cpu_count() or 1))
-    workers = memory_safe_worker_count(model_size, runtime=runtime)
+    workers = memory_safe_worker_count(model, runtime=runtime)
     return max(1, workers)
 
 

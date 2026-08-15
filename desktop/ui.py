@@ -3,28 +3,44 @@ from __future__ import annotations
 import concurrent.futures
 import html
 import os
+import threading
 import time
 import uuid
+from collections import deque
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Literal
 
 from . import __version__
-from .audio import AudioBackend, create_audio_backend
+from .auth import AuthError, OidcAuthClient
+from .audio import (
+    AudioBackend,
+    CaptureDeviceSelection,
+    create_audio_backend,
+    select_capture_devices,
+)
 from .chat_model import ChatTranscript, alignment_for_source
 from .chat_export import ChatExporter
+from .cloud import CloudApiClient, CloudConfig, CloudConfigError
+from .cloud_processing import CloudProcessingService
+from .summary_export import SummaryExporter
+from .community_diarization import COMMUNITY_BACKEND
 from .config import (
     ACTIVITY_IDLE_SECONDS,
     APP_NAME,
+    DEFAULT_LIVE_MODEL_SIZE,
     DEFAULT_MODEL_SIZE,
     MODEL_CHOICES,
+    TRANSCRIPTION_BACKEND_NEMO_SPEECH,
+    TRANSCRIPTION_MODEL_SPECS,
     available_memory_mb,
     database_path,
     transcription_submit_memory_required_mb,
     transcription_model_download_mb,
     transcription_model_memory_mb,
+    transcription_model_spec,
     transcription_worker_count,
     unsafe_transcription_workers_allowed,
 )
@@ -36,14 +52,32 @@ from .model_download import (
     ModelDownloadResult,
     ModelDownloadService,
 )
+from .parakeet_install import (
+    ParakeetRuntime,
+    ParakeetRuntimeUnavailable,
+    install_parakeet_runtime,
+    resolve_parakeet_runtime,
+    verify_parakeet_install,
+)
 from .media_import import (
+    AudioExtractionPlan,
+    AudioStreamInfo,
     MediaFileAnalysis,
-    MediaFileTranscription,
     MediaImportService,
     discover_media_files,
     media_filter,
     missing_media_tools,
+    plan_audio_extractions,
+    preferred_audio_stream,
+    probe_media_audio_streams,
     probe_media_duration_seconds,
+)
+from .live_session import (
+    BoundedLiveBatchScheduler,
+    LiveBatchEnvelope,
+    LiveEchoGuard,
+    LiveSession,
+    LiveSessionState,
 )
 from .models import (
     ActivityUpdate,
@@ -59,12 +93,18 @@ from .models import (
 )
 from .speaker_turns import SpeakerTurnCoalescer, split_long_turns
 from .settings import (
+    PROCESSING_CLOUD,
+    PROCESSING_LOCAL,
+    DIARIZATION_COMMUNITY,
+    DIARIZATION_LEGACY,
     ChatExportSettings,
+    SummaryExportSettings,
     DEVICE_AUTO,
     DEVICE_CPU,
     DEVICE_CUDA,
     DEVICE_METAL,
     ModelDownloadSettings,
+    ProcessingSettings,
     SummarySettings,
     TranscriptionSettings,
     MIN_DIALOG_SIDEBAR_WIDTH,
@@ -82,17 +122,21 @@ from .settings import (
     THEME_WHITE,
     cpu_worker_limit,
     load_chat_export_settings,
+    load_summary_export_settings,
     load_model_download_settings,
+    load_processing_settings,
     load_summary_settings,
     load_transcription_settings,
     load_ui_settings,
     save_chat_export_settings,
+    save_summary_export_settings,
     save_model_download_settings,
+    save_processing_settings,
     save_summary_settings,
     save_transcription_settings,
     save_ui_settings,
 )
-from .storage import TranscriptRepository
+from .storage import RevisionConflictError, TranscriptRepository
 from .runtime import app_icon_path, build_capabilities
 from .summary import (
     BuiltinGgufSummaryService,
@@ -103,9 +147,12 @@ from .summary import (
     SUMMARY_BACKEND_API,
     SUMMARY_BACKEND_BUILTIN_GGUF,
     SUMMARY_BACKEND_OLLAMA,
+    SUMMARY_MAX_CONTEXT_TOKENS,
+    SUMMARY_MIN_CONTEXT_TOKENS,
     SUMMARY_PROMPT_VERSION,
     SUMMARY_MODEL_AUTO,
     SummaryApiProfile,
+    SummaryModelSpec,
     SummaryProgress,
     estimate_summary_hardware,
     ollama_command_available,
@@ -117,6 +164,7 @@ from .summary import (
     summary_api_model_spec,
     summary_api_provider_by_id,
     summary_api_provider_specs,
+    summary_context_policy,
     summary_model_by_name,
     summary_model_manual_download_url,
     summary_model_ollama_tag,
@@ -124,22 +172,31 @@ from .summary import (
     summary_model_specs,
 )
 from .transcription import (
+    MAX_ATTRIBUTED_MEDIA_SECONDS,
     TranscriptionService,
     WhisperRuntime,
+    list_nvidia_devices,
     list_whisper_devices,
+    parakeet_runtime_descriptor,
     resolve_whisper_runtime,
+    should_use_attributed_chunks,
+    should_use_attributed_media,
     turns_to_assignment_results,
     whisper_model_cached_path,
     whisper_model_download_request,
     whisper_model_is_cached,
 )
 
+ATTRIBUTED_CHUNKS_ENABLED = False
+LIVE_DRAIN_STALL_TIMEOUT_MS = 180_000
+TERMINAL_PROCESSING_JOB_HISTORY = 4_096
+
 
 def _import_qt():
     try:
         from PySide6.QtCore import QEvent, QLocale, QObject, Qt, QTimer, Signal, Slot
         from PySide6.QtCore import QUrl
-        from PySide6.QtGui import QDesktopServices, QIcon
+        from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence, QShortcut
         from PySide6.QtWidgets import (
             QAbstractItemView,
             QApplication,
@@ -183,6 +240,8 @@ def _import_qt():
         "QUrl": QUrl,
         "QDesktopServices": QDesktopServices,
         "QIcon": QIcon,
+        "QKeySequence": QKeySequence,
+        "QShortcut": QShortcut,
         "Signal": Signal,
         "Slot": Slot,
         "QAbstractItemView": QAbstractItemView,
@@ -225,6 +284,8 @@ QTimer = qt["QTimer"]
 QUrl = qt["QUrl"]
 QDesktopServices = qt["QDesktopServices"]
 QIcon = qt["QIcon"]
+QKeySequence = qt["QKeySequence"]
+QShortcut = qt["QShortcut"]
 Signal = qt["Signal"]
 Slot = qt["Slot"]
 QAbstractItemView = qt["QAbstractItemView"]
@@ -265,11 +326,19 @@ logger = get_logger()
 
 
 class AppSignals(QObject):
+    auth_completed = Signal(object)
+    auth_failed = Signal(object)
+    cloud_profile_loaded = Signal(object)
+    cloud_profile_failed = Signal(object)
+    cloud_transcription_ready = Signal(object)
+    cloud_transcription_failed = Signal(object)
     batch_ready = Signal(object)
     activity_changed = Signal(object)
     transcription_ready = Signal(object)
     transcription_failed = Signal(str)
     live_analysis_ready = Signal(object)
+    live_attributed_ready = Signal(object)
+    live_capture_stopped = Signal(object)
     live_turn_ready = Signal(object)
     media_analysis_ready = Signal(object)
     media_turn_ready = Signal(object)
@@ -277,7 +346,9 @@ class AppSignals(QObject):
     media_import_ready = Signal(object)
     media_import_failed = Signal(object)
     model_load_ready = Signal(object)
-    model_load_failed = Signal(str)
+    model_load_failed = Signal(object)
+    model_load_progress = Signal(object)
+    parakeet_install_ready = Signal(object)
     summary_ready = Signal(object)
     summary_failed = Signal(object)
     summary_progress = Signal(object)
@@ -294,6 +365,7 @@ class MediaImportQueueItem:
     dialog_id: int
     duration_seconds: float | None = None
     job_id: str | None = None
+    audio_plan: AudioExtractionPlan | None = None
 
 
 @dataclass(frozen=True)
@@ -303,6 +375,8 @@ class MediaTurnQueueItem:
     turn_index: int
     total_turns: int
     file_index: int
+    mode: Literal["turn", "attributed_file", "attributed_chunks"] = "turn"
+    attribution_turns: tuple[SpeakerTurn, ...] = ()
 
 
 @dataclass
@@ -322,6 +396,15 @@ class ChatSearchMatch:
     utterance_id: int
     start: int
     end: int
+
+
+@dataclass
+class EditSession:
+    kind: Literal["summary", "utterance"]
+    entity_id: int
+    dialog_id: int
+    revision: int
+    original_text: str
 
 
 def recognition_dialog_title(base_name: str, recognized_at: datetime | None = None) -> str:
@@ -345,6 +428,10 @@ class Bubble(QWidget):
         self,
         utterance: Utterance,
         translate: Callable[[str], str] | None = None,
+        *,
+        on_edit_requested: Callable[[int], None] | None = None,
+        on_save_requested: Callable[[], None] | None = None,
+        on_cancel_requested: Callable[[], None] | None = None,
     ) -> None:
         super().__init__()
         self.utterance = utterance
@@ -362,19 +449,90 @@ class Bubble(QWidget):
         stamp = datetime.fromtimestamp(utterance.started_at).strftime("%H:%M:%S")
         language = f" · {utterance.language}" if utterance.language else ""
 
+        header = QHBoxLayout()
+        header.setContentsMargins(0, 0, 0, 0)
+        header.setSpacing(4)
+
         self.meta_label = QLabel(f"{who} · {stamp}{language}")
         self.meta_label.setTextFormat(Qt.PlainText)
         self.meta_label.setObjectName("bubbleMeta")
+        header.addWidget(self.meta_label, 1)
+
+        self.edit_button = QPushButton("✎")
+        self.edit_button.setObjectName("bubbleEditButton")
+        self.edit_button.setToolTip(translate("Редактировать реплику"))
+        self.edit_button.setAccessibleName(translate("Редактировать реплику"))
+        self.edit_button.setFixedSize(30, 26)
+        self.save_button = QPushButton("💾")
+        self.save_button.setObjectName("bubbleSaveButton")
+        self.save_button.setToolTip(translate("Сохранить · Ctrl+S"))
+        self.save_button.setAccessibleName(translate("Сохранить реплику"))
+        self.save_button.setFixedSize(30, 26)
+        self.save_button.hide()
+        self.cancel_edit_button = QPushButton("×")
+        self.cancel_edit_button.setObjectName("bubbleCancelEditButton")
+        self.cancel_edit_button.setToolTip(translate("Выйти из редактирования"))
+        self.cancel_edit_button.setAccessibleName(
+            translate("Выйти из редактирования")
+        )
+        self.cancel_edit_button.setFixedSize(30, 26)
+        self.cancel_edit_button.hide()
+        header.addWidget(self.edit_button)
+        header.addWidget(self.save_button)
+        header.addWidget(self.cancel_edit_button)
+
         self.text_label = QLabel(utterance.text or "...")
         self.text_label.setTextFormat(Qt.PlainText)
         self.text_label.setWordWrap(True)
         self.text_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self.text_label.setObjectName("bubbleText")
 
-        layout.addWidget(self.meta_label)
+        self.text_edit = QPlainTextEdit()
+        self.text_edit.setObjectName("bubbleTextEdit")
+        self.text_edit.setPlainText(utterance.text)
+        self.text_edit.setMinimumHeight(76)
+        self.text_edit.setMaximumHeight(220)
+        self.text_edit.setProperty("editing", True)
+        self.text_edit.hide()
+
+        layout.addLayout(header)
         layout.addWidget(self.text_label)
+        layout.addWidget(self.text_edit)
         self.setObjectName("selfBubble" if utterance.source == "self" else "remoteBubble")
         self.setMaximumWidth(560)
+
+        if on_edit_requested is not None:
+            self.edit_button.clicked.connect(
+                lambda _checked=False: on_edit_requested(self.utterance.id)
+            )
+        if on_save_requested is not None:
+            self.save_button.clicked.connect(on_save_requested)
+        if on_cancel_requested is not None:
+            self.cancel_edit_button.clicked.connect(on_cancel_requested)
+
+    def begin_edit(self) -> None:
+        self.text_edit.setPlainText(self.utterance.text)
+        self.text_label.hide()
+        self.text_edit.show()
+        self.edit_button.hide()
+        self.save_button.show()
+        self.cancel_edit_button.show()
+        self.text_edit.setFocus()
+        self.text_edit.selectAll()
+
+    def end_edit(self) -> None:
+        self.text_edit.hide()
+        self.text_label.show()
+        self.save_button.hide()
+        self.cancel_edit_button.hide()
+        self.edit_button.show()
+
+    def apply_utterance(self, utterance: Utterance) -> None:
+        self.utterance = utterance
+        self.text_edit.blockSignals(True)
+        self.text_edit.setPlainText(utterance.text)
+        self.text_edit.blockSignals(False)
+        self.clear_search_highlight()
 
     def clear_search_highlight(self) -> None:
         self.text_label.setTextFormat(Qt.PlainText)
@@ -460,9 +618,11 @@ class MainWindow(QMainWindow):
         self.signals = AppSignals()
         self.transcription_settings = load_transcription_settings()
         self.chat_export_settings = load_chat_export_settings()
+        self.summary_export_settings = load_summary_export_settings()
         self.model_download_settings = load_model_download_settings()
         self.summary_settings = load_summary_settings()
         self.ui_settings = load_ui_settings()
+        self.processing_settings = load_processing_settings()
         self._interface_language = resolve_interface_language(
             self.ui_settings.language_mode,
             QLocale.system().name(),
@@ -478,24 +638,79 @@ class MainWindow(QMainWindow):
             ).normalized()
             save_summary_settings(self.summary_settings)
         self.chat_exporter = ChatExporter()
+        self.summary_exporter = SummaryExporter()
         self.summary_service = DialogSummaryService(self._new_summary_backend())
         self._summary_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
-        self._whisper_runtime_model = self.transcription_settings.model_size
-        self._whisper_runtime = self._resolve_runtime_for_settings(
-            self.transcription_settings.model_size
+        self._cloud_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=4,
+            thread_name_prefix="pretty-listener-cloud",
         )
+        self._cloud_config_error: str | None = None
+        self._cloud_profile: dict[str, object] = {}
+        self._cloud_profile_loaded_at = 0.0
+        self._cloud_profile_loading = False
+        self._cloud_operation_active = False
+        self._auth_generation = 0
+        self._auth_in_progress = False
+        self._pending_cloud_switch = False
+        self.auth_client: OidcAuthClient | None = None
+        self.cloud_api: CloudApiClient | None = None
+        self.cloud_processing: CloudProcessingService | None = None
+        try:
+            cloud_config = CloudConfig.from_environment()
+            self.auth_client = OidcAuthClient(cloud_config)
+            self.cloud_api = CloudApiClient(
+                cloud_config,
+                access_token=self.auth_client.access_token,
+                refresh_access_token=self.auth_client.refresh_access_token,
+            )
+            self.cloud_processing = CloudProcessingService(self.cloud_api)
+        except (CloudConfigError, ValueError) as exc:
+            self._cloud_config_error = str(exc)
+            logger.warning("cloud integration is disabled: %s", exc)
+        self._whisper_runtime_model = self.transcription_settings.live_model_size
+        self._whisper_runtime = self._resolve_runtime_for_settings(
+            self.transcription_settings.live_model_size
+        )
+        self._whisper_runtime_by_model: dict[str, WhisperRuntime] = {
+            self.transcription_settings.live_model_size: self._whisper_runtime,
+        }
         self._whisper_model_path: str | None = None
         self._whisper_model_path_model: str | None = None
         self.transcription = self._new_transcription_service(
-            self.transcription_settings.model_size
+            self.transcription_settings.live_model_size,
+            live_mode=True,
         )
         self.media_import = self._new_media_import_service(
             self.transcription_settings.model_size
         )
         self._listening = False
+        self._live_stopping = False
+        self._live_session = LiveSession()
+        self._live_scheduler: BoundedLiveBatchScheduler | None = None
+        self._live_echo_guard = LiveEchoGuard()
+        self._live_envelopes_by_job: dict[str, LiveBatchEnvelope] = {}
+        self._live_dialog_id: int | None = None
+        self._live_echo_suppressed = 0
+        self._live_queue_overflow = 0
+        self._live_final_latency_seconds: list[float] = []
+        self._live_drain_failure_message: str | None = None
+        self._discarded_live_job_ids: set[str] = set()
+        self._terminal_processing_job_ids: set[str] = set()
+        self._terminal_processing_job_order: deque[str] = deque()
+        self._live_capture_stop_thread: threading.Thread | None = None
+        self._closing = False
         self._importing_media = False
         self._model_loading = False
         self.model_download_service = ModelDownloadService()
+        self._model_install_executor = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="parakeet-install",
+        )
+        self._model_install_future: concurrent.futures.Future[
+            ParakeetRuntime
+        ] | None = None
+        self._model_install_cancel_event: threading.Event | None = None
         self._active_model_download_job_id: str | None = None
         self._pending_stt_download: tuple[
             str,
@@ -511,11 +726,28 @@ class MainWindow(QMainWindow):
         self._summary_job_id: str | None = None
         self._summary_future: concurrent.futures.Future[str] | None = None
         self._summary_model_future: concurrent.futures.Future[str] | None = None
+        self._summary_model_job_id: str | None = None
+        self._summary_model_job_service: object | None = None
         self._stopped_summary_job_ids: set[str] = set()
         self._pending_after_model_load: Callable[[], None] | None = None
+        self._pending_model_load_failure: Callable[[str], None] | None = None
+        self._local_fallback_waiters: list[
+            tuple[Callable[[], None], Callable[[str], None]]
+        ] = []
+        self._cloud_local_fallback_pending = False
+        self._local_fallback_target: tuple[
+            tuple[str, str, str, int], bool
+        ] | None = None
+        self._live_fallback_abort_pending = False
         self._model_load_key: tuple[str, str, str, int] | None = None
+        self._model_load_generation = 0
+        self._model_load_active_generation: int | None = None
+        self._model_preload_future: concurrent.futures.Future[
+            WhisperRuntime
+        ] | None = None
         self._model_load_started_at: float | None = None
         self._model_load_model = ""
+        self._model_load_is_live = False
         self._model_load_runtime_label = ""
         self._model_load_stage = ""
         self._model_load_downloaded_bytes: int | None = None
@@ -546,10 +778,15 @@ class MainWindow(QMainWindow):
         self._media_import_item_by_job: dict[str, MediaImportQueueItem] = {}
         self._media_turn_queue: list[MediaTurnQueueItem] = []
         self._media_active_turns: dict[tuple[str, int], MediaTurnQueueItem] = {}
+        self._media_turn_submission_generation: dict[tuple[str, int], int] = {}
+        self._cloud_media_turn_keys: set[tuple[str, int]] = set()
+        self._cloud_media_futures: dict[
+            tuple[str, int], concurrent.futures.Future[object]
+        ] = {}
         self._media_telemetry_by_job: dict[str, MediaImportTelemetry] = {}
         self._media_import_max_inflight_turns = self._transcription_worker_count(
             self.transcription_settings.model_size,
-            self._whisper_runtime,
+            self._resolve_runtime_for_settings(self.transcription_settings.model_size),
             self.transcription_settings.worker_limit,
         )
         self._media_import_adaptive_limit = 1
@@ -575,11 +812,16 @@ class MainWindow(QMainWindow):
         self._live_active_turns: set[tuple[str, int]] = set()
         self._live_turn_total_by_job: dict[str, int] = {}
         self._live_turn_done_by_job: dict[str, int] = {}
+        self._live_batches_by_job: dict[str, AudioBatch] = {}
         self._chat_bubbles_by_utterance_id: dict[int, Bubble] = {}
         self._chat_rows_by_utterance_id: dict[int, QWidget] = {}
         self._chat_search_query = ""
         self._chat_search_matches: list[ChatSearchMatch] = []
         self._chat_search_index = -1
+        self._edit_session: EditSession | None = None
+        self._navigation_guard_active = False
+        self._summary_previous_index = -1
+        self._previous_tab_index = 0
         self._applying_theme = False
         self._applied_theme_mode: str | None = None
         self._restoring_sidebar_width = False
@@ -591,6 +833,7 @@ class MainWindow(QMainWindow):
         self._build_ui()
         self._connect_signals()
         self._load_history()
+        QTimer.singleShot(0, self._restore_cloud_session)
 
     def _build_ui(self) -> None:
         root = QWidget()
@@ -675,6 +918,10 @@ class MainWindow(QMainWindow):
         self.settings_button.setObjectName("settingsButton")
         self.settings_button.setToolTip("Настройки")
         self.settings_button.setMinimumSize(46, 38)
+        self.account_button = QPushButton("Войти")
+        self.account_button.setObjectName("accountButton")
+        self.account_button.setToolTip("Войти в аккаунт")
+        self.account_button.setMinimumHeight(38)
         self.status_label = QLabel("Ожидание")
         self.status_label.setObjectName("statusLabel")
         self.status_label.setMinimumWidth(0)
@@ -687,6 +934,7 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.runtime_label)
         toolbar.addStretch(1)
         toolbar.addWidget(self.status_label)
+        toolbar.addWidget(self.account_button)
         toolbar.addWidget(self.settings_button)
         main_layout.addLayout(toolbar)
 
@@ -820,8 +1068,14 @@ class MainWindow(QMainWindow):
         speaker_buttons.addStretch(1)
         speakers_layout.addLayout(speaker_buttons)
 
-        download_tab = QWidget()
-        download_layout = QVBoxLayout(download_tab)
+        download_tab = QScrollArea()
+        download_tab.setObjectName("downloadScroll")
+        download_tab.setWidgetResizable(True)
+        download_tab.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        download_content = QWidget()
+        download_content.setObjectName("downloadContent")
+        download_tab.setWidget(download_content)
+        download_layout = QVBoxLayout(download_content)
         download_layout.setContentsMargins(8, 8, 8, 8)
         download_layout.setSpacing(14)
 
@@ -883,6 +1137,45 @@ class MainWindow(QMainWindow):
         self.export_save_button.setToolTip("Сохранить выбранный диалог")
         export_actions.addWidget(self.export_save_button)
         download_layout.addLayout(export_actions)
+
+        summary_download_title = QLabel("Скачивание саммери")
+        summary_download_title.setObjectName("sectionTitle")
+        download_layout.addWidget(summary_download_title)
+
+        self.summary_export_dialog_label = QLabel(
+            "Выберите сохранённую версию саммери"
+        )
+        self.summary_export_dialog_label.setObjectName("settingsHint")
+        self.summary_export_dialog_label.setWordWrap(True)
+        download_layout.addWidget(self.summary_export_dialog_label)
+
+        summary_format_title = QLabel("Форматы саммери")
+        summary_format_title.setObjectName("settingsSummary")
+        download_layout.addWidget(summary_format_title)
+        summary_format_rows = QVBoxLayout()
+        summary_format_rows.setSpacing(8)
+        self.summary_export_format_checkboxes: dict[str, object] = {}
+        for row_start in range(0, len(self._export_format_choices()), 3):
+            row_layout = QHBoxLayout()
+            row_layout.setSpacing(10)
+            for value, label in self._export_format_choices()[row_start:row_start + 3]:
+                checkbox = QCheckBox(label)
+                checkbox.setObjectName("summaryExportFormatCheck")
+                self.summary_export_format_checkboxes[value] = checkbox
+                row_layout.addWidget(checkbox, 1)
+            row_layout.addStretch(1)
+            summary_format_rows.addLayout(row_layout)
+        download_layout.addLayout(summary_format_rows)
+
+        summary_export_actions = QHBoxLayout()
+        summary_export_actions.addStretch(1)
+        self.summary_export_save_button = QPushButton("Скачать саммери")
+        self.summary_export_save_button.setObjectName("summaryExportButton")
+        self.summary_export_save_button.setToolTip(
+            "Сохранить выбранную версию саммери"
+        )
+        summary_export_actions.addWidget(self.summary_export_save_button)
+        download_layout.addLayout(summary_export_actions)
         download_layout.addStretch(1)
 
         summary_tab = QWidget()
@@ -905,6 +1198,28 @@ class MainWindow(QMainWindow):
         )
         summary_actions.addWidget(self.prepare_summary_button)
         summary_actions.addWidget(self.summary_version_combo, 1)
+        self.summary_edit_button = QPushButton("✎")
+        self.summary_edit_button.setObjectName("summaryEditButton")
+        self.summary_edit_button.setToolTip("Редактировать саммери")
+        self.summary_edit_button.setAccessibleName("Редактировать саммери")
+        self.summary_edit_button.setFixedSize(38, 36)
+        self.summary_save_button = QPushButton("💾")
+        self.summary_save_button.setObjectName("summarySaveButton")
+        self.summary_save_button.setToolTip("Сохранить · Ctrl+S")
+        self.summary_save_button.setAccessibleName("Сохранить саммери")
+        self.summary_save_button.setFixedSize(38, 36)
+        self.summary_save_button.hide()
+        self.summary_cancel_edit_button = QPushButton("×")
+        self.summary_cancel_edit_button.setObjectName("summaryCancelEditButton")
+        self.summary_cancel_edit_button.setToolTip("Выйти из редактирования")
+        self.summary_cancel_edit_button.setAccessibleName(
+            "Выйти из редактирования"
+        )
+        self.summary_cancel_edit_button.setFixedSize(38, 36)
+        self.summary_cancel_edit_button.hide()
+        summary_actions.addWidget(self.summary_edit_button)
+        summary_actions.addWidget(self.summary_save_button)
+        summary_actions.addWidget(self.summary_cancel_edit_button)
         summary_layout.addLayout(summary_actions)
 
         self.summary_progress = QProgressBar()
@@ -919,6 +1234,8 @@ class MainWindow(QMainWindow):
         self.summary_text.setReadOnly(True)
         self.summary_text.setPlaceholderText("Здесь появится саммери выбранного диалога")
         summary_layout.addWidget(self.summary_text, 1)
+
+        self.save_edit_shortcut = QShortcut(QKeySequence.Save, self)
 
         self.tabs.addTab(chat_tab, "Чат")
         self.tabs.addTab(speakers_tab, "Собеседники")
@@ -942,6 +1259,7 @@ class MainWindow(QMainWindow):
 
         self.setCentralWidget(root)
         self._load_export_settings_to_controls()
+        self._load_summary_export_settings_to_controls()
         self._refresh_tab_switch_buttons()
         self._refresh_settings_summary()
         self._localize_widget_tree(self)
@@ -954,6 +1272,10 @@ class MainWindow(QMainWindow):
     def _localize_widget_tree(self, root: QWidget) -> None:
         widgets = [root, *root.findChildren(QWidget)]
         for widget in widgets:
+            accessible_name = widget.accessibleName()
+            translated_accessible_name = self._t(accessible_name)
+            if translated_accessible_name != accessible_name:
+                widget.setAccessibleName(translated_accessible_name)
             tooltip = widget.toolTip()
             translated_tooltip = self._t(tooltip)
             if translated_tooltip != tooltip:
@@ -978,6 +1300,11 @@ class MainWindow(QMainWindow):
                 translated = self._t(placeholder)
                 if translated != placeholder:
                     widget.setPlaceholderText(translated)
+            elif isinstance(widget, QSpinBox):
+                suffix = widget.suffix()
+                translated = self._t(suffix)
+                if translated != suffix:
+                    widget.setSuffix(translated)
             elif isinstance(widget, QProgressBar):
                 value = widget.format()
                 translated = self._t(value)
@@ -1128,7 +1455,14 @@ class MainWindow(QMainWindow):
                 border: none;
                 background: {colors["panel"]};
             }}
+            QScrollArea#downloadScroll {{
+                border: none;
+                background: {colors["panel"]};
+            }}
             #settingsContent {{
+                background: {colors["panel"]};
+            }}
+            #downloadContent {{
                 background: {colors["panel"]};
             }}
             #sectionTitle {{
@@ -1174,6 +1508,12 @@ class MainWindow(QMainWindow):
                 padding: 6px 10px;
                 font-size: 22px;
                 font-weight: 700;
+            }}
+            QPushButton#accountButton {{
+                min-height: 38px;
+                padding: 6px 12px;
+                font-size: 14px;
+                font-weight: 600;
             }}
             QPushButton#searchNavButton {{
                 min-width: 30px;
@@ -1250,6 +1590,10 @@ class MainWindow(QMainWindow):
                 selection-background-color: {colors["selection"]};
                 selection-color: {colors["text"]};
             }}
+            QPlainTextEdit#summaryText[editing="true"],
+            QPlainTextEdit#bubbleTextEdit[editing="true"] {{
+                border: 2px solid {colors["record"]};
+            }}
             QComboBox QAbstractItemView {{
                 background: {colors["panel"]};
                 color: {colors["text"]};
@@ -1308,11 +1652,11 @@ class MainWindow(QMainWindow):
                 color: {colors["muted_text"]};
                 padding: 0 4px;
             }}
-            #settingsWarning {{
+            #settingsWarning, #summaryWarningValue {{
                 color: {colors["record"]};
                 font-weight: 600;
             }}
-            #settingsHint {{
+            #settingsHint, #summaryMemoryValue, #summaryContextValue {{
                 color: {colors["muted_text"]};
             }}
             #dialogList {{
@@ -1388,6 +1732,15 @@ class MainWindow(QMainWindow):
             #bubbleText {{
                 color: {colors["text"]};
                 font-size: 14px;
+            }}
+            QPushButton#bubbleEditButton,
+            QPushButton#bubbleSaveButton,
+            QPushButton#bubbleCancelEditButton,
+            QPushButton#summaryEditButton,
+            QPushButton#summarySaveButton,
+            QPushButton#summaryCancelEditButton {{
+                padding: 0;
+                font-size: 16px;
             }}
             """
             )
@@ -1491,17 +1844,23 @@ class MainWindow(QMainWindow):
         self.delete_dialog_button.clicked.connect(self._delete_selected_dialog)
         self.dialog_list.currentItemChanged.connect(self._dialog_selection_changed)
         self.model_combo.currentTextChanged.connect(self._model_changed)
+        self.account_button.clicked.connect(self._account_button_clicked)
         self.settings_button.clicked.connect(self._open_settings_dialog)
         self.export_save_button.clicked.connect(self._export_active_dialog)
+        self.summary_export_save_button.clicked.connect(self._export_active_summary)
         self.prepare_summary_button.clicked.connect(self._prepare_dialog_summary)
+        self.summary_edit_button.clicked.connect(self._begin_summary_edit)
+        self.summary_save_button.clicked.connect(self._save_summary_edit)
+        self.summary_cancel_edit_button.clicked.connect(self._cancel_summary_edit)
+        self.save_edit_shortcut.activated.connect(self._save_active_edit)
         self.summary_version_combo.currentIndexChanged.connect(
             lambda *_: self._summary_version_changed()
         )
-        self.chat_tab_button.clicked.connect(lambda: self.tabs.setCurrentIndex(0))
-        self.speakers_tab_button.clicked.connect(lambda: self.tabs.setCurrentIndex(1))
-        self.download_tab_button.clicked.connect(lambda: self.tabs.setCurrentIndex(2))
-        self.summary_tab_button.clicked.connect(lambda: self.tabs.setCurrentIndex(3))
-        self.tabs.currentChanged.connect(self._refresh_tab_switch_buttons)
+        self.chat_tab_button.clicked.connect(lambda: self._request_tab_switch(0))
+        self.speakers_tab_button.clicked.connect(lambda: self._request_tab_switch(1))
+        self.download_tab_button.clicked.connect(lambda: self._request_tab_switch(2))
+        self.summary_tab_button.clicked.connect(lambda: self._request_tab_switch(3))
+        self.tabs.currentChanged.connect(self._on_tab_changed)
         self.chat_search_input.textChanged.connect(self._on_chat_search_text_changed)
         self.chat_search_input.returnPressed.connect(self._go_to_next_chat_search_match)
         self.chat_search_previous_button.clicked.connect(
@@ -1516,11 +1875,27 @@ class MainWindow(QMainWindow):
         )
         for checkbox in self.export_format_checkboxes.values():
             checkbox.stateChanged.connect(lambda *_: self._export_settings_changed())
+        for checkbox in self.summary_export_format_checkboxes.values():
+            checkbox.stateChanged.connect(
+                lambda *_: self._summary_export_settings_changed()
+            )
         self.signals.batch_ready.connect(self._on_batch_ready)
+        self.signals.auth_completed.connect(self._on_auth_completed)
+        self.signals.auth_failed.connect(self._on_auth_failed)
+        self.signals.cloud_profile_loaded.connect(self._on_cloud_profile_loaded)
+        self.signals.cloud_profile_failed.connect(self._on_cloud_profile_failed)
+        self.signals.cloud_transcription_ready.connect(
+            self._on_cloud_transcription_ready
+        )
+        self.signals.cloud_transcription_failed.connect(
+            self._on_cloud_transcription_failed
+        )
         self.signals.activity_changed.connect(self._on_activity_changed)
         self.signals.transcription_ready.connect(self._on_transcription_ready)
         self.signals.transcription_failed.connect(self._on_transcription_failed)
         self.signals.live_analysis_ready.connect(self._on_live_analysis_ready)
+        self.signals.live_attributed_ready.connect(self._on_live_attributed_ready)
+        self.signals.live_capture_stopped.connect(self._on_live_capture_stopped)
         self.signals.live_turn_ready.connect(self._on_live_turn_ready)
         self.signals.media_analysis_ready.connect(self._on_media_analysis_ready)
         self.signals.media_turn_ready.connect(self._on_media_turn_ready)
@@ -1529,6 +1904,8 @@ class MainWindow(QMainWindow):
         self.signals.media_import_failed.connect(self._on_media_import_failed)
         self.signals.model_load_ready.connect(self._on_model_load_ready)
         self.signals.model_load_failed.connect(self._on_model_load_failed)
+        self.signals.model_load_progress.connect(self._handle_model_load_progress)
+        self.signals.parakeet_install_ready.connect(self._on_parakeet_install_ready)
         self.signals.summary_ready.connect(self._on_summary_ready)
         self.signals.summary_failed.connect(self._on_summary_failed)
         self.signals.summary_progress.connect(self._on_summary_progress)
@@ -1551,6 +1928,10 @@ class MainWindow(QMainWindow):
         self.model_load_timer = QTimer(self)
         self.model_load_timer.setInterval(1000)
         self.model_load_timer.timeout.connect(self._refresh_model_load_status)
+        self.live_drain_watchdog = QTimer(self)
+        self.live_drain_watchdog.setSingleShot(True)
+        self.live_drain_watchdog.setInterval(LIVE_DRAIN_STALL_TIMEOUT_MS)
+        self.live_drain_watchdog.timeout.connect(self._on_live_drain_timeout)
 
     @Slot()
     def _refresh_tab_switch_buttons(self) -> None:
@@ -1614,6 +1995,11 @@ class MainWindow(QMainWindow):
         return f"{dialog.title}\n{details}"
 
     def _load_dialog_history(self) -> None:
+        # Repository refreshes may arrive from speaker repair or another
+        # completed background job.  They must never replace the widget that
+        # owns an active edit buffer; user navigation resolves the edit first.
+        if self._edit_session is not None:
+            return
         self._clear_chat()
         if self._active_dialog_id is None:
             self.chat.load([])
@@ -1738,7 +2124,9 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def start_listening(self) -> None:
-        if self._listening:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
+        if self._listening or self._live_stopping:
             return
         if self._model_loading:
             return
@@ -1749,43 +2137,336 @@ class MainWindow(QMainWindow):
             self._show_info("Создайте или выберите диалог.")
             self._update_start_enabled()
             return
-        self._ensure_model_loaded_then("live-записи", self._start_listening_after_model)
+        self._ensure_model_loaded_then(
+            "live-записи",
+            self._start_listening_after_model,
+            model_size=self.transcription_settings.live_model_size,
+            live_mode=True,
+        )
 
     def _start_listening_after_model(self) -> None:
-        if self._listening or self._importing_media or self._active_dialog_id is None:
+        if (
+            self._listening
+            or self._live_stopping
+            or self._importing_media
+            or self._active_dialog_id is None
+        ):
+            return
+        try:
+            self._require_live_capture_routes()
+        except Exception as exc:
+            logger.exception("live capture route preflight failed")
+            self._show_critical(str(exc))
             return
         self._activity_by_device.clear()
         self._refresh_activity_bars()
+        self._cloud_operation_active = self._cloud_processing_active()
+        session_id = self._live_session.start()
+        self._live_dialog_id = self._active_dialog_id
+        self._live_scheduler = BoundedLiveBatchScheduler(
+            session_id,
+            # Cloud uploads are intentionally lossless. Local inference keeps
+            # its tight latency guard, while cloud batches wait in FIFO order
+            # instead of being discarded when the network is slower than capture.
+            max_pending_per_device=(None if self._cloud_operation_active else 2),
+        )
+        self._live_echo_guard.clear()
+        self._live_echo_suppressed = 0
+        self._live_queue_overflow = 0
+        self._live_final_latency_seconds = []
+        self._live_drain_failure_message = None
+        self._live_fallback_abort_pending = False
+        self.live_drain_watchdog.stop()
+
+        def captured(batch: AudioBatch, active_session_id: str = session_id) -> None:
+            envelope = self._live_session.push(active_session_id, batch)
+            if envelope is not None:
+                self.signals.batch_ready.emit(envelope)
+
         try:
             self.transcription.start()
-            self.audio_backend.start(
-                on_batch=self.signals.batch_ready.emit,
-                on_status=self.signals.status_changed.emit,
-                on_activity=self.signals.activity_changed.emit,
-            )
+            try:
+                self.audio_backend.start(
+                    on_batch=captured,
+                    on_status=self.signals.status_changed.emit,
+                    on_activity=self.signals.activity_changed.emit,
+                    device_selection=CaptureDeviceSelection(),
+                )
+            except TypeError as exc:
+                # Older test doubles and third-party backends may still expose
+                # the pre-selection callback contract.
+                if "device_selection" not in str(exc):
+                    raise
+                self.audio_backend.start(
+                    on_batch=captured,
+                    on_status=self.signals.status_changed.emit,
+                    on_activity=self.signals.activity_changed.emit,
+                )
         except Exception as exc:
             logger.exception("failed to start listening")
             self._show_critical(str(exc))
-            self._stop_worker_service(self.transcription, force=True)
+            self._live_drain_failure_message = f"Ошибка запуска захвата: {exc}"
+            self._live_stopping = True
+            self._live_session.begin_stop(session_id)
+            self._preloaded_model_keys.clear()
+            try:
+                self._stop_worker_service(self.transcription, force=True)
+            except Exception:
+                logger.exception("failed to stop transcription after capture start failure")
+            self._start_live_capture_stop(session_id)
+            self._refresh_transport_state()
             return
         self._listening = True
         self._refresh_transport_state()
         self._set_status("Прослушивание")
 
+    def _require_live_capture_routes(self) -> None:
+        """Fail closed when a built-in backend cannot expose both live routes."""
+
+        list_devices = getattr(self.audio_backend, "list_capture_devices", None)
+        if not callable(list_devices):
+            # Backward compatibility for test doubles and third-party adapters.
+            return
+        available = list(list_devices())
+        selected = select_capture_devices(available, CaptureDeviceSelection())
+        selected_sources = {device.source for device in selected.values()}
+        missing = [
+            label
+            for source, label in (("self", "микрофон"), ("remote", "системный звук"))
+            if source not in selected_sources
+        ]
+        if missing:
+            raise RuntimeError(
+                "Live-режим требует два раздельных маршрута: "
+                "микрофон для вашей речи и loopback/системный звук "
+                "для собеседников. Не найдено: "
+                + ", ".join(missing)
+                + "."
+            )
+
     @Slot()
     def stop_listening(self) -> None:
         if not self._listening:
             return
-        self.audio_backend.stop()
-        self._stop_worker_service(self.transcription, force=True)
-        self.transcription = self._new_transcription_service(self.model_combo.currentText())
-        self._preloaded_model_keys.clear()
-        self._clear_processing_jobs(kind="live_batch")
+        session_id = self._live_session.session_id
+        if session_id is None:
+            return
+        self._live_stopping = True
+        self._live_session.begin_stop(session_id)
         self._listening = False
+        self._set_status("Останавливаю захват; сохраняю хвост реплики")
+        self._refresh_transport_state()
+        self.live_drain_watchdog.start()
+        self._start_live_capture_stop(session_id)
+
+    def _start_live_capture_stop(self, session_id: str) -> None:
+        """Stop native capture off the GUI thread and report completion to Qt."""
+
+        current = self._live_capture_stop_thread
+        if current is not None and current.is_alive():
+            return
+
+        def stop_capture() -> None:
+            error: str | None = None
+            try:
+                self.audio_backend.stop()
+            except Exception as exc:
+                logger.exception("failed to stop live audio capture")
+                error = str(exc)
+            if self._closing:
+                return
+            try:
+                self.signals.live_capture_stopped.emit((session_id, error))
+            except RuntimeError:
+                # The Qt object may already be gone during application exit.
+                logger.info("live capture stopped after Qt signal teardown")
+
+        thread = threading.Thread(
+            target=stop_capture,
+            name=f"live-capture-stop-{session_id[:8]}",
+            daemon=True,
+        )
+        self._live_capture_stop_thread = thread
+        thread.start()
+
+    @Slot(object)
+    def _on_live_capture_stopped(self, payload) -> None:  # type: ignore[no-untyped-def]
+        session_id, error = payload
+        self._live_capture_stop_thread = None
+        if self._closing or session_id != self._live_session.session_id:
+            return
+        if self._live_session.state is not LiveSessionState.STOPPING_CAPTURE:
+            return
+        if error:
+            self._live_drain_failure_message = f"Ошибка остановки захвата: {error}"
+        self._live_session.capture_stopped(session_id)
+        self._drain_live_ingress(session_id)
+        self.live_drain_watchdog.start()
+        self._maybe_finish_live_drain()
+
+    @staticmethod
+    def _ordered_live_ingress(
+        envelopes: tuple[LiveBatchEnvelope, ...] | list[LiveBatchEnvelope],
+    ) -> list[LiveBatchEnvelope]:
+        """Keep chronological groups while observing overlapping remote first."""
+
+        chronological = sorted(
+            envelopes,
+            key=lambda envelope: (
+                envelope.batch.started_at,
+                envelope.batch.ended_at,
+                0 if envelope.batch.source == "remote" else 1,
+                envelope.sequence,
+            ),
+        )
+        groups: list[list[LiveBatchEnvelope]] = []
+        group_end: float | None = None
+        for envelope in chronological:
+            started_at = envelope.batch.started_at
+            if not groups or group_end is None or started_at > group_end:
+                groups.append([envelope])
+                group_end = envelope.batch.ended_at
+                continue
+            groups[-1].append(envelope)
+            group_end = max(group_end, envelope.batch.ended_at)
+
+        ordered: list[LiveBatchEnvelope] = []
+        for group in groups:
+            ordered.extend(
+                sorted(
+                    group,
+                    key=lambda envelope: (
+                        0 if envelope.batch.source == "remote" else 1,
+                        envelope.batch.started_at,
+                        envelope.batch.ended_at,
+                        envelope.batch.device_name or "",
+                        envelope.sequence,
+                    ),
+                )
+            )
+        return ordered
+
+    def _drain_live_ingress(self, session_id: str) -> None:
+        envelopes = self._ordered_live_ingress(
+            self._live_session.drain_ingress(session_id)
+        )
+        for envelope in envelopes:
+            self._schedule_live_envelope(envelope)
+
+    def _maybe_finish_live_drain(self) -> None:
+        if self._live_session.state is not LiveSessionState.DRAINING:
+            return
+        session_id = self._live_session.session_id
+        scheduler = self._live_scheduler
+        if session_id is None or scheduler is None:
+            return
+        self._drain_live_ingress(session_id)
+        if not scheduler.is_idle:
+            self.live_drain_watchdog.start()
+            self._set_status(
+                f"Завершаю live-очередь: "
+                f"{scheduler.active_count + scheduler.pending_count}"
+            )
+            return
+        self.live_drain_watchdog.stop()
+        self._live_session.finish(session_id, scheduler_idle=True)
+        self._live_scheduler = None
+        self._live_stopping = False
+        self._live_dialog_id = None
+        self._cloud_operation_active = False
+        self._live_fallback_abort_pending = False
         self._activity_by_device.clear()
+        self._live_echo_guard.clear()
         self._refresh_activity_bars()
         self._refresh_transport_state()
-        self._set_status("Stopped")
+        detail = []
+        if self._live_echo_suppressed:
+            detail.append(f"эхо подавлено: {self._live_echo_suppressed}")
+        if self._live_queue_overflow:
+            detail.append(f"перегрузок: {self._live_queue_overflow}")
+        if self._live_final_latency_seconds:
+            ordered = sorted(self._live_final_latency_seconds)
+            p50 = ordered[len(ordered) // 2]
+            p95 = ordered[min(len(ordered) - 1, round((len(ordered) - 1) * 0.95))]
+            detail.append(f"final p50/p95: {p50:.2f}/{p95:.2f} с")
+        logger.info(
+            "live session complete echo_suppressed=%s overflow=%s final_latency_seconds=%s",
+            self._live_echo_suppressed,
+            self._live_queue_overflow,
+            self._live_final_latency_seconds,
+        )
+        suffix = f" · {', '.join(detail)}" if detail else ""
+        failure_message = self._live_drain_failure_message
+        self._live_drain_failure_message = None
+        self._set_status(failure_message or f"Stopped{suffix}")
+
+    @Slot()
+    def _on_live_drain_timeout(self) -> None:
+        if not self._live_stopping:
+            return
+        if self._live_session.state is LiveSessionState.STOPPING_CAPTURE:
+            message = (
+                "Аудиодрайвер еще останавливается; "
+                "новая live-сессия пока заблокирована."
+            )
+            logger.error(
+                "live capture stop watchdog expired session=%s",
+                self._live_session.session_id,
+            )
+            self._live_drain_failure_message = message
+            self._set_status(message)
+            self.live_drain_watchdog.start()
+            return
+        if self._live_session.state is not LiveSessionState.DRAINING:
+            return
+        scheduler = self._live_scheduler
+        session_id = self._live_session.session_id
+        if scheduler is None or session_id is None:
+            return
+
+        remaining = scheduler.active_count + scheduler.pending_count
+        message = (
+            "Live-очередь не завершилась вовремя; "
+            f"остановлено заданий: {remaining}. "
+            "Live-модель будет загружена заново при следующем Start."
+        )
+        logger.error(
+            "live drain watchdog expired session=%s remaining=%s",
+            session_id,
+            remaining,
+        )
+        self._live_drain_failure_message = message
+        job_ids = set(self._live_envelopes_by_job)
+        self._discarded_live_job_ids.update(job_ids)
+        scheduler.cancel_all()
+
+        try:
+            self._stop_worker_service(self.transcription, force=True)
+        except Exception:
+            logger.exception("failed to force-stop timed-out live transcription")
+        self._preloaded_model_keys.clear()
+        try:
+            self.transcription = self._new_transcription_service(
+                self.transcription_settings.live_model_size,
+                live_mode=True,
+            )
+        except Exception:
+            logger.exception("failed to recreate live transcription after timeout")
+
+        for job_id in job_ids:
+            self._live_envelopes_by_job.pop(job_id, None)
+            self._live_batches_by_job.pop(job_id, None)
+            try:
+                self._mark_job_failed(job_id, message)
+            except Exception:
+                logger.exception("failed to mark timed-out live job job_id=%s", job_id)
+            try:
+                self._finish_processing_job(job_id)
+            except Exception:
+                logger.exception("failed to clear timed-out live job job_id=%s", job_id)
+        self._maybe_finish_live_drain()
+        self._show_warning(message)
+        self._set_status(message)
 
     @Slot(str)
     def _model_changed(self, model_size: str) -> None:
@@ -1797,22 +2478,113 @@ class MainWindow(QMainWindow):
         ).normalized()
         save_transcription_settings(self.transcription_settings)
         self._preloaded_model_keys.clear()
-        self._refresh_whisper_runtime(model_size)
+        self._refresh_whisper_runtime(self.transcription_settings.live_model_size)
         self._refresh_media_import_worker_limit(model_size)
-        self.transcription = self._new_transcription_service(model_size)
         self.media_import = self._new_media_import_service(model_size)
         self._refresh_settings_summary()
 
     @Slot(object)
-    def _on_batch_ready(self, batch: AudioBatch) -> None:
-        dialog_id = self._active_dialog_id
+    def _on_batch_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
+        if getattr(self, "_closing", False):
+            return
+        if isinstance(payload, LiveBatchEnvelope):
+            if payload.session_id != self._live_session.session_id:
+                logger.info(
+                    "ignoring stale live envelope session=%s sequence=%s",
+                    payload.session_id,
+                    payload.sequence,
+                )
+                return
+            self._drain_live_ingress(payload.session_id)
+            return
+        # Backward-compatible path for tests and third-party integrations that
+        # emit a raw AudioBatch. Production capture always uses an envelope.
+        self._submit_live_batch(payload, envelope=None)
+
+    def _schedule_live_envelope(self, envelope: LiveBatchEnvelope) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if getattr(self, "_live_fallback_abort_pending", False):
+            logger.info(
+                "dropping live envelope while local fallback is aborting "
+                "session=%s sequence=%s",
+                envelope.session_id,
+                envelope.sequence,
+            )
+            return
+        scheduler = self._live_scheduler
+        if scheduler is None:
+            return
+        if envelope.batch.source == "self":
+            echo = self._live_echo_guard.observe(envelope.batch)
+            if echo.should_drop:
+                self._live_echo_suppressed += 1
+                logger.info(
+                    "live echo suppressed source=%s device=%s remote=%s corr=%s lag=%s",
+                    envelope.batch.source,
+                    envelope.batch.device_name,
+                    echo.remote_device_name,
+                    echo.correlation,
+                    echo.lag_seconds,
+                )
+                return
+        scheduled = scheduler.offer(envelope)
+        if scheduled.reason == "queue_full":
+            self._live_queue_overflow += 1
+            self._set_status(
+                "Live-очередь переполнена; "
+                f"пакет не обработан: {envelope.device_key}"
+            )
+            return
+        if scheduled.accepted and envelope.batch.source == "remote":
+            self._live_echo_guard.observe(envelope.batch)
+        if scheduled.dispatch is not None:
+            self._submit_live_batch(scheduled.dispatch.batch, scheduled.dispatch)
+
+    def _submit_live_batch(
+        self,
+        batch: AudioBatch,
+        envelope: LiveBatchEnvelope | None,
+    ) -> None:
+        fallback_target = getattr(self, "_local_fallback_target", None)
+        if (
+            getattr(self, "_cloud_local_fallback_pending", False)
+            and fallback_target is not None
+            and fallback_target[1]
+        ):
+            self._local_fallback_waiters.append(
+                (
+                    lambda batch=batch, envelope=envelope: self._submit_live_batch(
+                        batch,
+                        envelope,
+                    ),
+                    self._abort_live_local_fallback,
+                )
+            )
+            return
+        dialog_id = self._live_dialog_id or self._active_dialog_id
         if dialog_id is None:
             self.signals.transcription_failed.emit("No active dialog selected.")
+            if envelope is not None:
+                self._complete_live_envelope(envelope=envelope)
             return
         job_id = self._new_job_id("live")
         self._job_dialog_ids[job_id] = dialog_id
         self._job_sources[job_id] = batch.source
+        if envelope is not None:
+            self._live_envelopes_by_job[job_id] = envelope
+        if self._cloud_routing_active() and batch.source == "self":
+            self._live_batches_by_job[job_id] = batch
+            self._submit_cloud_transcription(
+                context="live_self",
+                dialog_id=dialog_id,
+                job_id=job_id,
+                audio=batch,
+                kind="live_batch",
+            )
+            return
         if batch.source == "remote":
+            self._live_batches_by_job[job_id] = batch
             try:
                 future = self.transcription.submit_batch_analysis(
                     batch,
@@ -1821,7 +2593,7 @@ class MainWindow(QMainWindow):
                 )
             except Exception as exc:
                 logger.exception("failed to submit live analysis job_id=%s", job_id)
-                self.signals.transcription_failed.emit(str(exc))
+                self._fail_live_job(job_id, str(exc))
                 return
             future.add_done_callback(
                 lambda done, active_dialog_id=dialog_id: self._on_live_analysis_future_done(
@@ -1836,7 +2608,7 @@ class MainWindow(QMainWindow):
             future = self.transcription.submit(batch, dialog_id=dialog_id, job_id=job_id)
         except Exception as exc:
             logger.exception("failed to submit transcription job_id=%s", job_id)
-            self.signals.transcription_failed.emit(str(exc))
+            self._fail_live_job(job_id, str(exc))
             return
         future.add_done_callback(
             lambda done, active_dialog_id=dialog_id: self._on_future_done(
@@ -1853,10 +2625,13 @@ class MainWindow(QMainWindow):
         dialog_id: int,
         job_id: str,
     ) -> None:
+        if MainWindow._ignore_terminal_job(self, job_id):
+            return
         try:
             turns = future.result()
         except Exception as exc:
             logger.exception("live analysis future failed job_id=%s", job_id)
+            self._live_batches_by_job.pop(job_id, None)
             self.signals.processing_failed.emit((job_id, str(exc)))
             self.signals.transcription_failed.emit(str(exc))
         else:
@@ -1864,54 +2639,630 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_live_analysis_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
-        self._drain_processing_events()
         turns, dialog_id, job_id = payload
-        turns = self._coalesce_speaker_turns(job_id, turns)
+        if MainWindow._ignore_terminal_job(self, job_id):
+            self._live_batches_by_job.pop(job_id, None)
+            return
+        try:
+            self._drain_processing_events()
+            turns = self._coalesce_speaker_turns(
+                job_id,
+                turns,
+                allow_short_neural_clusters=False,
+            )
+        except Exception as exc:
+            logger.exception("live analysis result handling failed job_id=%s", job_id)
+            self._fail_live_job(job_id, str(exc))
+            return
         if not turns:
+            self._live_batches_by_job.pop(job_id, None)
             self._finish_processing_job(job_id)
             self._set_status("Прослушивание" if self._listening else "Ожидание")
             return
-        total_turns = len(turns)
-        self._live_turn_total_by_job[job_id] = total_turns
-        self._live_turn_done_by_job[job_id] = 0
+        batch = self._live_batches_by_job.get(job_id)
+        if batch is None:
+            message = "Исходный live-batch не найден; результат не сохранён."
+            self._fail_live_job(job_id, message)
+            return
         label = f"remote: {turns[0].device_name or 'audio'}"
-        for index, turn in enumerate(turns, start=1):
-            key = (job_id, index)
-            self._live_active_turns.add(key)
-            try:
-                future = self.transcription.submit_turn(
-                    turn,
-                    dialog_id=dialog_id,
-                    job_id=job_id,
-                    turn_index=index,
-                    total_turns=total_turns,
-                    file_index=None,
-                    kind="live_batch",
-                    label=label,
-                )
-            except Exception as exc:
-                logger.exception(
-                    "failed to submit live turn job_id=%s turn=%s",
+        if self._cloud_routing_active():
+            self._submit_cloud_transcription(
+                context="live_attributed",
+                dialog_id=dialog_id,
+                job_id=job_id,
+                audio=tuple(turns),
+                kind="live_batch",
+            )
+            return
+        try:
+            future = self.transcription.submit_live_attributed(
+                batch,
+                turns,
+                dialog_id=dialog_id,
+                job_id=job_id,
+                label=label,
+            )
+        except Exception as exc:
+            logger.exception("failed to submit attributed live batch job_id=%s", job_id)
+            self._fail_live_job(job_id, str(exc))
+            return
+        future.add_done_callback(
+            lambda done: self._on_live_attributed_future_done(done, job_id)
+        )
+        self._set_status("Transcribing")
+
+    def _on_live_attributed_future_done(
+        self,
+        future: concurrent.futures.Future[list[TranscriptionResult]],
+        job_id: str,
+    ) -> None:
+        if MainWindow._ignore_terminal_job(self, job_id):
+            return
+        try:
+            results = future.result()
+        except Exception as exc:
+            logger.exception("attributed live batch failed job_id=%s", job_id)
+            self.signals.live_attributed_ready.emit((job_id, None, str(exc)))
+        else:
+            self.signals.live_attributed_ready.emit((job_id, results, None))
+
+    def _dialog_title_for_id(self, dialog_id: int) -> str:
+        for dialog in self.repository.list_dialogs():
+            if dialog.id == dialog_id:
+                return dialog.title
+        return f"Диалог {dialog_id}"
+
+    def _submit_cloud_transcription(
+        self,
+        *,
+        context: str,
+        dialog_id: int,
+        job_id: str,
+        audio: object,
+        kind: str,
+        operation_key: object | None = None,
+    ) -> None:
+        service = self.cloud_processing
+        if service is None or not self._cloud_is_authenticated():
+            self.signals.cloud_transcription_failed.emit(
+                (
+                    context,
+                    AuthError("AUTH_REQUIRED", "Требуется авторизация."),
+                    dialog_id,
                     job_id,
-                    index,
-                )
-                self._live_active_turns.discard(key)
-                self._mark_job_failed(job_id, str(exc))
-                self.signals.transcription_failed.emit(str(exc))
-                return
-            future.add_done_callback(
-                lambda done, queue_key=key: self._on_live_turn_future_done(
-                    done,
-                    queue_key,
+                    audio,
+                    kind,
+                    operation_key,
                 )
             )
-        self._set_status("Transcribing")
+            return
+        title = self._dialog_title_for_id(dialog_id)
+
+        def process() -> object:
+            if isinstance(audio, tuple):
+                if not audio:
+                    return []
+                session = service.start_transcription(
+                    dialog_id,
+                    title,
+                    kind=kind,
+                    started_at=min(item.started_at for item in audio),
+                )
+                try:
+                    for item in audio:
+                        session.submit_audio(item)
+                    return session.finish()
+                except Exception:
+                    session.cancel_best_effort()
+                    raise
+            return service.transcribe_audio(
+                dialog_id,
+                title,
+                audio,  # type: ignore[arg-type]
+                kind=kind,
+            )
+
+        self._set_status("Облачная транскрибация")
+        future = self._cloud_executor.submit(process)
+        if (
+            context == "media_turn"
+            and isinstance(operation_key, tuple)
+            and len(operation_key) == 2
+        ):
+            self._cloud_media_futures[operation_key] = future
+
+        def completed(result: concurrent.futures.Future[object]) -> None:
+            try:
+                output = result.result()
+            except Exception as exc:
+                payload = (
+                    context,
+                    exc,
+                    dialog_id,
+                    job_id,
+                    audio,
+                    kind,
+                    operation_key,
+                )
+                try:
+                    self.signals.cloud_transcription_failed.emit(payload)
+                except RuntimeError:
+                    pass
+                return
+            payload = (context, output, dialog_id, job_id, operation_key)
+            try:
+                self.signals.cloud_transcription_ready.emit(payload)
+            except RuntimeError:
+                pass
+
+        future.add_done_callback(completed)
+
+    @Slot(object)
+    def _on_cloud_transcription_ready(self, payload: object) -> None:
+        context, output, dialog_id, job_id, operation_key = payload  # type: ignore[misc]
+        if MainWindow._ignore_terminal_job(self, str(job_id)):
+            return
+        if context == "media_turn" and operation_key not in self._media_active_turns:
+            logger.info(
+                "ignoring stale cloud media result key=%s job_id=%s",
+                operation_key,
+                job_id,
+            )
+            return
+        if context == "media_turn":
+            self._cloud_media_turn_keys.discard(operation_key)
+            self._cloud_media_futures.pop(operation_key, None)
+        self._load_cloud_profile()
+        if context == "live_attributed":
+            self._on_live_attributed_ready((job_id, output, None))
+            return
+        if context == "media_turn":
+            key = operation_key
+            generation = self._media_turn_submission_generation.get(key, 0)
+            self._on_media_turn_ready((key, generation, output))
+            return
+        self._live_batches_by_job.pop(str(job_id), None)
+        self._on_transcription_ready((output, dialog_id, job_id))
+
+    @Slot(object)
+    def _on_cloud_transcription_failed(self, payload: object) -> None:
+        context, error, dialog_id, job_id, audio, kind, operation_key = payload  # type: ignore[misc]
+        if MainWindow._ignore_terminal_job(self, str(job_id)):
+            return
+        if context == "media_turn" and operation_key not in self._media_active_turns:
+            logger.info(
+                "ignoring stale cloud media failure key=%s job_id=%s",
+                operation_key,
+                job_id,
+            )
+            return
+        if context == "media_turn":
+            self._cloud_media_turn_keys.discard(operation_key)
+            self._cloud_media_futures.pop(operation_key, None)
+        should_authenticate = bool(
+            getattr(error, "should_offer_authentication", False)
+        )
+        if should_authenticate:
+            self._cloud_operation_active = False
+            self._set_processing_location(PROCESSING_LOCAL)
+            self._show_warning(
+                "Сессия авторизации истекла. Текущая операция "
+                "продолжится локально. После её завершения войдите снова."
+            )
+        use_local = self.processing_settings.location == PROCESSING_LOCAL
+        if not use_local:
+            use_local = self._offer_local_processing(
+                error,
+                action=(
+                    "распознавание файла"
+                    if context == "media_turn"
+                    else "транскрибацию"
+                ),
+            )
+        if not use_local:
+            if context == "media_turn":
+                key = operation_key
+                generation = self._media_turn_submission_generation.get(key, 0)
+                self._on_media_turn_failed((key, generation, str(error), False))
+            else:
+                self._fail_live_job(str(job_id), str(error))
+            return
+        model_size = (
+            self.transcription_settings.model_size
+            if context == "media_turn"
+            else self.transcription_settings.live_model_size
+        )
+        self._queue_cloud_audio_local_fallback(
+            context=context,
+            dialog_id=int(dialog_id),
+            job_id=str(job_id),
+            audio=audio,
+            operation_key=operation_key,
+            model_size=model_size,
+            live_mode=context != "media_turn",
+        )
+
+    def _queue_cloud_audio_local_fallback(
+        self,
+        *,
+        context: str,
+        dialog_id: int,
+        job_id: str,
+        audio: object,
+        operation_key: object | None,
+        model_size: str,
+        live_mode: bool,
+    ) -> None:
+        if MainWindow._ignore_terminal_job(self, job_id):
+            return
+        if context == "media_turn" and operation_key not in self._media_active_turns:
+            return
+
+        runtime = self._runtime_for_model(model_size)
+        key = self._model_key(model_size, runtime)
+
+        def submit() -> None:
+            if MainWindow._ignore_terminal_job(self, job_id):
+                return
+            if (
+                context == "media_turn"
+                and operation_key not in self._media_active_turns
+            ):
+                return
+            self._submit_cloud_audio_locally(
+                context=context,
+                dialog_id=dialog_id,
+                job_id=job_id,
+                audio=audio,
+                operation_key=operation_key,
+            )
+
+        def reject(message: str) -> None:
+            self._fail_cloud_audio_local_fallback(
+                context=context,
+                job_id=job_id,
+                operation_key=operation_key,
+                message=message,
+            )
+
+        if self._local_model_is_ready(model_size, runtime, live_mode=live_mode):
+            submit()
+            return
+
+        target = (key, live_mode)
+        if getattr(self, "_cloud_local_fallback_pending", False):
+            if target != self._local_fallback_target:
+                reject("Другая локальная модель уже подготавливается.")
+                return
+            self._local_fallback_waiters.append((submit, reject))
+            return
+
+        # Publish the pending transition before entering the confirmation
+        # dialog. Its nested Qt event loop may deliver another cloud failure or
+        # a final capture batch while the user is deciding.
+        self._cloud_local_fallback_pending = True
+        self._local_fallback_target = target
+        self._local_fallback_waiters = [(submit, reject)]
+        self._pending_after_model_load = self._run_local_fallback_waiters
+        self._pending_model_load_failure = self._fail_local_fallback_waiters
+
+        # A cloud live scheduler is intentionally unbounded. Stop capture
+        # before a potentially long local download so audio cannot accumulate
+        # indefinitely. Already accepted envelopes are drained after preload.
+        if live_mode and self._listening:
+            self.stop_listening()
+
+        try:
+            confirmed = self._confirm_model_load(
+                model_size,
+                runtime,
+                "локального продолжения транскрибации",
+                live_mode=live_mode,
+            )
+        except Exception as exc:
+            logger.exception("failed to confirm local fallback model load")
+            self._reject_pending_model_load(str(exc))
+            return
+        if not confirmed:
+            self._reject_pending_model_load(
+                "Подготовка локальной модели отменена пользователем."
+            )
+            return
+        if (
+            not self._cloud_local_fallback_pending
+            or self._local_fallback_target != target
+            or not self._local_fallback_waiters
+        ):
+            return
+        self._begin_model_load(model_size, runtime, key, live_mode=live_mode)
+
+    def _run_local_fallback_waiters(self) -> None:
+        waiters = list(self._local_fallback_waiters)
+        self._local_fallback_waiters.clear()
+        self._cloud_local_fallback_pending = False
+        self._local_fallback_target = None
+        self._pending_after_model_load = None
+        self._pending_model_load_failure = None
+        for submit, reject in waiters:
+            try:
+                submit()
+            except Exception as exc:
+                logger.exception("failed to submit queued local fallback")
+                try:
+                    reject(str(exc))
+                except Exception:
+                    logger.exception("failed to reject queued local fallback")
+
+    def _fail_local_fallback_waiters(self, message: str) -> None:
+        waiters = list(self._local_fallback_waiters)
+        self._local_fallback_waiters.clear()
+        self._cloud_local_fallback_pending = False
+        self._local_fallback_target = None
+        self._pending_after_model_load = None
+        self._pending_model_load_failure = None
+        for _submit, reject in waiters:
+            try:
+                reject(message)
+            except Exception:
+                logger.exception("failed to reject queued local fallback")
+
+    def _reject_pending_model_load(self, message: str) -> None:
+        reject = self._pending_model_load_failure
+        self._pending_after_model_load = None
+        self._pending_model_load_failure = None
+        if reject is not None:
+            reject(message)
+            return
+        self._local_fallback_waiters.clear()
+        self._cloud_local_fallback_pending = False
+        self._local_fallback_target = None
+
+    def _fail_cloud_audio_local_fallback(
+        self,
+        *,
+        context: str,
+        job_id: str,
+        operation_key: object | None,
+        message: str,
+    ) -> None:
+        if MainWindow._ignore_terminal_job(self, job_id):
+            return
+        detail = str(message).strip() or "неизвестная ошибка модели"
+        detail = f"Локальная транскрибация недоступна: {detail}"
+        if context != "media_turn":
+            self._abort_live_local_fallback(detail)
+            return
+        if operation_key not in self._media_active_turns:
+            return
+        self._media_import_stop_reason = detail
+        self._import_stop_requested = True
+        self._media_turn_queue = []
+        self._finish_media_import(stopped=True)
+
+    def _abort_live_local_fallback(self, message: str) -> None:
+        if getattr(self, "_closing", False) or getattr(
+            self,
+            "_live_fallback_abort_pending",
+            False,
+        ):
+            return
+        detail = str(message).strip() or "Локальная транскрибация недоступна."
+        if not detail.startswith("Локальная транскрибация"):
+            detail = f"Локальная транскрибация недоступна: {detail}"
+        self._live_fallback_abort_pending = True
+        self._live_drain_failure_message = detail
+        if self._listening:
+            self.stop_listening()
+        elif self._live_session.state is LiveSessionState.STOPPING_CAPTURE:
+            self.live_drain_watchdog.start()
+
+        scheduler = self._live_scheduler
+        if scheduler is not None:
+            scheduler.cancel_all()
+        job_ids = set(self._live_envelopes_by_job)
+        job_ids.update(self._live_batches_by_job)
+        for active_job_id in job_ids:
+            self._discarded_live_job_ids.add(active_job_id)
+            # The scheduler was already emptied, so do not ask
+            # _finish_processing_job() to complete its former envelope.
+            self._live_envelopes_by_job.pop(active_job_id, None)
+            try:
+                self._mark_job_failed(active_job_id, detail)
+            except Exception:
+                logger.exception(
+                    "failed to mark aborted local fallback job=%s",
+                    active_job_id,
+                )
+            try:
+                self._finish_processing_job(active_job_id)
+            except Exception:
+                logger.exception(
+                    "failed to finish aborted local fallback job=%s",
+                    active_job_id,
+                )
+        self._set_status(detail)
+        self._maybe_finish_live_drain()
+
+    def _submit_cloud_audio_locally(
+        self,
+        *,
+        context: str,
+        dialog_id: int,
+        job_id: str,
+        audio: object,
+        operation_key: object | None,
+    ) -> None:
+        if MainWindow._ignore_terminal_job(self, job_id):
+            return
+        if context == "media_turn" and operation_key not in self._media_active_turns:
+            return
+        if context == "live_self":
+            self._live_batches_by_job.pop(job_id, None)
+            try:
+                future = self.transcription.submit(
+                    audio,
+                    dialog_id=dialog_id,
+                    job_id=job_id,
+                )
+            except Exception as exc:
+                self._fail_live_job(job_id, str(exc))
+                return
+            future.add_done_callback(
+                lambda done: self._on_future_done(
+                    done,
+                    dialog_id,
+                    job_id,
+                )
+            )
+            return
+        if context == "live_attributed":
+            batch = self._live_batches_by_job.get(job_id)
+            turns = list(audio) if isinstance(audio, tuple) else []
+            if batch is None or not turns:
+                self._fail_live_job(
+                    job_id,
+                    "Исходный live-batch недоступен для локального fallback.",
+                )
+                return
+            try:
+                future = self.transcription.submit_live_attributed(
+                    batch,
+                    turns,
+                    dialog_id=dialog_id,
+                    job_id=job_id,
+                    label=f"remote: {turns[0].device_name or 'audio'}",
+                )
+            except Exception as exc:
+                self._fail_live_job(job_id, str(exc))
+                return
+            future.add_done_callback(
+                lambda done: self._on_live_attributed_future_done(
+                    done,
+                    job_id,
+                )
+            )
+            return
+        self._retry_media_turn_locally(operation_key)
+
+    @Slot(object)
+    def _on_live_attributed_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
+        job_id, results, error = payload
+        if MainWindow._ignore_terminal_job(self, job_id):
+            self._live_batches_by_job.pop(job_id, None)
+            return
+        self._live_batches_by_job.pop(job_id, None)
+        dialog_id = self._job_dialog_ids.get(job_id)
+        if error is not None or results is None:
+            message = str(error or "Live transcription failed.")
+            self._fail_live_job(job_id, message)
+            return
+        materialized = [result for result in results if result.text]
+        total_results = len(materialized)
+        try:
+            if dialog_id is None:
+                raise RuntimeError("Live dialog was closed before results were saved.")
+            cluster_assignments = self._job_speaker_assignments.get(job_id, {})
+            assigned_results = [
+                replace(
+                    result,
+                    assigned_speaker_id=(
+                        cluster_assignments.get(result.local_cluster_id)
+                        if result.local_cluster_id is not None
+                        and cluster_assignments.get(result.local_cluster_id) is not None
+                        else result.assigned_speaker_id
+                    ),
+                )
+                for result in materialized
+            ]
+            previous_progress = self._processing_jobs.get(job_id)
+            if previous_progress is not None:
+                self._processing_jobs[job_id] = ProcessingProgress(
+                    job_id=job_id,
+                    kind=previous_progress.kind,
+                    stage="saving",
+                    completed_units=total_results,
+                    total_units=total_results,
+                    percent=max(previous_progress.progress_percent, 95),
+                    label=previous_progress.label,
+                    detail=f"{total_results}/{total_results}",
+                    updated_at=time.time(),
+                )
+                self._refresh_processing_progress()
+            # One repository transaction is intentional here.  A timed-word
+            # live decode may return any number of attributed utterances; none
+            # of them may become visible if a later insert in the batch fails.
+            utterances = self.repository.insert_media_results(
+                assigned_results,
+                dialog_id,
+                allow_short_neural_clusters=False,
+                run_repairs=True,
+            )
+            if dialog_id == self._active_dialog_id:
+                for utterance in utterances:
+                    self.chat.append(utterance)
+                    self._append_bubble(utterance)
+                self._scroll_to_bottom()
+            self._load_dialogs(
+                select_dialog_id=self._active_dialog_id,
+                load_chat=False,
+            )
+            self._load_speakers()
+            self._finish_processing_job(job_id)
+            self._set_status("Прослушивание" if self._listening else "Ожидание")
+        except Exception as exc:
+            logger.exception("live attributed result persistence failed job_id=%s", job_id)
+            self._fail_live_job(job_id, str(exc))
+            return
+
+    def _fail_live_job(self, job_id: str, message: str) -> None:
+        if MainWindow._ignore_terminal_job(self, job_id):
+            return
+        self._live_batches_by_job.pop(job_id, None)
+        try:
+            self._mark_job_failed(job_id, message)
+        except Exception:
+            logger.exception("failed to mark live job failed job_id=%s", job_id)
+        finally:
+            try:
+                self._finish_processing_job(job_id)
+            except Exception:
+                logger.exception("failed to finish live job job_id=%s", job_id)
+        self.signals.transcription_failed.emit(message)
+
+    def _on_live_turns_future_done(
+        self,
+        future: concurrent.futures.Future[list[TranscriptionResult]],
+        job_id: str,
+        total_turns: int,
+    ) -> None:
+        if MainWindow._ignore_terminal_job(self, job_id):
+            return
+        try:
+            results = future.result()
+            if len(results) != total_turns:
+                raise RuntimeError(
+                    "Parakeet live batch did not return one result per turn."
+                )
+        except Exception as exc:
+            logger.exception("live turn batch failed job_id=%s", job_id)
+            for index in range(1, total_turns + 1):
+                payload = (
+                    ((job_id, index), None, str(exc))
+                    if index == 1
+                    else ((job_id, index), None)
+                )
+                self.signals.live_turn_ready.emit(payload)
+            return
+        for index, result in enumerate(results, start=1):
+            self.signals.live_turn_ready.emit(((job_id, index), result))
 
     def _on_live_turn_future_done(
         self,
         future: concurrent.futures.Future[TranscriptionResult],
         key: tuple[str, int],
     ) -> None:
+        if MainWindow._ignore_terminal_job(self, key[0]):
+            return
         try:
             result = future.result()
         except Exception as exc:
@@ -1923,6 +3274,8 @@ class MainWindow(QMainWindow):
     @Slot(object)
     def _on_live_turn_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
         key, result, *error_parts = payload
+        if MainWindow._ignore_terminal_job(self, key[0]):
+            return
         if key not in self._live_active_turns:
             return
         self._live_active_turns.discard(key)
@@ -1957,6 +3310,8 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_activity_changed(self, activity: ActivityUpdate) -> None:
+        if getattr(self, "_closing", False):
+            return
         self._activity_by_device[(activity.source, activity.device_name)] = activity
         self._refresh_activity_bars()
 
@@ -1966,6 +3321,8 @@ class MainWindow(QMainWindow):
         dialog_id: int,
         job_id: str | None = None,
     ) -> None:
+        if MainWindow._ignore_terminal_job(self, job_id):
+            return
         try:
             result = future.result()
         except Exception as exc:
@@ -1978,45 +3335,70 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_transcription_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
-        self._drain_processing_events()
         if len(payload) == 3:
             output, dialog_id, job_id = payload
         else:
             output, dialog_id = payload
             job_id = None
-        if job_id is not None and job_id in self._streamed_job_ids:
-            self._finish_processing_job(job_id)
-            self._set_status("Прослушивание" if self._listening else "Ожидание")
+        if MainWindow._ignore_terminal_job(self, job_id):
             return
-        results = output if isinstance(output, list) else [output]
-        results = [result for result in results if result.text]
-        if not results:
+        is_live_job = (
+            job_id is not None and job_id in self._live_envelopes_by_job
+        )
+        try:
+            self._drain_processing_events()
+            failed = self._processing_jobs.get(job_id) if job_id is not None else None
+            if is_live_job and failed is not None and failed.stage == "failed":
+                message = failed.detail or "Live transcription could not be saved."
+                self._finish_processing_job(job_id)
+                self._set_status(f"Ошибка сохранения live: {message}")
+                return
+            if job_id is not None and job_id in self._streamed_job_ids:
+                self._finish_processing_job(job_id)
+                self._set_status("Прослушивание" if self._listening else "Ожидание")
+                return
+            results = output if isinstance(output, list) else [output]
+            results = [result for result in results if result.text]
+            if not results:
+                if job_id is not None:
+                    self._finish_processing_job(job_id)
+                self._set_status("Прослушивание" if self._listening else "Ожидание")
+                return
+            if len(results) > 1 or any(result.local_cluster_id is not None for result in results):
+                utterances = self.repository.insert_media_results(
+                    results,
+                    dialog_id,
+                    allow_short_neural_clusters=False,
+                )
+            else:
+                utterances = [self.repository.insert(results[0], dialog_id)]
+            if dialog_id == self._active_dialog_id:
+                for utterance in utterances:
+                    self.chat.append(utterance)
+                    self._append_bubble(utterance)
+                self._scroll_to_bottom()
+            self._load_dialogs(select_dialog_id=self._active_dialog_id, load_chat=False)
+            self._load_speakers()
             if job_id is not None:
                 self._finish_processing_job(job_id)
             self._set_status("Прослушивание" if self._listening else "Ожидание")
-            return
-        if len(results) > 1 or any(result.local_cluster_id is not None for result in results):
-            utterances = self.repository.insert_media_results(results, dialog_id)
-        else:
-            utterances = [self.repository.insert(results[0], dialog_id)]
-        if dialog_id == self._active_dialog_id:
-            for utterance in utterances:
-                self.chat.append(utterance)
-                self._append_bubble(utterance)
-            self._scroll_to_bottom()
-        self._load_dialogs(select_dialog_id=self._active_dialog_id, load_chat=False)
-        self._load_speakers()
-        if job_id is not None:
-            self._finish_processing_job(job_id)
-        self._set_status("Прослушивание" if self._listening else "Ожидание")
+        except Exception as exc:
+            if not is_live_job or job_id is None:
+                raise
+            logger.exception("self live result handling failed job_id=%s", job_id)
+            self._fail_live_job(job_id, str(exc))
 
     @Slot(str)
     def _on_transcription_failed(self, message: str) -> None:
+        if getattr(self, "_closing", False):
+            return
         self._set_status("Transcription error")
         self._show_warning(message)
 
     @Slot(object)
     def _on_media_import_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
+        if getattr(self, "_closing", False):
+            return
         self._drain_processing_events()
         item, result = payload
         self._media_import_done_count += 1
@@ -2049,8 +3431,18 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_media_import_failed(self, payload) -> None:  # type: ignore[no-untyped-def]
+        if getattr(self, "_closing", False):
+            return
         self._drain_processing_events()
         item, message = payload
+        current = self._media_import_current_item
+        if (
+            current is None
+            or current.job_id is None
+            or item.job_id != current.job_id
+        ):
+            logger.info("ignoring orphan media failure job_id=%s", item.job_id)
+            return
         logger.error(
             "media import failed file=%s job_id=%s message=%s",
             item.relative_path.as_posix(),
@@ -2069,11 +3461,421 @@ class MainWindow(QMainWindow):
     def _on_processing_failed(self, payload) -> None:  # type: ignore[no-untyped-def]
         job_id, message = payload
         if job_id:
-            self._mark_job_failed(str(job_id), str(message))
+            value = str(job_id)
+            if MainWindow._ignore_terminal_job(self, value):
+                return
+            if value in self._live_envelopes_by_job:
+                try:
+                    self._mark_job_failed(value, str(message))
+                except Exception:
+                    logger.exception("failed to mark live processing failure job_id=%s", value)
+                finally:
+                    try:
+                        self._finish_processing_job(value)
+                    except Exception:
+                        logger.exception(
+                            "failed to finish live processing failure job_id=%s",
+                            value,
+                        )
+                return
+            self._mark_job_failed(value, str(message))
 
     @Slot(str)
     def _set_status(self, message: str) -> None:
         self.status_label.setText(self._t(message))
+
+    def _cloud_is_authenticated(self) -> bool:
+        auth_client = getattr(self, "auth_client", None)
+        return bool(auth_client is not None and auth_client.is_authenticated)
+
+    def _cloud_processing_active(self) -> bool:
+        return bool(
+            getattr(
+                getattr(self, "processing_settings", None),
+                "location",
+                PROCESSING_LOCAL,
+            )
+            == PROCESSING_CLOUD
+            and not bool(getattr(self, "_auth_in_progress", False))
+            and MainWindow._cloud_is_authenticated(self)
+            and getattr(self, "cloud_processing", None) is not None
+        )
+
+    def _cloud_routing_active(self) -> bool:
+        if self._listening or self._live_stopping or self._importing_media:
+            return bool(self._cloud_operation_active)
+        return self._cloud_processing_active()
+
+    @Slot()
+    def _restore_cloud_session(self) -> None:
+        if self._closing or self.auth_client is None or self._auth_in_progress:
+            self._update_account_button()
+            return
+        self._auth_in_progress = True
+        self._update_account_button()
+        self._refresh_transport_state()
+        future = self._cloud_executor.submit(self.auth_client.restore)
+        future.add_done_callback(
+            lambda completed: self._emit_auth_future(completed, prompt_switch=False)
+        )
+
+    @Slot()
+    def _account_button_clicked(self) -> None:
+        if self._cloud_is_authenticated():
+            self._show_account_dialog()
+            return
+        self._start_cloud_login(prompt_switch=True)
+
+    def _start_cloud_login(self, *, prompt_switch: bool) -> None:
+        if self._closing or self._auth_in_progress:
+            return
+        if self._is_busy():
+            self._show_info("Завершите текущую обработку перед входом.")
+            return
+        if self.auth_client is None:
+            detail = self._cloud_config_error or self._t(
+                "Облачная авторизация недоступна в этой сборке."
+            )
+            self._show_warning(str(detail))
+            return
+        self._pending_cloud_switch = bool(prompt_switch)
+        self._auth_in_progress = True
+        self._set_status("Ожидание авторизации в браузере")
+        self._update_account_button()
+        self._refresh_transport_state()
+        future = self._cloud_executor.submit(self.auth_client.login)
+        future.add_done_callback(
+            lambda completed: self._emit_auth_future(completed, prompt_switch=True)
+        )
+
+    def _emit_auth_future(
+        self,
+        future: concurrent.futures.Future[object],
+        *,
+        prompt_switch: bool,
+    ) -> None:
+        try:
+            session = future.result()
+        except Exception as exc:
+            try:
+                self.signals.auth_failed.emit((exc, prompt_switch))
+            except RuntimeError:
+                pass
+            return
+        try:
+            self.signals.auth_completed.emit((session, prompt_switch))
+        except RuntimeError:
+            pass
+
+    @Slot(object)
+    def _on_auth_completed(self, payload: object) -> None:
+        if getattr(self, "_closing", False):
+            return
+        self._auth_in_progress = False
+        session, requested_prompt = (
+            payload if isinstance(payload, tuple) and len(payload) == 2 else (payload, False)
+        )
+        self._update_account_button()
+        self._refresh_transport_state()
+        if session is None or not self._cloud_is_authenticated():
+            if self.processing_settings.location == PROCESSING_CLOUD:
+                self._set_processing_location(PROCESSING_LOCAL)
+            self._set_status("Ожидание")
+            return
+        self._auth_generation = getattr(self, "_auth_generation", 0) + 1
+        session_user = getattr(session, "user", None)
+        subject = str(getattr(session_user, "subject", "") or "").strip()
+        if subject and self.cloud_processing is not None:
+            self.cloud_processing.account_key = subject
+        self._set_status("Авторизация выполнена")
+        self._refresh_settings_summary()
+        self._load_cloud_profile()
+        should_prompt = bool(requested_prompt or self._pending_cloud_switch)
+        self._pending_cloud_switch = False
+        if (
+            should_prompt
+            and self.processing_settings.location != PROCESSING_CLOUD
+            and self._confirm(
+                "Авторизация выполнена. Использовать облачную обработку "
+                "транскрибации и саммери?"
+            )
+        ):
+            self._set_processing_location(PROCESSING_CLOUD)
+        storage_warning = getattr(session, "storage_warning", None)
+        if storage_warning:
+            self._show_info(
+                "Безопасное системное хранилище недоступно. "
+                "Авторизация сохранена только до закрытия приложения."
+            )
+
+    @Slot(object)
+    def _on_auth_failed(self, error: object) -> None:
+        if self._closing:
+            return
+        interactive = True
+        if isinstance(error, tuple) and len(error) == 2:
+            error, interactive = error
+        self._auth_in_progress = False
+        self._pending_cloud_switch = False
+        self._update_account_button()
+        self._refresh_transport_state()
+        if not interactive:
+            logger.warning("cloud session restore failed: %s", error)
+            self._set_status("Облако недоступно · локальный режим")
+            self._refresh_settings_summary()
+            return
+        self._set_status("Авторизация не выполнена")
+        message = getattr(error, "message", None) or str(error)
+        code = getattr(error, "code", "")
+        if code == "AUTHORIZATION_DENIED":
+            message = "Авторизация отменена. Локальная обработка остаётся активной."
+        self._show_warning(str(message))
+
+    def _load_cloud_profile(self, *, force: bool = False) -> None:
+        if (
+            self._closing
+            or self.cloud_api is None
+            or not self._cloud_is_authenticated()
+        ):
+            return
+        if self._cloud_profile_loading:
+            return
+        if not force and time.monotonic() - self._cloud_profile_loaded_at < 5.0:
+            return
+        self._cloud_profile_loading = True
+        generation = self._auth_generation
+        session = self.auth_client.session if self.auth_client is not None else None
+        subject = str(getattr(getattr(session, "user", None), "subject", "") or "")
+        future = self._cloud_executor.submit(self.cloud_api.request, "GET", "/v1/me")
+
+        def completed(result: concurrent.futures.Future[object]) -> None:
+            try:
+                payload = result.result()
+            except Exception as exc:
+                try:
+                    self.signals.cloud_profile_failed.emit(
+                        (generation, subject, exc)
+                    )
+                except RuntimeError:
+                    pass
+                return
+            try:
+                self.signals.cloud_profile_loaded.emit(
+                    (generation, subject, payload)
+                )
+            except RuntimeError:
+                pass
+
+        future.add_done_callback(completed)
+
+    @Slot(object)
+    def _on_cloud_profile_loaded(self, payload: object) -> None:
+        if self._closing:
+            return
+        if isinstance(payload, tuple) and len(payload) == 3:
+            generation, subject, payload = payload
+            if not self._cloud_profile_response_is_current(generation, subject):
+                self._cloud_profile_loading = False
+                if self._cloud_is_authenticated():
+                    QTimer.singleShot(
+                        0,
+                        lambda: self._load_cloud_profile(force=True),
+                    )
+                return
+        self._cloud_profile_loading = False
+        self._cloud_profile_loaded_at = time.monotonic()
+        self._cloud_profile = dict(payload) if isinstance(payload, dict) else {}
+        self._update_account_button()
+
+    @Slot(object)
+    def _on_cloud_profile_failed(self, error: object) -> None:
+        if self._closing:
+            return
+        if isinstance(error, tuple) and len(error) == 3:
+            generation, subject, error = error
+            if not self._cloud_profile_response_is_current(generation, subject):
+                self._cloud_profile_loading = False
+                if self._cloud_is_authenticated():
+                    QTimer.singleShot(
+                        0,
+                        lambda: self._load_cloud_profile(force=True),
+                    )
+                return
+        self._cloud_profile_loading = False
+        logger.warning("failed to load cloud profile: %s", error)
+        if getattr(error, "status_code", None) == 401:
+            self._cloud_operation_active = False
+            self._set_processing_location(PROCESSING_LOCAL)
+            self._auth_generation = getattr(self, "_auth_generation", 0) + 1
+            self._cloud_profile = {}
+            self._cloud_profile_loaded_at = 0.0
+            if self.auth_client is not None:
+                self._auth_in_progress = True
+                future = self._cloud_executor.submit(self.auth_client.logout)
+                future.add_done_callback(
+                    lambda completed: self._emit_auth_future(
+                        completed,
+                        prompt_switch=False,
+                    )
+                )
+            self._update_account_button()
+            self._refresh_transport_state()
+
+    def _cloud_profile_response_is_current(
+        self,
+        generation: object,
+        subject: object,
+    ) -> bool:
+        if generation != getattr(self, "_auth_generation", 0):
+            return False
+        session = self.auth_client.session if self.auth_client is not None else None
+        current_subject = str(
+            getattr(getattr(session, "user", None), "subject", "") or ""
+        )
+        return str(subject) == current_subject
+
+    def _update_account_button(self) -> None:
+        if not hasattr(self, "account_button"):
+            return
+        if self._auth_in_progress:
+            self.account_button.setText(self._t("… Вход"))
+            self.account_button.setEnabled(False)
+            return
+        self.account_button.setEnabled(True)
+        if not self._cloud_is_authenticated():
+            self.account_button.setText(self._t("Войти"))
+            self.account_button.setToolTip(self._t("Войти в аккаунт"))
+            return
+        claims = self._cloud_profile.get("claims")
+        preferred = ""
+        if isinstance(claims, dict):
+            preferred = str(
+                claims.get("preferred_username")
+                or claims.get("name")
+                or ""
+            ).strip()
+        self.account_button.setText("👤")
+        self.account_button.setToolTip(
+            self._t(f"Аккаунт: {preferred}" if preferred else "Открыть аккаунт")
+        )
+
+    @Slot()
+    def _show_account_dialog(self) -> None:
+        if not self._cloud_is_authenticated():
+            self._start_cloud_login(prompt_switch=True)
+            return
+        dialog = self._make_popup_dialog()
+        dialog.setObjectName("accountDialog")
+        dialog.setWindowTitle(self._t("Аккаунт"))
+        layout = self._make_popup_layout(dialog)
+        title = QLabel(self._t("Профиль пользователя"))
+        title.setObjectName("sectionTitle")
+        layout.addWidget(title)
+
+        claims = self._cloud_profile.get("claims")
+        claims = claims if isinstance(claims, dict) else {}
+        session = self.auth_client.session if self.auth_client is not None else None
+        session_user = getattr(session, "user", None)
+        name = str(
+            claims.get("name")
+            or claims.get("preferred_username")
+            or getattr(session_user, "name", "")
+            or self._t("Пользователь")
+        )
+        email = str(claims.get("email") or getattr(session_user, "email", "") or "—")
+        usage = self._cloud_profile.get("usage")
+        usage = usage if isinstance(usage, dict) else {}
+        entitlement = str(
+            usage.get("entitlement")
+            or self._cloud_profile.get("entitlement")
+            or "—"
+        )
+        remaining = usage.get("tokens_remaining")
+        if "tokens_remaining" not in usage:
+            remaining_label = "—"
+        elif remaining is None:
+            remaining_label = self._t("Без ограничений")
+        else:
+            remaining_label = str(remaining)
+        profile_form = QFormLayout()
+        profile_form.addRow(self._t("Имя"), self._make_popup_label(name))
+        profile_form.addRow(self._t("Email"), self._make_popup_label(email))
+        profile_form.addRow(self._t("Тариф"), self._make_popup_label(entitlement))
+        profile_form.addRow(
+            self._t("Осталось токенов"),
+            self._make_popup_label(remaining_label),
+        )
+        layout.addLayout(profile_form)
+        if not self._cloud_profile:
+            hint = self._make_popup_label(self._t("Данные аккаунта загружаются…"))
+            hint.setObjectName("settingsHint")
+            layout.addWidget(hint)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.button(QDialogButtonBox.Close).setText(self._t("Закрыть"))
+        logout_button = buttons.addButton(
+            self._t("Выйти"), QDialogButtonBox.DestructiveRole
+        )
+        logout_button.setObjectName("logoutButton")
+        logout_button.setEnabled(not self._is_busy())
+        if self._is_busy():
+            logout_button.setToolTip(
+                self._t("Завершите текущую обработку перед выходом")
+            )
+        buttons.rejected.connect(dialog.reject)
+        buttons.button(QDialogButtonBox.Close).clicked.connect(dialog.reject)
+        logout_button.clicked.connect(dialog.accept)
+        layout.addWidget(buttons)
+        accepted = bool(self._exec_popup(dialog))
+        if accepted and not self._is_busy():
+            self._logout_cloud_account()
+
+    def _logout_cloud_account(self) -> None:
+        if self.auth_client is None:
+            return
+        self._set_processing_location(PROCESSING_LOCAL)
+        self._auth_generation = getattr(self, "_auth_generation", 0) + 1
+        self._cloud_profile = {}
+        self._cloud_profile_loaded_at = 0.0
+        auth_client = self.auth_client
+        self._auth_in_progress = True
+        future = self._cloud_executor.submit(auth_client.logout)
+        future.add_done_callback(
+            lambda completed: self._emit_auth_future(completed, prompt_switch=False)
+        )
+        self._update_account_button()
+        self._refresh_transport_state()
+        self._set_status("Выход из аккаунта…")
+
+    def _set_processing_location(self, location: str) -> None:
+        normalized = ProcessingSettings(location=location).normalized()
+        self.processing_settings = normalized
+        save_processing_settings(normalized)
+        self._refresh_settings_summary()
+
+    def _offer_local_processing(self, error: object, *, action: str) -> bool:
+        code = str(getattr(error, "code", "") or "")
+        message = str(getattr(error, "message", None) or error)
+        quota_failure = code in {
+            "MONTHLY_AUDIO_QUOTA_EXCEEDED",
+            "MONTHLY_SUMMARY_TOKEN_QUOTA_EXCEEDED",
+            "REMOTE_CREDITS_EXHAUSTED",
+        }
+        lead = (
+            "Лимит облачной обработки исчерпан."
+            if quota_failure
+            else f"Облачная обработка недоступна: {message}"
+        )
+        if quota_failure and hasattr(self, "_load_cloud_profile"):
+            self._load_cloud_profile(force=True)
+        if not self._confirm(
+            f"{lead}\n\nПродолжить {action} локально?"
+        ):
+            return False
+        self._cloud_operation_active = False
+        self._set_processing_location(PROCESSING_LOCAL)
+        self._set_status("Включена локальная обработка")
+        return True
 
     def _show_info(self, message: str) -> None:
         self._show_message(QMessageBox.Information, message)
@@ -2190,6 +3992,8 @@ class MainWindow(QMainWindow):
             return "summary_model_loading"
         if self._summary_running:
             return "summary_running"
+        if self._live_stopping:
+            return "live_draining"
         if self._listening:
             return "listening"
         if self._importing_media and self._import_stop_requested:
@@ -2201,10 +4005,14 @@ class MainWindow(QMainWindow):
         return "idle"
 
     def _is_busy(self) -> bool:
-        return self._ui_state() != "idle"
+        return self._ui_state() != "idle" or bool(
+            getattr(self, "_auth_in_progress", False)
+        )
 
     @Slot()
     def _start_or_resume(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._ui_state() == "import_paused":
             self._resume_media_import()
             return
@@ -2221,16 +4029,41 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _stop_current_work(self) -> None:
-        if self._active_model_download_job_id is not None:
-            self.model_download_service.cancel(self._active_model_download_job_id)
-            self._active_model_download_job_id = None
-            self._pending_stt_download = None
-            self._pending_after_model_load = None
+        if self._model_loading:
+            failed_live_mode = self._model_load_is_live
+            had_local_fallback = self._pending_model_load_failure is not None
+            if self._model_install_cancel_event is not None:
+                self._model_install_cancel_event.set()
+            if self._model_install_future is not None:
+                self._model_install_future.cancel()
+            if self._active_model_download_job_id is not None:
+                self.model_download_service.cancel(
+                    self._active_model_download_job_id
+                )
+            if self._model_preload_future is not None:
+                self._model_preload_future.cancel()
+            self._invalidate_model_load_callbacks()
+            try:
+                self._stop_worker_service(self.transcription, force=True)
+            except Exception:
+                logger.exception("failed to stop cancelled model preload")
+            self._preloaded_model_keys.clear()
             self._finish_model_load_ui()
-            self._set_status("Загрузка модели остановлена; прогресс сохранён")
+            self._recreate_transcription_after_model_load_failure(
+                live_mode=failed_live_mode
+            )
+            self._reject_pending_model_load(
+                "Подготовка локальной модели остановлена."
+            )
+            if not had_local_fallback:
+                self._set_status(
+                    "Загрузка модели остановлена; прогресс сохранён"
+                )
             return
         if self._listening:
             self.stop_listening()
+            return
+        if self._live_stopping:
             return
         if self._summary_running:
             self._request_stop_summary()
@@ -2248,13 +4081,17 @@ class MainWindow(QMainWindow):
         state = self._ui_state()
         has_dialog = self._active_dialog_id is not None
         idle = state == "idle"
+        auth_idle = not self._auth_in_progress
+        operation_idle = idle and auth_idle
+        editing = self._edit_session is not None
+        action_idle = operation_idle and not editing
         content_available = state in {
             "idle",
             "model_downloading",
             "summary_model_loading",
         }
         self.start_button.setEnabled(
-            (idle and has_dialog) or state == "import_paused"
+            (action_idle and has_dialog) or state == "import_paused"
         )
         self.pause_button.setEnabled(state == "import_running")
         self.stop_button.setEnabled(
@@ -2268,18 +4105,25 @@ class MainWindow(QMainWindow):
                 "summary_model_loading",
             }
         )
-        self.recognize_button.setEnabled(idle)
-        self.new_dialog_button.setEnabled(idle)
-        self.rename_dialog_button.setEnabled(idle and has_dialog)
-        self.delete_dialog_button.setEnabled(idle and has_dialog)
+        self.recognize_button.setEnabled(operation_idle)
+        self.new_dialog_button.setEnabled(operation_idle)
+        self.dialog_list.setEnabled(
+            not self._listening
+            and not self._live_stopping
+            and not self._importing_media
+        )
+        self.rename_dialog_button.setEnabled(operation_idle and has_dialog)
+        self.delete_dialog_button.setEnabled(operation_idle and has_dialog)
         self._refresh_export_controls(content_available, has_dialog)
-        self._refresh_summary_controls(idle, has_dialog)
-        self.model_combo.setEnabled(idle)
-        self.settings_button.setEnabled(idle)
-        self.rename_speaker_button.setEnabled(idle)
-        self.merge_speakers_button.setEnabled(idle)
-        self.delete_speaker_button.setEnabled(idle)
+        self._refresh_summary_controls(operation_idle, has_dialog)
+        self.model_combo.setEnabled(action_idle)
+        self.settings_button.setEnabled(operation_idle)
+        self.rename_speaker_button.setEnabled(action_idle)
+        self.merge_speakers_button.setEnabled(action_idle)
+        self.delete_speaker_button.setEnabled(action_idle)
         self.refresh_speakers_button.setEnabled(not self._model_loading)
+        for bubble in self._chat_bubbles_by_utterance_id.values():
+            bubble.edit_button.setEnabled(action_idle)
         if state == "import_paused":
             self.start_button.setToolTip(self._t("Продолжить распознавание файла"))
         elif idle:
@@ -2297,6 +4141,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _open_settings_dialog(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Настройки можно менять только когда запись и импорт остановлены.")
             return
@@ -2358,6 +4204,33 @@ class MainWindow(QMainWindow):
         interface_form.addRow("Язык интерфейса", interface_language_combo)
         layout.addLayout(interface_form)
 
+        processing_title = QLabel("Обработка данных")
+        processing_title.setObjectName("sectionTitle")
+        layout.addWidget(processing_title)
+        processing_form = QFormLayout()
+        processing_form.setLabelAlignment(Qt.AlignLeft)
+        processing_form.setFormAlignment(Qt.AlignTop)
+        processing_form.setHorizontalSpacing(18)
+        processing_form.setVerticalSpacing(12)
+        processing_location_combo = QComboBox()
+        processing_location_combo.setObjectName("processingLocationCombo")
+        processing_location_combo.addItem("Локально", PROCESSING_LOCAL)
+        processing_location_combo.addItem("В облаке", PROCESSING_CLOUD)
+        processing_index = processing_location_combo.findData(
+            self.processing_settings.location
+        )
+        processing_location_combo.setCurrentIndex(max(0, processing_index))
+        processing_form.addRow("Место обработки", processing_location_combo)
+        processing_hint = QLabel(
+            "Облачный режим передаёт батчи аудио и полный текст "
+            "саммери в Pretty Listener Cloud. Локальный режим "
+            "работает без авторизации."
+        )
+        processing_hint.setObjectName("settingsHint")
+        processing_hint.setWordWrap(True)
+        processing_form.addRow("", processing_hint)
+        layout.addLayout(processing_form)
+
         title = QLabel("Распознавание речи")
         title.setObjectName("sectionTitle")
         layout.addWidget(title)
@@ -2369,10 +4242,27 @@ class MainWindow(QMainWindow):
         form.setVerticalSpacing(12)
 
         model_combo = QComboBox()
-        model_combo.addItems(list(MODEL_CHOICES))
-        model_combo.setCurrentText(self.transcription_settings.model_size)
+        model_combo.setObjectName("transcriptionModelCombo")
+        for model_spec in TRANSCRIPTION_MODEL_SPECS:
+            model_combo.addItem(model_spec.label, model_spec.model_id)
+        model_index = model_combo.findData(self.transcription_settings.model_size)
+        model_combo.setCurrentIndex(max(0, model_index))
+
+        live_model_combo = QComboBox()
+        live_model_combo.setObjectName("liveTranscriptionModelCombo")
+        for model_spec in TRANSCRIPTION_MODEL_SPECS:
+            if model_spec.backend == TRANSCRIPTION_BACKEND_NEMO_SPEECH:
+                continue
+            live_model_combo.addItem(model_spec.label, model_spec.model_id)
+        live_model_index = live_model_combo.findData(
+            self.transcription_settings.live_model_size
+        )
+        if live_model_index < 0:
+            live_model_index = live_model_combo.findData(DEFAULT_LIVE_MODEL_SIZE)
+        live_model_combo.setCurrentIndex(max(0, live_model_index))
 
         device_combo = QComboBox()
+        device_combo.setObjectName("sttDeviceCombo")
         device_choices = list_whisper_devices()
         choices_by_id = {choice.id: choice for choice in device_choices}
         for choice in device_choices:
@@ -2392,14 +4282,42 @@ class MainWindow(QMainWindow):
         device_combo.setCurrentIndex(max(0, current_index))
 
         workers_spin = QSpinBox()
+        workers_spin.setObjectName("sttWorkersSpin")
         workers_spin.setRange(1, cpu_worker_limit())
         initial_recommended = self._settings_recommended_workers(
             self.transcription_settings.model_size,
-            self._whisper_runtime,
+            self._runtime_for_model(self.transcription_settings.model_size),
         )
         workers_spin.setValue(
             self.transcription_settings.worker_limit or initial_recommended
         )
+
+        diarization_combo = QComboBox()
+        diarization_combo.setObjectName("diarizationBackendCombo")
+        diarization_combo.addItem(
+            "Community-1 (рекомендуется)",
+            DIARIZATION_COMMUNITY,
+        )
+        diarization_combo.addItem(
+            "ONNX алгоритм",
+            DIARIZATION_LEGACY,
+        )
+        diarization_index = diarization_combo.findData(
+            self.transcription_settings.diarization_backend
+        )
+        diarization_combo.setCurrentIndex(max(0, diarization_index))
+        from .community_install import verify_community_install
+
+        community_status = verify_community_install()
+        diarization_status = QLabel(
+            "Community-1 установлен"
+            if community_status.get("ready")
+            else "Community-1 не установлен: используйте команду установки"
+        )
+        diarization_status.setObjectName(
+            "settingsHint" if community_status.get("ready") else "settingsWarning"
+        )
+        diarization_status.setWordWrap(True)
 
         runtime_value = QLabel("")
         runtime_value.setObjectName("settingsHint")
@@ -2411,9 +4329,12 @@ class MainWindow(QMainWindow):
         warning_value.setObjectName("settingsWarning")
         warning_value.setWordWrap(True)
 
-        form.addRow("Модель STT", model_combo)
+        form.addRow("Модель файлов", model_combo)
+        form.addRow("Модель live", live_model_combo)
         form.addRow("Железо STT", device_combo)
         form.addRow("Процессы STT", workers_spin)
+        form.addRow("Диаризация файлов", diarization_combo)
+        form.addRow("", diarization_status)
         form.addRow("Backend STT", runtime_value)
         form.addRow("Расчёт STT", recommendation_value)
         form.addRow("Память STT", memory_value)
@@ -2498,6 +4419,7 @@ class MainWindow(QMainWindow):
         summary_form.setVerticalSpacing(12)
 
         summary_model_combo = QComboBox()
+        summary_model_combo.setObjectName("summaryModelCombo")
         summary_model_combo.addItem("Авто (подобрать при подготовке)    —", SUMMARY_MODEL_AUTO)
         for spec in summary_model_specs():
             summary_model_combo.addItem(spec.combo_label, spec.name)
@@ -2512,11 +4434,27 @@ class MainWindow(QMainWindow):
         )
         summary_model_combo.setCurrentIndex(max(0, summary_model_index))
 
+        summary_context_spin = QSpinBox()
+        summary_context_spin.setObjectName("summaryContextSpin")
+        summary_context_spin.setRange(
+            SUMMARY_MIN_CONTEXT_TOKENS,
+            SUMMARY_MAX_CONTEXT_TOKENS,
+        )
+        summary_context_spin.setSingleStep(1024)
+        summary_context_spin.setSuffix(" токенов")
+        summary_context_spin.setKeyboardTracking(False)
+        summary_context_spin.setValue(self.summary_settings.context_tokens)
+        summary_context_spin.setToolTip(
+            "Больший контекст вмещает больше текста, но увеличивает "
+            "расход RAM/VRAM на KV-кэш и может замедлить генерацию."
+        )
+
         summary_device_choices = self._summary_device_choices(device_choices)
         summary_choices_by_id = {
             choice.id: choice for choice in summary_device_choices
         }
         summary_device_combo = QComboBox()
+        summary_device_combo.setObjectName("summaryDeviceCombo")
         for choice in summary_device_choices:
             summary_device_combo.addItem(choice.label, choice.id)
             row = summary_device_combo.count() - 1
@@ -2580,17 +4518,23 @@ class MainWindow(QMainWindow):
         summary_backend_value = QLabel("")
         summary_backend_value.setObjectName("settingsHint")
         summary_memory_value = QLabel("")
-        summary_memory_value.setObjectName("settingsHint")
+        summary_memory_value.setObjectName("summaryMemoryValue")
+        summary_memory_value.setWordWrap(True)
+        summary_context_value = QLabel("")
+        summary_context_value.setObjectName("summaryContextValue")
+        summary_context_value.setWordWrap(True)
         summary_warning_value = QLabel("")
-        summary_warning_value.setObjectName("settingsWarning")
+        summary_warning_value.setObjectName("summaryWarningValue")
         summary_warning_value.setWordWrap(True)
 
         summary_form.addRow("Модель AI", summary_model_combo)
+        summary_form.addRow("Контекст модели", summary_context_spin)
         summary_form.addRow("Загрузка AI", summary_download_widget)
         summary_form.addRow("Железо AI", summary_device_combo)
         summary_form.addRow("Локальный GGUF", summary_gguf_widget)
         summary_form.addRow("Оценка", summary_backend_value)
         summary_form.addRow("Память", summary_memory_value)
+        summary_form.addRow("Распределение", summary_context_value)
         summary_form.addRow("", summary_warning_value)
         summary_models_layout.addLayout(summary_form)
 
@@ -2670,6 +4614,12 @@ class MainWindow(QMainWindow):
             choice_id = summary_device_combo.currentData()
             return summary_choices_by_id.get(str(choice_id))
 
+        def selected_model() -> str:
+            return str(model_combo.currentData() or DEFAULT_MODEL_SIZE)
+
+        def selected_live_model() -> str:
+            return str(live_model_combo.currentData() or DEFAULT_LIVE_MODEL_SIZE)
+
         def selected_summary_spec_for_actions():
             choice = selected_summary_device_choice()
             device_mode = choice.device_mode if choice is not None else DEVICE_AUTO
@@ -2679,32 +4629,59 @@ class MainWindow(QMainWindow):
                 return summary_model_by_name(model_name), False
             return recommend_summary_model(device_mode, device_index).spec, True
 
-        def selected_runtime() -> WhisperRuntime:
+        def selected_runtime(model_size: str | None = None) -> WhisperRuntime:
+            model = model_size or selected_model()
+            if (
+                transcription_model_spec(model).backend
+                == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+            ):
+                return parakeet_runtime_descriptor()
             choice = selected_device_choice()
             if choice is None or choice.device_mode == "auto":
-                return resolve_whisper_runtime(model_combo.currentText(), DEVICE_AUTO)
+                return resolve_whisper_runtime(model, DEVICE_AUTO)
             if choice.device_mode == "cpu":
-                return resolve_whisper_runtime(model_combo.currentText(), DEVICE_CPU)
+                return resolve_whisper_runtime(model, DEVICE_CPU)
             if choice.device_mode == "cuda":
                 return resolve_whisper_runtime(
-                    model_combo.currentText(),
+                    model,
                     DEVICE_CUDA,
                     choice.device_index,
                 )
             return WhisperRuntime(reason="Unsupported device selected")
 
         def refresh_preview(reset_workers: bool = False) -> None:
-            runtime = selected_runtime()
-            model = model_combo.currentText()
+            model = selected_model()
+            runtime = selected_runtime(model)
+            live_runtime = selected_runtime(selected_live_model())
+            is_parakeet = (
+                transcription_model_spec(model).backend
+                == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+            )
+            if is_parakeet:
+                device_combo.setToolTip(
+                    "Parakeet для файлов работает на CPU. "
+                    "Выбранная CUDA GPU применяется к live Whisper."
+                )
+            else:
+                device_combo.setToolTip("")
             recommended = self._settings_recommended_workers(model, runtime)
-            if reset_workers:
-                workers_spin.blockSignals(True)
+            workers_were_blocked = workers_spin.blockSignals(True)
+            workers_spin.setMaximum(1 if is_parakeet else cpu_worker_limit())
+            if reset_workers or is_parakeet:
                 workers_spin.setValue(recommended)
-                workers_spin.blockSignals(False)
+            workers_spin.blockSignals(workers_were_blocked)
             chosen = workers_spin.value()
             effective = self._transcription_worker_count(model, runtime, chosen)
-            runtime_value.setText(runtime.label)
-            runtime_value.setToolTip(runtime.reason)
+            if is_parakeet:
+                runtime_value.setText(
+                    f"Файлы: {runtime.label} · Live: {live_runtime.label}"
+                )
+                runtime_value.setToolTip(
+                    f"Файлы: {runtime.reason}\nLive: {live_runtime.reason}"
+                )
+            else:
+                runtime_value.setText(runtime.label)
+                runtime_value.setToolTip(runtime.reason)
             recommendation_value.setText(
                 f"рекомендуется {recommended} · целевой максимум {effective} · adaptive 1→{effective}"
             )
@@ -2712,7 +4689,12 @@ class MainWindow(QMainWindow):
                 f"примерно {self._format_size_mb(transcription_model_memory_mb(model) * chosen)} RAM "
                 f"при {chosen} процессах"
             )
-            if chosen > recommended:
+            if is_parakeet:
+                warning_value.setText(
+                    "Parakeet использует один CPU-процесс для файлов. "
+                    "Live Whisper использует выбранную CUDA GPU."
+                )
+            elif chosen > recommended:
                 warning_value.setText(
                     "Вы выбрали больше процессов, чем рекомендует RAM guard. "
                     "Импорт начнёт с 1 worker и будет повышать лимит постепенно. "
@@ -2722,7 +4704,33 @@ class MainWindow(QMainWindow):
                 warning_value.setText("")
             self._localize_widget_tree(dialog)
 
+        def format_summary_memory(estimate) -> str:  # type: ignore[no-untyped-def]
+            breakdown = (
+                f"модель {self._format_size_mb(estimate.model_memory_mb)} + "
+                f"KV-кэш {self._format_size_mb(estimate.kv_cache_memory_mb)} + "
+                f"runtime {self._format_size_mb(estimate.runtime_memory_mb)} = "
+                f"пик {self._format_size_mb(estimate.peak_memory_mb)}"
+            )
+            capacity = (
+                f"запас {self._format_size_mb(estimate.safety_reserve_mb)} · "
+                f"безопасно нужно "
+                f"{self._format_size_mb(estimate.required_available_mb)} свободно"
+            )
+            available: list[str] = []
+            if estimate.available_memory_mb is not None:
+                available.append(
+                    f"RAM {self._format_size_mb(estimate.available_memory_mb)}"
+                )
+            if estimate.selected_vram_mb is not None:
+                available.append(
+                    f"VRAM {self._format_size_mb(estimate.selected_vram_mb)}"
+                )
+            if available:
+                capacity += f" · сейчас {' / '.join(available)}"
+            return f"{breakdown}\n{capacity}"
+
         def refresh_summary_preview() -> None:
+            context_policy = summary_context_policy(summary_context_spin.value())
             if summary_tabs.currentIndex() == 1:
                 profile = api_profile_from_controls()
                 provider = summary_api_provider_by_id(profile.provider)
@@ -2731,6 +4739,12 @@ class MainWindow(QMainWindow):
                 )
                 summary_memory_value.setText(
                     f"context budget: {profile.context_budget_chars} символов"
+                )
+                summary_context_value.setText(
+                    f"локальный профиль: {context_policy.context_tokens} токенов · "
+                    f"вход ≤ {context_policy.max_prompt_tokens('extract')} · "
+                    f"ответ ≤ {context_policy.extract.max_output_tokens} · "
+                    f"запас {context_policy.safety_tokens}"
                 )
                 if not profile.api_key:
                     summary_warning_value.setText("Для API-саммери нужен API key.")
@@ -2754,6 +4768,8 @@ class MainWindow(QMainWindow):
                 device_mode,
                 device_index,
                 stt_runtime_label=selected_runtime().label,
+                context_tokens=context_policy.context_tokens,
+                model_path=summary_gguf_path_edit.text().strip() or None,
             )
             backend_label = self._summary_backend_label(effective_backend)
             if recommendation is None:
@@ -2762,8 +4778,12 @@ class MainWindow(QMainWindow):
                 summary_backend_value.setText(
                     f"{backend_label} · {estimate.label} · будет выбрана {spec.label}"
                 )
-            summary_memory_value.setText(
-                f"примерно {self._format_size_mb(spec.estimated_memory_mb)} RAM/VRAM"
+            summary_memory_value.setText(format_summary_memory(estimate))
+            summary_context_value.setText(
+                f"{context_policy.context_tokens} токенов · "
+                f"вход ≤ {context_policy.max_prompt_tokens('extract')} · "
+                f"ответ ≤ {context_policy.extract.max_output_tokens} · "
+                f"запас {context_policy.safety_tokens}"
             )
             if recommendation is not None:
                 summary_warning_value.setText(
@@ -2896,12 +4916,14 @@ class MainWindow(QMainWindow):
                 "Для генерации саммери сервис Ollama должен отвечать."
             ):
                 return
-            summary_settings = SummarySettings(
+            summary_settings = replace(
+                self.summary_settings,
                 backend=SUMMARY_BACKEND_OLLAMA,
                 model_name=spec.name,
                 device_mode=summary_choice.device_mode,
                 device_index=summary_choice.device_index,
                 local_gguf_path=None,
+                context_tokens=summary_context_spin.value(),
             ).normalized()
             self._apply_summary_settings(summary_settings)
             dialog.accept()
@@ -2914,11 +4936,15 @@ class MainWindow(QMainWindow):
             )
 
         model_combo.currentTextChanged.connect(lambda *_: refresh_preview(True))
+        live_model_combo.currentTextChanged.connect(lambda *_: refresh_preview(True))
         device_combo.currentIndexChanged.connect(lambda *_: refresh_preview(True))
         workers_spin.valueChanged.connect(lambda *_: refresh_preview(False))
         model_combo.currentTextChanged.connect(lambda *_: refresh_summary_preview())
         device_combo.currentIndexChanged.connect(lambda *_: refresh_summary_preview())
         summary_model_combo.currentIndexChanged.connect(
+            lambda *_: refresh_summary_preview()
+        )
+        summary_context_spin.valueChanged.connect(
             lambda *_: refresh_summary_preview()
         )
         summary_tabs.currentChanged.connect(lambda *_: refresh_summary_preview())
@@ -2945,6 +4971,17 @@ class MainWindow(QMainWindow):
             if self._is_busy():
                 self._show_info("Остановите текущую операцию перед применением настроек.")
                 return
+            selected_processing_location = str(
+                processing_location_combo.currentData()
+            )
+            cloud_login_requested = (
+                selected_processing_location == PROCESSING_CLOUD
+                and not self._cloud_is_authenticated()
+            )
+            if cloud_login_requested:
+                # Preserve every other setting applied in this dialog. Cloud
+                # remains a pending intent until browser authentication succeeds.
+                selected_processing_location = PROCESSING_LOCAL
             choice = selected_device_choice()
             if choice is None or not choice.enabled:
                 self._show_warning("Выбранное устройство не поддерживается.")
@@ -2954,7 +4991,7 @@ class MainWindow(QMainWindow):
                 self._show_warning("Выбранное AI-устройство не поддерживается.")
                 return
             runtime = selected_runtime()
-            model = model_combo.currentText()
+            model = selected_model()
             recommended = self._settings_recommended_workers(model, runtime)
             if workers_spin.value() > recommended and not self._confirm(
                 "Выбранное количество процессов выше безопасной рекомендации.\n"
@@ -2978,6 +5015,8 @@ class MainWindow(QMainWindow):
                     summary_choice.device_mode,
                     summary_choice.device_index,
                     stt_runtime_label=runtime.label,
+                    context_tokens=summary_context_spin.value(),
+                    model_path=summary_gguf_path_edit.text().strip() or None,
                 )
                 if summary_estimate.warning and not self._confirm(
                     "Выбранная AI-модель может быть тяжёлой для текущего железа.\n\n"
@@ -3001,9 +5040,11 @@ class MainWindow(QMainWindow):
                     return
             settings = TranscriptionSettings(
                 model_size=model,
+                live_model_size=selected_live_model(),
                 device_mode=choice.device_mode,
                 device_index=choice.device_index,
                 worker_limit=workers_spin.value(),
+                diarization_backend=str(diarization_combo.currentData()),
             ).normalized()
             download_settings = ModelDownloadSettings(
                 route_mode=str(download_route_combo.currentData()),
@@ -3023,6 +5064,7 @@ class MainWindow(QMainWindow):
                     active_api_provider["id"]
                 ).provider_id,
                 api_profiles=api_profiles,
+                context_tokens=summary_context_spin.value(),
             ).normalized()
             ui_settings = replace(
                 self.ui_settings,
@@ -3034,11 +5076,12 @@ class MainWindow(QMainWindow):
             )
             old_key = self._model_key(
                 self.transcription_settings.model_size,
-                self._whisper_runtime,
+                self._runtime_for_model(self.transcription_settings.model_size),
             )
             old_summary_model = self.summary_settings.model_name
             self.model_download_settings = download_settings
             save_model_download_settings(download_settings)
+            self._set_processing_location(selected_processing_location)
             self.ui_settings = ui_settings
             save_ui_settings(ui_settings)
             self._apply_theme()
@@ -3047,6 +5090,8 @@ class MainWindow(QMainWindow):
             runtime = self._runtime_for_model(settings.model_size)
             new_key = self._model_key(settings.model_size, runtime)
             preload_now = (
+                not cloud_login_requested
+                and
                 new_key != old_key
                 and new_key not in self._preloaded_model_keys
                 and self._confirm_model_load(
@@ -3056,6 +5101,8 @@ class MainWindow(QMainWindow):
                 )
             )
             preload_summary_now = (
+                not cloud_login_requested
+                and
                 summary_backend != SUMMARY_BACKEND_API
                 and
                 summary_spec is not None
@@ -3065,6 +5112,12 @@ class MainWindow(QMainWindow):
                 and self._confirm_summary_model_load(summary_settings.model_name)
             )
             dialog.accept()
+            if cloud_login_requested:
+                self._pending_cloud_switch = True
+                QTimer.singleShot(
+                    0,
+                    lambda: self._start_cloud_login(prompt_switch=True),
+                )
             if preload_now:
                 if preload_summary_now:
                     self._pending_summary_model_pull = summary_settings.model_name
@@ -3091,6 +5144,18 @@ class MainWindow(QMainWindow):
 
         buttons.rejected.connect(dialog.reject)
         apply_button.clicked.connect(apply_settings)
+        # QComboBox derives its minimum size from the longest item by default.
+        # Device/runtime labels can be wider than the settings viewport, and
+        # the intentionally disabled horizontal scrollbar then clips the
+        # right-hand drop-down arrow.  Keep item text available in the popup
+        # and tooltips, but let every field shrink with the viewport.
+        for settings_combo in settings_content.findChildren(QComboBox):
+            settings_combo.setMinimumWidth(0)
+            settings_combo.setMinimumContentsLength(12)
+            settings_combo.setSizeAdjustPolicy(
+                QComboBox.AdjustToMinimumContentsLengthWithIcon
+            )
+            settings_combo.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._localize_widget_tree(dialog)
         dialog.exec()
 
@@ -3109,6 +5174,14 @@ class MainWindow(QMainWindow):
         self.export_speaker_combo.blockSignals(True)
         self.export_speaker_combo.setCurrentIndex(max(0, speaker_index))
         self.export_speaker_combo.blockSignals(False)
+
+    def _load_summary_export_settings_to_controls(self) -> None:
+        settings = self.summary_export_settings.normalized()
+        selected_formats = set(settings.export_formats or (settings.export_format,))
+        for export_format, checkbox in self.summary_export_format_checkboxes.items():
+            checkbox.blockSignals(True)
+            checkbox.setChecked(export_format in selected_formats)
+            checkbox.blockSignals(False)
 
     def _selected_export_formats(self) -> tuple[str, ...]:
         return tuple(
@@ -3135,6 +5208,48 @@ class MainWindow(QMainWindow):
             save_chat_export_settings(settings)
         self._refresh_transport_state()
 
+    def _selected_summary_export_formats(self) -> tuple[str, ...]:
+        return tuple(
+            export_format
+            for export_format, _ in self._export_format_choices()
+            if self.summary_export_format_checkboxes[export_format].isChecked()
+        )
+
+    def _summary_export_settings_from_controls(
+        self,
+    ) -> SummaryExportSettings | None:
+        formats = self._selected_summary_export_formats()
+        if not formats:
+            return None
+        return SummaryExportSettings(
+            export_format=formats[0],
+            export_formats=formats,
+        ).normalized()
+
+    def _summary_export_settings_changed(self) -> None:
+        settings = self._summary_export_settings_from_controls()
+        if settings is not None:
+            self.summary_export_settings = settings
+            save_summary_export_settings(settings)
+        self._refresh_transport_state()
+
+    def _selected_summary(self):
+        if self._active_dialog_id is None:
+            return None
+        summary_id = self.summary_version_combo.currentData()
+        if summary_id is None:
+            return None
+        return next(
+            (
+                summary
+                for summary in self.repository.list_dialog_summaries(
+                    self._active_dialog_id
+                )
+                if summary.id == int(summary_id)
+            ),
+            None,
+        )
+
     def _refresh_export_controls(self, idle: bool, has_dialog: bool) -> None:
         active_dialog = self._active_dialog_summary()
         if active_dialog is None:
@@ -3151,15 +5266,340 @@ class MainWindow(QMainWindow):
         self.export_speaker_combo.setEnabled(idle)
         for checkbox in self.export_format_checkboxes.values():
             checkbox.setEnabled(idle)
+        selected_summary = self._selected_summary() if has_dialog else None
+        if selected_summary is None:
+            self.summary_export_dialog_label.setText(
+                self._t("Выберите сохранённую версию саммери")
+            )
+        else:
+            active_dialog = self._active_dialog_summary()
+            dialog_title = "" if active_dialog is None else active_dialog.title
+            self.summary_export_dialog_label.setText(
+                self._t(
+                    f"Саммери: {dialog_title} · версия #{selected_summary.id}"
+                )
+            )
+        has_summary_formats = bool(self._selected_summary_export_formats())
+        self.summary_export_save_button.setEnabled(
+            idle and selected_summary is not None and has_summary_formats
+        )
+        for checkbox in self.summary_export_format_checkboxes.values():
+            checkbox.setEnabled(idle)
 
     def _refresh_summary_controls(self, idle: bool, has_dialog: bool) -> None:
         if not hasattr(self, "prepare_summary_button"):
             return
-        self.prepare_summary_button.setEnabled(idle and has_dialog)
+        editing = self._edit_session is not None
+        self.prepare_summary_button.setEnabled(idle and has_dialog and not editing)
         self.summary_version_combo.setEnabled(has_dialog and not self._summary_running)
+        selected_summary = self._selected_summary() if has_dialog else None
+        summary_editing = (
+            self._edit_session is not None
+            and self._edit_session.kind == "summary"
+        )
+        self.summary_edit_button.setEnabled(
+            idle and selected_summary is not None and not summary_editing
+        )
+        self.summary_save_button.setEnabled(idle and summary_editing)
+        self.summary_cancel_edit_button.setEnabled(idle and summary_editing)
+
+    def _current_edit_text(self) -> str:
+        session = self._edit_session
+        if session is None:
+            return ""
+        if session.kind == "summary":
+            return self.summary_text.toPlainText()
+        bubble = self._chat_bubbles_by_utterance_id.get(session.entity_id)
+        return session.original_text if bubble is None else bubble.text_edit.toPlainText()
+
+    def _edit_is_dirty(self) -> bool:
+        session = self._edit_session
+        return session is not None and self._current_edit_text() != session.original_text
+
+    def _set_summary_editing_style(self, editing: bool) -> None:
+        self.summary_text.setProperty("editing", editing)
+        self.summary_text.style().unpolish(self.summary_text)
+        self.summary_text.style().polish(self.summary_text)
+
+    def _begin_summary_edit(self) -> None:
+        if self._ui_state() != "idle":
+            return
+        selected = self._selected_summary()
+        if selected is None:
+            self._show_info("Выберите сохранённую версию саммери.")
+            return
+        if self._edit_session is not None:
+            if (
+                self._edit_session.kind == "summary"
+                and self._edit_session.entity_id == selected.id
+            ):
+                return
+            if not self._resolve_pending_edit():
+                return
+        self._edit_session = EditSession(
+            kind="summary",
+            entity_id=selected.id,
+            dialog_id=selected.dialog_id,
+            revision=selected.revision,
+            original_text=selected.summary_text,
+        )
+        self.summary_text.setPlainText(selected.summary_text)
+        self.summary_text.setReadOnly(False)
+        self._set_summary_editing_style(True)
+        self.summary_edit_button.hide()
+        self.summary_save_button.show()
+        self.summary_cancel_edit_button.show()
+        self.summary_text.setFocus()
+        self._refresh_transport_state()
+
+    def _save_summary_edit(self) -> bool:
+        session = self._edit_session
+        if session is None or session.kind != "summary":
+            return False
+        try:
+            saved = self.repository.update_dialog_summary_text(
+                session.entity_id,
+                self.summary_text.toPlainText(),
+                expected_revision=session.revision,
+            )
+        except RevisionConflictError:
+            self._show_warning(
+                "Эта версия саммери уже была изменена. "
+                "Скопируйте свои правки, выйдите из редактора и откройте версию заново."
+            )
+            return False
+        except Exception as exc:
+            self._show_warning(f"Не удалось сохранить саммери:\n{exc}")
+            return False
+        session.revision = saved.revision
+        session.original_text = saved.summary_text
+        self.summary_text.blockSignals(True)
+        self.summary_text.setPlainText(saved.summary_text)
+        self.summary_text.blockSignals(False)
+        self._set_status("Саммери сохранено")
+        self._refresh_transport_state()
+        return True
+
+    def _cancel_summary_edit(self) -> None:
+        if self._edit_session is None or self._edit_session.kind != "summary":
+            return
+        self._resolve_pending_edit()
+
+    def _begin_utterance_edit(self, utterance_id: int) -> None:
+        if self._ui_state() != "idle":
+            return
+        utterance = next(
+            (item for item in self.chat.utterances if item.id == utterance_id),
+            None,
+        )
+        bubble = self._chat_bubbles_by_utterance_id.get(utterance_id)
+        if utterance is None or bubble is None or utterance.dialog_id is None:
+            return
+        if self._edit_session is not None:
+            if (
+                self._edit_session.kind == "utterance"
+                and self._edit_session.entity_id == utterance_id
+            ):
+                return
+            if not self._resolve_pending_edit():
+                return
+        self._edit_session = EditSession(
+            kind="utterance",
+            entity_id=utterance.id,
+            dialog_id=utterance.dialog_id,
+            revision=utterance.revision,
+            original_text=utterance.text,
+        )
+        bubble.begin_edit()
+        self._refresh_transport_state()
+
+    def _save_utterance_edit(self) -> bool:
+        session = self._edit_session
+        if session is None or session.kind != "utterance":
+            return False
+        bubble = self._chat_bubbles_by_utterance_id.get(session.entity_id)
+        if bubble is None:
+            return False
+        try:
+            saved = self.repository.update_utterance_text(
+                session.entity_id,
+                bubble.text_edit.toPlainText(),
+                expected_revision=session.revision,
+            )
+        except RevisionConflictError:
+            self._show_warning(
+                "Эта реплика уже была изменена. "
+                "Скопируйте свои правки и откройте диалог заново."
+            )
+            return False
+        except Exception as exc:
+            self._show_warning(f"Не удалось сохранить реплику:\n{exc}")
+            return False
+        session.revision = saved.revision
+        session.original_text = saved.text
+        bubble.apply_utterance(saved)
+        self.chat.utterances = [
+            saved if item.id == saved.id else item for item in self.chat.utterances
+        ]
+        self._rebuild_chat_search(reset_index=True)
+        self._load_dialogs(select_dialog_id=self._active_dialog_id, load_chat=False)
+        self._set_status("Реплика сохранена")
+        self._refresh_transport_state()
+        return True
+
+    def _cancel_utterance_edit(self) -> None:
+        if self._edit_session is None or self._edit_session.kind != "utterance":
+            return
+        self._resolve_pending_edit()
+
+    def _save_active_edit(self) -> bool:
+        session = self._edit_session
+        if session is None:
+            return False
+        if session.kind == "summary":
+            return self._save_summary_edit()
+        return self._save_utterance_edit()
+
+    def _ask_pending_edit_action(self) -> str:
+        dialog = self._make_popup_dialog()
+        layout = self._make_popup_layout(dialog)
+        layout.addWidget(
+            self._make_popup_label(
+                "Есть несохранённые изменения. При переходе они будут потеряны.\n\n"
+                "Сохраните их кнопкой с дискетой или сочетанием Ctrl+S."
+            ),
+            1,
+        )
+        buttons = QDialogButtonBox()
+        save_button = buttons.addButton("Сохранить", QDialogButtonBox.AcceptRole)
+        discard_button = buttons.addButton(
+            "Не сохранять",
+            QDialogButtonBox.DestructiveRole,
+        )
+        cancel_button = buttons.addButton("Отмена", QDialogButtonBox.RejectRole)
+        choice = {"value": "cancel"}
+
+        def choose(value: str) -> None:
+            choice["value"] = value
+            dialog.accept()
+
+        save_button.clicked.connect(lambda: choose("save"))
+        discard_button.clicked.connect(lambda: choose("discard"))
+        cancel_button.clicked.connect(dialog.reject)
+        layout.addWidget(buttons)
+        self._exec_popup(dialog)
+        return choice["value"]
+
+    def _leave_active_edit(self, *, restore_original: bool) -> None:
+        session = self._edit_session
+        if session is None:
+            return
+        if session.kind == "summary":
+            visible_text = session.original_text
+            try:
+                fresh = next(
+                    (
+                        item
+                        for item in self.repository.list_dialog_summaries(
+                            session.dialog_id
+                        )
+                        if item.id == session.entity_id
+                    ),
+                    None,
+                )
+            except Exception:
+                logger.exception(
+                    "failed to refresh summary after edit summary_id=%s",
+                    session.entity_id,
+                )
+                fresh = None
+            if fresh is not None:
+                visible_text = fresh.summary_text
+            if self.summary_version_combo.currentData() == session.entity_id:
+                self.summary_text.setPlainText(visible_text)
+            self.summary_text.setReadOnly(True)
+            self._set_summary_editing_style(False)
+            self.summary_save_button.hide()
+            self.summary_cancel_edit_button.hide()
+            self.summary_edit_button.show()
+        else:
+            bubble = self._chat_bubbles_by_utterance_id.get(session.entity_id)
+            if bubble is not None:
+                try:
+                    fresh_utterance = next(
+                        (
+                            item
+                            for item in self.repository.list_utterances(
+                                session.dialog_id
+                            )
+                            if item.id == session.entity_id
+                        ),
+                        None,
+                    )
+                except Exception:
+                    logger.exception(
+                        "failed to refresh utterance after edit utterance_id=%s",
+                        session.entity_id,
+                    )
+                    fresh_utterance = None
+                if fresh_utterance is not None:
+                    bubble.apply_utterance(fresh_utterance)
+                    self.chat.utterances = [
+                        fresh_utterance if item.id == fresh_utterance.id else item
+                        for item in self.chat.utterances
+                    ]
+                    self._rebuild_chat_search(reset_index=True)
+                elif restore_original:
+                    bubble.text_edit.setPlainText(session.original_text)
+                bubble.end_edit()
+        self._edit_session = None
+        self._refresh_transport_state()
+
+    def _resolve_pending_edit(self) -> bool:
+        if self._edit_session is None:
+            return True
+        if not self._edit_is_dirty():
+            self._leave_active_edit(restore_original=False)
+            return True
+        action = self._ask_pending_edit_action()
+        if action == "cancel":
+            return False
+        if action == "save":
+            if not self._save_active_edit():
+                return False
+            self._leave_active_edit(restore_original=False)
+            return True
+        self._leave_active_edit(restore_original=True)
+        return True
+
+    def _request_tab_switch(self, index: int) -> None:
+        if index == self.tabs.currentIndex():
+            return
+        if not self._resolve_pending_edit():
+            return
+        self.tabs.setCurrentIndex(index)
+
+    @Slot(int)
+    def _on_tab_changed(self, index: int) -> None:
+        if self._navigation_guard_active:
+            return
+        previous = self._previous_tab_index
+        if index != previous and self._edit_session is not None:
+            if not self._resolve_pending_edit():
+                self._navigation_guard_active = True
+                try:
+                    self.tabs.setCurrentIndex(previous)
+                finally:
+                    self._navigation_guard_active = False
+                self._refresh_tab_switch_buttons()
+                return
+        self._previous_tab_index = index
+        self._refresh_tab_switch_buttons()
 
     def _load_summary_versions(self, select_summary_id: int | None = None) -> None:
         if not hasattr(self, "summary_version_combo"):
+            return
+        if self._edit_session is not None and self._edit_session.kind == "summary":
             return
         self.summary_version_combo.blockSignals(True)
         self.summary_version_combo.clear()
@@ -3192,15 +5632,40 @@ class MainWindow(QMainWindow):
             if summary.id == select_summary_id:
                 selected_index = index
         self.summary_version_combo.setCurrentIndex(selected_index)
+        self._summary_previous_index = selected_index
         self.summary_version_combo.blockSignals(False)
         self._show_selected_summary_version()
         self._refresh_transport_state()
 
     @Slot()
     def _summary_version_changed(self) -> None:
+        selected_index = self.summary_version_combo.currentIndex()
+        if self._navigation_guard_active:
+            return
+        if self._edit_session is not None:
+            selected_id = self.summary_version_combo.currentData()
+            same_summary = (
+                self._edit_session.kind == "summary"
+                and self._edit_session.entity_id == selected_id
+            )
+            if not same_summary and not self._resolve_pending_edit():
+                self._navigation_guard_active = True
+                try:
+                    self.summary_version_combo.blockSignals(True)
+                    self.summary_version_combo.setCurrentIndex(
+                        self._summary_previous_index
+                    )
+                    self.summary_version_combo.blockSignals(False)
+                finally:
+                    self._navigation_guard_active = False
+                return
+        self._summary_previous_index = selected_index
         self._show_selected_summary_version()
+        self._refresh_transport_state()
 
     def _show_selected_summary_version(self) -> None:
+        if self._edit_session is not None and self._edit_session.kind == "summary":
+            return
         if self._active_dialog_id is None:
             self.summary_text.clear()
             return
@@ -3214,6 +5679,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _prepare_dialog_summary(self) -> None:
+        if getattr(self, "_edit_session", None) is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Остановите текущую операцию перед подготовкой саммери.")
             return
@@ -3225,16 +5692,32 @@ class MainWindow(QMainWindow):
         if not utterances:
             self._show_info("В выбранном диалоге пока нет фраз.")
             return
+        if MainWindow._cloud_processing_active(self):
+            self._prepare_cloud_summary(dialog, utterances)
+            return
         spec = self._summary_model_for_prepare()
         if spec is None:
             return
-        if self._effective_summary_backend() != SUMMARY_BACKEND_API:
+        worker_reusable = self._summary_worker_is_reusable(spec)
+        if (
+            self._effective_summary_backend() != SUMMARY_BACKEND_API
+            and not worker_reusable
+        ):
             estimate = estimate_summary_hardware(
                 spec.name,
                 self.summary_settings.device_mode,
                 self.summary_settings.device_index,
                 stt_runtime_label=self._whisper_runtime.label,
+                context_tokens=self.summary_settings.context_tokens,
+                model_path=self.summary_settings.local_gguf_path,
             )
+            if getattr(estimate, "blocked", False):
+                self._show_warning(
+                    "Локальную AI-модель нельзя безопасно запустить.\n\n"
+                    f"{estimate.warning or 'Недостаточно свободной RAM/VRAM.'}\n\n"
+                    "Уменьшите контекст, выберите меньшую модель или освободите память."
+                )
+                return
             if estimate.warning and not self._confirm(
                 "Выбранная AI-модель может быть тяжёлой для текущего железа.\n\n"
                 f"{estimate.warning}\n\n"
@@ -3271,12 +5754,14 @@ class MainWindow(QMainWindow):
         self._set_status(f"Саммери: {spec.label}")
         self._refresh_transport_state()
         options = self._summary_generation_options()
+        summary_service = self.summary_service
+        summary_service.begin_job()
 
         def run_summary() -> str:
             def emit_progress(progress: SummaryProgress) -> None:
                 self.signals.summary_progress.emit((job_id, progress))
 
-            return self.summary_service.prepare_summary(
+            return summary_service.prepare_summary(
                 utterances,
                 spec.name,
                 progress=emit_progress,
@@ -3296,6 +5781,60 @@ class MainWindow(QMainWindow):
                 self._summary_created_at or time.time(),
             )
         )
+
+    def _prepare_cloud_summary(self, dialog: object, utterances: list[Utterance]) -> None:
+        service = self.cloud_processing
+        if service is None:
+            self._show_warning("Облачная обработка недоступна.")
+            return
+        dialog_id = int(getattr(dialog, "id"))
+        dialog_title = str(getattr(dialog, "title"))
+        job_id = uuid.uuid4().hex
+        created_at = time.time()
+        self._summary_running = True
+        self._summary_started_at = time.monotonic()
+        self._summary_created_at = created_at
+        self._summary_source_count = len(utterances)
+        self._summary_job_id = job_id
+        self.summary_progress.setRange(0, 0)
+        self.summary_progress.setFormat(self._t("Саммери: облачная обработка"))
+        self.summary_text.setPlainText(self._t("Готовлю саммери в облаке…"))
+        self._set_status("Саммери: облачная обработка")
+        self._refresh_transport_state()
+        future = self._cloud_executor.submit(
+            service.summarize,
+            dialog_id,
+            dialog_title,
+            utterances,
+            prompt_version=SUMMARY_PROMPT_VERSION,
+        )
+        self._summary_future = future  # type: ignore[assignment]
+
+        def completed(done: concurrent.futures.Future[object]) -> None:
+            try:
+                summary = done.result()
+            except Exception as exc:
+                try:
+                    self.signals.summary_failed.emit((job_id, exc, True))
+                except RuntimeError:
+                    pass
+                return
+            payload = (
+                job_id,
+                dialog_id,
+                str(getattr(summary, "model", "cloud")),
+                str(getattr(summary, "model_label", "Pretty Listener Cloud")),
+                str(getattr(summary, "text", "")),
+                int(getattr(summary, "source_utterance_count", len(utterances))),
+                created_at,
+                float(getattr(summary, "completed_at", None) or time.time()),
+            )
+            try:
+                self.signals.summary_ready.emit(payload)
+            except RuntimeError:
+                pass
+
+        future.add_done_callback(completed)
 
     def _summary_model_for_prepare(self):
         if self._effective_summary_backend() == SUMMARY_BACKEND_API:
@@ -3340,13 +5879,15 @@ class MainWindow(QMainWindow):
         return spec
 
     def _summary_generation_options(self) -> dict[str, object]:
+        context_policy = summary_context_policy(self.summary_settings.context_tokens)
         options: dict[str, object] = {
             "temperature": 0.1,
             "top_p": 0.8,
             "repeat_penalty": 1.18,
             "top_k": 40,
             "stop": ["<|im_end|>", "<|endoftext|>"],
-            "max_tokens": 1400,
+            "max_tokens": context_policy.extract.max_output_tokens,
+            "context_tokens": context_policy.context_tokens,
         }
         if self._effective_summary_backend() == SUMMARY_BACKEND_OLLAMA:
             options.update(ollama_options_for_device(self.summary_settings.device_mode))
@@ -3383,6 +5924,8 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_summary_progress(self, payload: object) -> None:
+        if self._closing:
+            return
         if (
             isinstance(payload, tuple)
             and len(payload) == 2
@@ -3416,6 +5959,8 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_summary_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
+        if self._closing:
+            return
         (
             job_id,
             dialog_id,
@@ -3446,13 +5991,23 @@ class MainWindow(QMainWindow):
             return
         self._finish_summary_ui(done=True)
         self._set_status("Саммери готово")
+        if self._cloud_is_authenticated():
+            self._load_cloud_profile(force=True)
         if dialog_id == self._active_dialog_id:
             self._load_summary_versions(select_summary_id=summary.id)
-            self.tabs.setCurrentIndex(3)
+            self._request_tab_switch(3)
 
     @Slot(object)
     def _on_summary_failed(self, payload: object) -> None:
-        if isinstance(payload, tuple) and len(payload) == 2:
+        if self._closing:
+            return
+        cloud_error: object | None = None
+        if isinstance(payload, tuple) and len(payload) == 3:
+            job_id, cloud_error, _cloud_marker = payload
+            if job_id in self._stopped_summary_job_ids or job_id != self._summary_job_id:
+                return
+            message = str(getattr(cloud_error, "message", None) or cloud_error)
+        elif isinstance(payload, tuple) and len(payload) == 2:
             job_id, raw_message = payload
             if job_id in self._stopped_summary_job_ids or job_id != self._summary_job_id:
                 return
@@ -3462,6 +6017,13 @@ class MainWindow(QMainWindow):
         self._finish_summary_ui()
         self._show_selected_summary_version()
         self._set_status("Ошибка саммери")
+        if cloud_error is not None:
+            if self._offer_local_processing(
+                cloud_error,
+                action="подготовку саммери",
+            ):
+                QTimer.singleShot(0, self._prepare_dialog_summary)
+            return
         if self.summary_settings.backend == SUMMARY_BACKEND_OLLAMA and "Ollama не отвечает" in message:
             self._apply_summary_settings(
                 replace(self.summary_settings, backend=SUMMARY_BACKEND_BUILTIN_GGUF)
@@ -3512,6 +6074,8 @@ class MainWindow(QMainWindow):
         self._summary_job_id = None
         self._summary_future = None
         self._summary_model_future = None
+        self._summary_model_job_id = None
+        self._summary_model_job_service = None
         self.summary_progress.setRange(0, 100)
         self.summary_progress.setValue(100 if done else 0)
         self.summary_progress.setFormat(
@@ -3521,6 +6085,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _export_active_dialog(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._ui_state() not in {
             "idle",
             "model_downloading",
@@ -3572,6 +6138,66 @@ class MainWindow(QMainWindow):
         extra = "" if len(paths) <= 8 else f"\n...и ещё {len(paths) - 8}"
         self._set_status(f"Диалог сохранён: {len(paths)} файл(ов)")
         self._show_info(f"Диалог сохранён.\nФайлы:\n{names}{extra}")
+
+    @Slot()
+    def _export_active_summary(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
+        if self._ui_state() not in {
+            "idle",
+            "model_downloading",
+            "summary_model_loading",
+        }:
+            self._show_info("Остановите текущую операцию перед экспортом саммери.")
+            return
+        settings = self._summary_export_settings_from_controls()
+        if settings is None:
+            self._show_info("Выберите хотя бы один формат для экспорта саммери.")
+            return
+        dialog = self._active_dialog_summary()
+        summary = self._selected_summary()
+        if dialog is None or summary is None:
+            self._show_info("Выберите сохранённую версию саммери.")
+            return
+        self.summary_export_settings = settings
+        save_summary_export_settings(settings)
+        selected_dir = QFileDialog.getExistingDirectory(
+            self,
+            self._t("Куда сохранить саммери"),
+            "",
+        )
+        if not selected_dir:
+            return
+        try:
+            exported_at = datetime.now()
+            paths = []
+            for export_format in settings.export_formats or (settings.export_format,):
+                format_settings = replace(
+                    settings,
+                    export_format=export_format,
+                    export_formats=(export_format,),
+                )
+                paths.append(
+                    self.summary_exporter.export_summary(
+                        dialog,
+                        summary,
+                        format_settings,
+                        Path(selected_dir),
+                        exported_at=exported_at,
+                    )
+                )
+        except Exception as exc:
+            logger.exception(
+                "summary export failed dialog_id=%s summary_id=%s",
+                dialog.id,
+                summary.id,
+            )
+            self._show_warning(f"Не удалось экспортировать саммери:\n{exc}")
+            return
+        names = "\n".join(path.name for path in paths[:8])
+        extra = "" if len(paths) <= 8 else f"\n...и ещё {len(paths) - 8}"
+        self._set_status(f"Саммери сохранено: {len(paths)} файл(ов)")
+        self._show_info(f"Саммери сохранено.\nФайлы:\n{names}{extra}")
 
     def _active_dialog_summary(self):
         if self._active_dialog_id is None:
@@ -3675,6 +6301,19 @@ class MainWindow(QMainWindow):
                     reason="Встроенный llama.cpp с Metal offload",
                 ),
             ]
+        if capabilities.builtin_summary_accelerator == "cuda":
+            # The NVIDIA release flavor carries a CUDA-enabled llama.cpp.
+            # Use an independent logical NVIDIA inventory: a broken/missing
+            # CTranslate2 STT runtime must not hide a working llama.cpp GPU.
+            cuda_choices = [
+                replace(choice, reason=f"llama.cpp CUDA offload; {choice.reason}")
+                for choice in list_nvidia_devices()
+            ]
+            return [
+                choice
+                for choice in device_choices
+                if choice.device_mode in {"auto", "cpu"}
+            ] + cuda_choices
         return [
             choice
             for choice in device_choices
@@ -3717,38 +6356,54 @@ class MainWindow(QMainWindow):
             self._show_info("Настройки можно применять только когда приложение idle.")
             return
         settings = settings.normalized()
+        active_model = getattr(
+            self.transcription,
+            "model_size",
+            self.transcription_settings.live_model_size,
+        )
         old_key = self._model_key(
-            self.transcription_settings.model_size,
-            self._whisper_runtime,
+            active_model,
+            self._runtime_for_model(active_model),
         )
         self.transcription_settings = settings
-        if settings.model_size != self._whisper_model_path_model:
+        # Device mode/index is shared by all Whisper models, while Parakeet has
+        # its own CPU-only backend.  Invalidate every cached descriptor so a
+        # newly selected CUDA GPU is applied to both file and live Whisper.
+        self._whisper_runtime_by_model.clear()
+        if settings.live_model_size != self._whisper_model_path_model:
             self._whisper_model_path = None
             self._whisper_model_path_model = None
         save_transcription_settings(settings)
         self.model_combo.blockSignals(True)
         self.model_combo.setCurrentText(settings.model_size)
         self.model_combo.blockSignals(False)
-        self._refresh_whisper_runtime(settings.model_size)
+        self._refresh_whisper_runtime(settings.live_model_size)
         self._refresh_media_import_worker_limit(settings.model_size)
-        new_key = self._model_key(settings.model_size, self._whisper_runtime)
+        new_key = self._model_key(settings.live_model_size, self._whisper_runtime)
         if new_key != old_key:
             self._preloaded_model_keys.clear()
         self._stop_worker_service(self.transcription, force=True)
         self._stop_worker_service(self.media_import, force=True)
-        self.transcription = self._new_transcription_service(settings.model_size)
+        self.transcription = self._new_transcription_service(
+            settings.live_model_size,
+            live_mode=True,
+        )
         self.media_import = self._new_media_import_service(settings.model_size)
         self._refresh_settings_summary()
         self._refresh_transport_state()
         if new_key != old_key:
             self._set_status(
-                f"Выбрана модель {settings.model_size}; "
+                f"Выбраны модели: файлы {settings.model_size}, "
+                f"live {settings.live_model_size}; "
                 "скачивание начнётся при Start/Распознать"
             )
             self.processing_progress.setRange(0, 100)
             self.processing_progress.setValue(0)
             self.processing_progress.setFormat(
-                self._t(f"Модель {settings.model_size}: ещё не загружалась")
+                self._t(
+                    f"Live-модель {settings.live_model_size}: "
+                    "ещё не загружалась"
+                )
             )
         else:
             self._set_status("Настройки применены")
@@ -3781,6 +6436,10 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "settings_summary_label"):
             return
         model = self.transcription_settings.model_size
+        model_label = transcription_model_spec(model).label
+        live_model_label = transcription_model_spec(
+            self.transcription_settings.live_model_size
+        ).label
         runtime = self._runtime_for_model(model)
         workers = self._effective_worker_count(model, runtime)
         effective_summary_backend = self._effective_summary_backend()
@@ -3803,10 +6462,17 @@ class MainWindow(QMainWindow):
             if self.summary_settings.local_gguf_path
             else ""
         )
+        processing_label = self._t(
+            "Облако"
+            if self._cloud_processing_active()
+            else "Локально"
+        )
         text = (
-            f"STT {model} · {device_label} "
-            f"· {runtime.label} · workers {workers} · AI {backend_label} · {summary_label}"
-            f"{local_gguf_label}"
+            f"{processing_label} · STT файлы {model_label} · {device_label} "
+            f"· {runtime.label} · workers {workers} · live {live_model_label} "
+            f"· diarization {self.transcription_settings.diarization_backend} "
+            f"· AI {backend_label} · {summary_label}"
+            f"{local_gguf_label} · context {self.summary_settings.context_tokens}"
         )
         self.settings_summary_label.setText(text)
         local_path = (
@@ -3815,10 +6481,11 @@ class MainWindow(QMainWindow):
             else ""
         )
         self.settings_summary_label.setToolTip(
-            f"{runtime.reason}\nWorker limit: "
+            f"Обработка: {processing_label}\n{runtime.reason}\nWorker limit: "
             f"{self.transcription_settings.worker_limit or 'auto'}\n"
             f"AI: {self.summary_settings.backend}/{self.summary_settings.model_name} · "
             f"{self._settings_device_label(self.summary_settings)}"
+            f" · context {self.summary_settings.context_tokens} tokens"
             f"\nDownloads: {self.model_download_settings.route_mode}/"
             f"{self.model_download_settings.profile}"
             f"{local_path}"
@@ -3903,6 +6570,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _create_new_dialog(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Остановите текущую операцию перед созданием диалога.")
             return
@@ -3921,6 +6590,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _rename_selected_dialog(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Остановите текущую операцию перед переименованием диалога.")
             return
@@ -3944,6 +6615,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _delete_selected_dialog(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Остановите текущую операцию перед удалением диалога.")
             return
@@ -3973,6 +6646,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _recognize_media(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Остановите текущую операцию перед импортом медиа.")
             return
@@ -4006,6 +6681,7 @@ class MainWindow(QMainWindow):
             self._ensure_model_loaded_then(
                 "распознавания файла",
                 lambda root=root: self._create_file_import_after_model(root),
+                model_size=self.transcription_settings.model_size,
             )
             return
 
@@ -4036,18 +6712,126 @@ class MainWindow(QMainWindow):
                     recognized_at,
                 )
             ),
+            model_size=self.transcription_settings.model_size,
         )
 
     def _create_file_import_after_model(self, root: Path) -> None:
         try:
             recognized_at = datetime.now()
-            dialog = self.repository.create_dialog(
-                recognition_dialog_title(root.stem, recognized_at)
+            plans = self._choose_media_audio_plans(root)
+            if plans is None:
+                return
+            items: list[MediaImportQueueItem] = []
+            first_dialog_id: int | None = None
+            multiple_sources = len(plans) > 1
+            for plan in plans:
+                include_source_label = (
+                    multiple_sources or plan.reason != "primary_downmix"
+                )
+                source_name = (
+                    f"{root.stem} · {plan.label}"
+                    if include_source_label
+                    else root.stem
+                )
+                dialog = self.repository.create_dialog(
+                    recognition_dialog_title(source_name, recognized_at)
+                )
+                first_dialog_id = first_dialog_id or dialog.id
+                relative_path = self._relative_path_for_audio_plan(
+                    Path(root.name),
+                    plan,
+                    include_label=include_source_label,
+                )
+                items.append(
+                    MediaImportQueueItem(
+                        root,
+                        relative_path,
+                        dialog.id,
+                        audio_plan=plan,
+                    )
+                )
+            self._start_media_import(
+                items,
+                single_dialog=False,
+                select_dialog_id=first_dialog_id,
             )
-            items = [MediaImportQueueItem(root, Path(root.name), dialog.id)]
-            self._start_media_import(items, single_dialog=False, select_dialog_id=dialog.id)
         except Exception as exc:
             self._show_warning(str(exc))
+
+    def _choose_media_audio_plans(
+        self,
+        media_path: Path,
+    ) -> list[AudioExtractionPlan] | None:
+        streams = probe_media_audio_streams(media_path)
+        if not streams:
+            return [AudioExtractionPlan(stream_index=None)]
+        primary = preferred_audio_stream(streams)
+        if primary is None:
+            return [AudioExtractionPlan(stream_index=None)]
+        if len(streams) == 1 and primary.channels == 1:
+            return plan_audio_extractions(streams)
+
+        auto_choice = "Авто: основная аудиодорожка · mono mix"
+        choices = [auto_choice]
+        actions: dict[str, tuple[str, AudioStreamInfo | None]] = {
+            auto_choice: ("auto", primary)
+        }
+        if len(streams) > 1:
+            all_choice = "Все аудиодорожки · отдельные диалоги"
+            choices.append(all_choice)
+            actions[all_choice] = ("all", None)
+        for stream in streams:
+            mix_choice = f"Только {stream.display_label} · mono mix"
+            choices.append(mix_choice)
+            actions[mix_choice] = ("mix", stream)
+            if stream.channels == 2:
+                split_choice = (
+                    f"Только {stream.display_label} · "
+                    "L/R в отдельные диалоги"
+                )
+                choices.append(split_choice)
+                actions[split_choice] = ("split", stream)
+        selected, ok = self._get_item(
+            "Как импортировать аудио из контейнера:",
+            choices,
+        )
+        if not ok:
+            return None
+        action, stream = actions[selected]
+        if action == "all":
+            return plan_audio_extractions(streams, include_all_streams=True)
+        if action == "split" and stream is not None:
+            return plan_audio_extractions([stream], force_channel_split=True)
+        if action == "mix" and stream is not None:
+            return [
+                replace(plan, reason="explicit_stream")
+                for plan in plan_audio_extractions([stream])
+            ]
+        # Different L/R waveforms do not necessarily mean different people:
+        # an ordinary stereo room recording or music is different too.  Keep
+        # auto mode conservative and split only after the explicit L/R choice.
+        return plan_audio_extractions(streams)
+
+    @staticmethod
+    def _relative_path_for_audio_plan(
+        relative_path: Path,
+        plan: AudioExtractionPlan,
+        *,
+        include_label: bool,
+    ) -> Path:
+        if not include_label:
+            return relative_path
+        safe_label = (
+            plan.label.replace("/", "-").replace("\\", "-").strip()[:96]
+        )
+        return relative_path.with_name(
+            f"{relative_path.stem} [{safe_label}]{relative_path.suffix}"
+        )
+
+    @staticmethod
+    def _primary_audio_plan(media_path: Path) -> AudioExtractionPlan:
+        streams = probe_media_audio_streams(media_path)
+        return plan_audio_extractions(streams)[0]
 
     def _create_folder_import_after_model(
         self,
@@ -4061,7 +6845,12 @@ class MainWindow(QMainWindow):
                 dialog_title = recognition_dialog_title(root.name, recognized_at)
                 dialog = self.repository.create_dialog(dialog_title)
                 items = [
-                    MediaImportQueueItem(file, file.relative_to(root), dialog.id)
+                    MediaImportQueueItem(
+                        file,
+                        file.relative_to(root),
+                        dialog.id,
+                        audio_plan=self._primary_audio_plan(file),
+                    )
                     for file in files
                 ]
                 self._start_media_import(
@@ -4082,7 +6871,14 @@ class MainWindow(QMainWindow):
                     )
                 )
                 first_dialog_id = first_dialog_id or dialog.id
-                items.append(MediaImportQueueItem(file, relative_path, dialog.id))
+                items.append(
+                    MediaImportQueueItem(
+                        file,
+                        relative_path,
+                        dialog.id,
+                        audio_plan=self._primary_audio_plan(file),
+                    )
+                )
             self._start_media_import(
                 items,
                 single_dialog=False,
@@ -4124,11 +6920,15 @@ class MainWindow(QMainWindow):
         self._media_import_item_by_job.clear()
         self._media_turn_queue = []
         self._media_active_turns = {}
+        self._media_turn_submission_generation.clear()
+        self._cloud_media_turn_keys.clear()
+        self._cloud_media_futures.clear()
         self._media_telemetry_by_job.clear()
         self._import_paused = False
         self._import_stop_requested = False
         self._media_import_pause_reason = None
         self._media_import_stop_reason = None
+        self._cloud_operation_active = self._cloud_processing_active()
         self._importing_media = True
         self.media_import_progress.show()
         self._update_media_import_progress("анализ голосов")
@@ -4137,8 +6937,8 @@ class MainWindow(QMainWindow):
         logger.info(
             "media import resources model=%s runtime=%s reason=%s cpu_count=%s available_memory_mb=%s target_workers=%s adaptive_limit=%s unsafe=%s files=%s",
             self.model_combo.currentText(),
-            self._whisper_runtime.label,
-            self._whisper_runtime.reason,
+            self._runtime_for_model(self.model_combo.currentText()).label,
+            self._runtime_for_model(self.model_combo.currentText()).reason,
             os.cpu_count(),
             available_memory_mb(),
             self._media_import_max_inflight_turns,
@@ -4178,7 +6978,7 @@ class MainWindow(QMainWindow):
         self._set_status(
             f"Импорт {current_index}/{self._media_import_total}: "
             f"{item.relative_path.name} · {self.model_combo.currentText()} "
-            f"· {self._whisper_runtime.label} "
+            f"· {self._runtime_for_model(self.model_combo.currentText()).label} "
             f"· workers {self._media_import_adaptive_limit}→{self._media_import_max_inflight_turns} · adaptive"
         )
         self._update_media_import_progress("анализ голосов", item.relative_path.name)
@@ -4201,6 +7001,7 @@ class MainWindow(QMainWindow):
                 dialog_id=item.dialog_id,
                 job_id=job_id,
                 file_index=current_index,
+                audio_plan=item.audio_plan,
             )
         except Exception as exc:
             logger.exception("failed to submit media analysis file=%s", item.relative_path)
@@ -4228,6 +7029,12 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_media_analysis_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
+        if self._closing:
+            if isinstance(payload, tuple) and len(payload) == 2:
+                self._remove_temporary_audio_path(
+                    getattr(payload[1], "temporary_audio_path", None)
+                )
+            return
         self._drain_processing_events()
         item, analysis = payload
         current = self._media_import_current_item
@@ -4253,9 +7060,61 @@ class MainWindow(QMainWindow):
             self._media_import_done_count += 1
             self._submit_next_media_file()
             return
-        turns = self._coalesce_speaker_turns(item.job_id, analysis.turns)
+        turns = self._coalesce_speaker_turns(
+            item.job_id,
+            analysis.turns,
+            allow_short_neural_clusters=True,
+        )
+        try:
+            self.repository.record_media_diarization(
+                dialog_id=item.dialog_id,
+                job_id=item.job_id,
+                media_path=analysis.media_path,
+                relative_path=analysis.relative_path,
+                duration_seconds=analysis.duration_seconds,
+                backend=analysis.diarization_backend,
+                model_revision=analysis.diarization_model_revision,
+                activities=analysis.speaker_activities,
+                assignments=self._job_speaker_assignments.get(item.job_id, {}),
+            )
+        except Exception as exc:
+            logger.exception(
+                "failed to persist media diarization job_id=%s",
+                item.job_id,
+            )
+            if analysis.diarization_backend == COMMUNITY_BACKEND:
+                message = (
+                    "Не удалось сохранить данные диаризации Community-1. "
+                    "Импорт остановлен, чтобы не объединить реплики "
+                    f"разных говорящих: {exc}"
+                )
+                self._media_import_warnings.append(message)
+                self._media_import_stop_reason = message
+                self._import_stop_requested = True
+                self._finish_media_import(stopped=True)
+                self._show_warning(message)
+                return
         self._media_current_duration_seconds = max(0.0, analysis.duration_seconds)
-        self._media_current_turn_total = len(turns)
+        use_attributed_file = should_use_attributed_media(
+            turns,
+            analysis.duration_seconds,
+        )
+        chunks_enabled_for_model = (
+            ATTRIBUTED_CHUNKS_ENABLED
+            or transcription_model_spec(self.model_combo.currentText()).backend
+            == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+        )
+        use_attributed_chunks = (
+            chunks_enabled_for_model
+            and should_use_attributed_chunks(
+                turns,
+                analysis.duration_seconds,
+            )
+        )
+        use_single_attributed_job = use_attributed_file or use_attributed_chunks
+        self._media_current_turn_total = (
+            1 if use_single_attributed_job else len(turns)
+        )
         self._media_current_turn_done = 0
         telemetry = self._media_telemetry_by_job.setdefault(
             item.job_id,
@@ -4272,26 +7131,66 @@ class MainWindow(QMainWindow):
             self._complete_current_media_file()
             return
         file_index = self._media_import_done_count + 1
-        self._media_turn_queue = [
-            MediaTurnQueueItem(
-                media_item=item,
-                turn=turn,
-                turn_index=index,
-                total_turns=len(turns),
-                file_index=file_index,
+        if use_attributed_file:
+            self._media_turn_queue = [
+                MediaTurnQueueItem(
+                    media_item=item,
+                    turn=turns[0],
+                    turn_index=1,
+                    total_turns=1,
+                    file_index=file_index,
+                    mode="attributed_file",
+                    attribution_turns=tuple(turns),
+                )
+            ]
+            progress_detail = f"{item.relative_path.name} · цельная запись"
+        elif use_attributed_chunks:
+            self._media_turn_queue = [
+                MediaTurnQueueItem(
+                    media_item=item,
+                    turn=turns[0],
+                    turn_index=1,
+                    total_turns=1,
+                    file_index=file_index,
+                    mode="attributed_chunks",
+                    attribution_turns=tuple(turns),
+                )
+            ]
+            progress_detail = (
+                f"{item.relative_path.name} · контекстные блоки"
             )
-            for index, turn in enumerate(turns, start=1)
-        ]
-        self._update_media_import_progress(
-            "транскрибация",
-            f"{item.relative_path.name} · turn 0/{len(turns)}",
-        )
+        else:
+            self._media_turn_queue = [
+                MediaTurnQueueItem(
+                    media_item=item,
+                    turn=turn,
+                    turn_index=index,
+                    total_turns=len(turns),
+                    file_index=file_index,
+                )
+                for index, turn in enumerate(turns, start=1)
+            ]
+            progress_detail = (
+                f"{item.relative_path.name} · {len(turns)} фрагментов"
+            )
+            if (
+                chunks_enabled_for_model
+                and analysis.duration_seconds > MAX_ATTRIBUTED_MEDIA_SECONDS
+            ):
+                self._media_import_warnings.append(
+                    f"{item.relative_path.as_posix()}: длинная запись "
+                    "не содержит ссылок на исходное аудио; "
+                    "использую режим по репликам"
+                )
+        self._update_media_import_progress("транскрибация", progress_detail)
         self._submit_media_turns()
 
     def _coalesce_speaker_turns(
         self,
         job_id: str,
         turns: list[SpeakerTurn],
+        *,
+        allow_short_neural_clusters: bool,
     ) -> list[SpeakerTurn]:
         if job_id not in self._job_speaker_assignments:
             cluster_results = turns_to_assignment_results(turns)
@@ -4299,6 +7198,7 @@ class MainWindow(QMainWindow):
                 plan = self.repository.plan_speaker_clusters(
                     cluster_results,
                     dialog_id=self._job_dialog_ids.get(job_id),
+                    allow_short_neural_clusters=allow_short_neural_clusters,
                 )
                 self._job_speaker_assignments[job_id] = dict(plan.assignments)
                 self._job_provisional_speaker_clusters[job_id] = set(
@@ -4308,6 +7208,14 @@ class MainWindow(QMainWindow):
                 self._job_speaker_assignments[job_id] = {}
                 self._job_provisional_speaker_clusters[job_id] = set()
         if len(turns) <= 1:
+            return split_long_turns(turns)
+        if all(
+            turn.diarization_backend == "pyannote-community-1"
+            for turn in turns
+        ):
+            # Community-1 exclusive boundaries are authoritative.  The
+            # legacy coalescer is allowed to absorb weak, different-speaker
+            # interjections and would therefore corrupt this timeline.
             return split_long_turns(turns)
         assignments = self._job_speaker_assignments.get(job_id, {})
         dialog_id = self._job_dialog_ids.get(job_id)
@@ -4342,6 +7250,10 @@ class MainWindow(QMainWindow):
             if not self._media_active_turns:
                 self._finish_media_import(stopped=True)
             return
+        if getattr(self, "_cloud_local_fallback_pending", False):
+            self._set_status("Подготовка локальной модели для продолжения импорта")
+            self._refresh_transport_state()
+            return
         if self._import_paused:
             self._set_status(self._media_import_pause_reason or "Импорт на паузе")
             self._refresh_transport_state()
@@ -4371,22 +7283,73 @@ class MainWindow(QMainWindow):
             if item.job_id is None:
                 continue
             key = (item.job_id, turn_item.turn_index)
+            generation = self._media_turn_submission_generation.get(key, 0) + 1
+            self._media_turn_submission_generation[key] = generation
             self._media_active_turns[key] = turn_item
-            try:
-                future = self.transcription.submit_turn(
-                    turn_item.turn,
+            if self._cloud_routing_active():
+                self._cloud_media_turn_keys.add(key)
+                cloud_audio = (
+                    tuple(turn_item.attribution_turns)
+                    if turn_item.mode in {"attributed_file", "attributed_chunks"}
+                    else (turn_item.turn,)
+                )
+                self._submit_cloud_transcription(
+                    context="media_turn",
                     dialog_id=item.dialog_id,
                     job_id=item.job_id,
-                    turn_index=turn_item.turn_index,
-                    total_turns=turn_item.total_turns,
-                    file_index=turn_item.file_index,
-                    label=item.relative_path.as_posix(),
+                    audio=cloud_audio,
+                    kind="media_import",
+                    operation_key=key,
                 )
+                self._media_import_warmed_turn_slots = max(
+                    self._media_import_warmed_turn_slots,
+                    len(self._media_active_turns),
+                )
+                self._media_import_max_reached_workers = max(
+                    self._media_import_max_reached_workers,
+                    len(self._media_active_turns),
+                )
+                continue
+            try:
+                if turn_item.mode == "attributed_file":
+                    future = self.transcription.submit_attributed_media(
+                        list(turn_item.attribution_turns),
+                        dialog_id=item.dialog_id,
+                        job_id=item.job_id,
+                        label=item.relative_path.as_posix(),
+                        duration_seconds=self._media_current_duration_seconds,
+                    )
+                elif turn_item.mode == "attributed_chunks":
+                    future = self.transcription.submit_attributed_chunks(
+                        list(turn_item.attribution_turns),
+                        dialog_id=item.dialog_id,
+                        job_id=item.job_id,
+                        label=item.relative_path.as_posix(),
+                        duration_seconds=self._media_current_duration_seconds,
+                    )
+                else:
+                    future = self.transcription.submit_turn(
+                        turn_item.turn,
+                        dialog_id=item.dialog_id,
+                        job_id=item.job_id,
+                        turn_index=turn_item.turn_index,
+                        total_turns=turn_item.total_turns,
+                        file_index=turn_item.file_index,
+                        label=item.relative_path.as_posix(),
+                    )
             except Exception as exc:
                 logger.exception("failed to submit media turn key=%s", key)
-                if self._is_memory_pool_failure(exc):
+                memory_failure = self._is_memory_pool_failure(exc)
+                if turn_item.mode == "attributed_chunks" or memory_failure:
                     self.signals.media_turn_failed.emit(
-                        (key, self._memory_failure_message(exc), True)
+                        (
+                            key,
+                            generation,
+                            self._memory_failure_message(exc)
+                            if memory_failure
+                            else str(exc),
+                            memory_failure,
+                        )
                     )
                 else:
                     self._media_active_turns.pop(key, None)
@@ -4400,32 +7363,99 @@ class MainWindow(QMainWindow):
                 self._media_import_max_reached_workers,
                 len(self._media_active_turns),
             )
-            future.add_done_callback(
-                lambda done, queue_key=key: self._on_media_turn_future_done(
+            def handle_done(
+                done,  # type: ignore[no-untyped-def]
+                queue_key=key,
+                submission_generation=generation,
+            ) -> None:
+                self._on_media_turn_future_done(
                     done,
                     queue_key,
+                    submission_generation,
                 )
-            )
+
+            future.add_done_callback(handle_done)
         self._refresh_processing_progress()
+
+    def _retry_media_turn_locally(self, key: object) -> None:
+        if not isinstance(key, tuple) or len(key) != 2:
+            return
+        turn_item = self._media_active_turns.get(key)
+        if turn_item is None:
+            return
+        job_id = str(key[0])
+        generation = self._media_turn_submission_generation.get(key, 0)
+        try:
+            if turn_item.mode == "attributed_file":
+                future = self.transcription.submit_attributed_media(
+                    list(turn_item.attribution_turns),
+                    dialog_id=turn_item.media_item.dialog_id,
+                    job_id=job_id,
+                    label=turn_item.media_item.relative_path.as_posix(),
+                    duration_seconds=self._media_current_duration_seconds,
+                )
+            elif turn_item.mode == "attributed_chunks":
+                future = self.transcription.submit_attributed_chunks(
+                    list(turn_item.attribution_turns),
+                    dialog_id=turn_item.media_item.dialog_id,
+                    job_id=job_id,
+                    label=turn_item.media_item.relative_path.as_posix(),
+                    duration_seconds=self._media_current_duration_seconds,
+                )
+            else:
+                future = self.transcription.submit_turn(
+                    turn_item.turn,
+                    dialog_id=turn_item.media_item.dialog_id,
+                    job_id=job_id,
+                    turn_index=turn_item.turn_index,
+                    total_turns=turn_item.total_turns,
+                    file_index=turn_item.file_index,
+                    label=turn_item.media_item.relative_path.as_posix(),
+                )
+        except Exception as exc:
+            self.signals.media_turn_failed.emit((key, generation, str(exc), False))
+            return
+        future.add_done_callback(
+            lambda done: self._on_media_turn_future_done(done, key, generation)
+        )
 
     def _on_media_turn_future_done(
         self,
-        future: concurrent.futures.Future[TranscriptionResult],
+        future: concurrent.futures.Future[
+            TranscriptionResult | list[TranscriptionResult]
+        ],
         key: tuple[str, int],
+        generation: int,
     ) -> None:
         try:
             result = future.result()
         except Exception as exc:
             logger.exception("media turn failed key=%s", key)
+            cancelled = isinstance(exc, concurrent.futures.CancelledError)
             fatal = self._is_memory_pool_failure(exc)
             message = self._memory_failure_message(exc) if fatal else str(exc)
-            self.signals.media_turn_failed.emit((key, message, fatal))
+            self.signals.media_turn_failed.emit(
+                (key, generation, message, fatal, cancelled)
+            )
         else:
-            self.signals.media_turn_ready.emit((key, result))
+            self.signals.media_turn_ready.emit((key, generation, result))
 
     @Slot(object)
     def _on_media_turn_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
-        key, result = payload
+        if self._closing:
+            return
+        if len(payload) == 3:
+            key, generation, output = payload
+            if generation != self._media_turn_submission_generation.get(key):
+                logger.info(
+                    "ignoring stale media turn result key=%s generation=%s current=%s",
+                    key,
+                    generation,
+                    self._media_turn_submission_generation.get(key),
+                )
+                return
+        else:
+            key, output = payload
         turn_item = self._media_active_turns.pop(key, None)
         if turn_item is None:
             logger.info("ignoring orphan media turn result key=%s", key)
@@ -4435,18 +7465,41 @@ class MainWindow(QMainWindow):
             key[0],
             MediaImportTelemetry(),
         )
-        telemetry.completed_turns += 1
-        event = TranscribedTurnResult(
-            job_id=key[0],
-            dialog_id=turn_item.media_item.dialog_id,
-            result=result,
-            file_index=turn_item.file_index,
-            turn_index=turn_item.turn_index,
-            total_turns=turn_item.total_turns,
-        )
-        self._handle_transcribed_turn(event)
-        if not result.text:
-            telemetry.empty_turns += 1
+        if turn_item.mode in {"attributed_file", "attributed_chunks"}:
+            results = output if isinstance(output, list) else [output]
+            indexed_results = [
+                (result_index, len(results), result)
+                for result_index, result in enumerate(results, start=1)
+            ]
+        else:
+            legacy_results = output if isinstance(output, list) else [output]
+            if len(legacy_results) > 1:
+                logger.error(
+                    "legacy media turn returned multiple results key=%s count=%s; "
+                    "keeping the first result",
+                    key,
+                    len(legacy_results),
+                )
+            indexed_results = [
+                (
+                    turn_item.turn_index,
+                    turn_item.total_turns,
+                    legacy_results[0],
+                )
+            ] if legacy_results else []
+        telemetry.completed_turns += len(indexed_results)
+        for result_index, total_results, result in indexed_results:
+            event = TranscribedTurnResult(
+                job_id=key[0],
+                dialog_id=turn_item.media_item.dialog_id,
+                result=result,
+                file_index=turn_item.file_index,
+                turn_index=result_index,
+                total_turns=total_results,
+            )
+            self._handle_transcribed_turn(event)
+            if not result.text:
+                telemetry.empty_turns += 1
         self._media_current_turn_done += 1
         self._record_media_turn_success()
         self._update_media_turn_progress(turn_item)
@@ -4489,11 +7542,48 @@ class MainWindow(QMainWindow):
 
     @Slot(object)
     def _on_media_turn_failed(self, payload) -> None:  # type: ignore[no-untyped-def]
-        key, message, *rest = payload
+        if self._closing:
+            return
+        key = payload[0]
+        if len(payload) >= 4 and isinstance(payload[1], int):
+            generation = payload[1]
+            message = payload[2]
+            rest = payload[3:]
+            if generation != self._media_turn_submission_generation.get(key):
+                logger.info(
+                    "ignoring stale media turn failure key=%s generation=%s current=%s",
+                    key,
+                    generation,
+                    self._media_turn_submission_generation.get(key),
+                )
+                return
+        else:
+            message = payload[1]
+            rest = payload[2:]
         fatal = bool(rest[0]) if rest else False
+        cancelled = bool(rest[1]) if len(rest) > 1 else False
         turn_item = self._media_active_turns.pop(key, None)
         if turn_item is None:
             logger.info("ignoring orphan media turn failure key=%s message=%s", key, message)
+            return
+        if turn_item.mode == "attributed_chunks":
+            if cancelled and self._import_stop_requested:
+                self._finish_media_import(stopped=True)
+                return
+            self._media_import_warnings.append(
+                f"{turn_item.media_item.relative_path.as_posix()}: "
+                "контекстное распознавание не завершено; "
+                f"повторяю по репликам: {message}"
+            )
+            if fatal:
+                self._handle_media_turn_memory_failure(key, turn_item, str(message))
+            else:
+                self._fallback_attributed_job_to_turns(
+                    key,
+                    turn_item,
+                    str(message),
+                    restart_transcription=False,
+                )
             return
         if fatal:
             self._handle_media_turn_memory_failure(key, turn_item, str(message))
@@ -4523,6 +7613,60 @@ class MainWindow(QMainWindow):
             return
         self._submit_media_turns()
 
+    def _fallback_attributed_job_to_turns(
+        self,
+        failed_key: tuple[str, int],
+        failed_turn_item: MediaTurnQueueItem,
+        message: str,
+        *,
+        restart_transcription: bool,
+    ) -> None:
+        legacy_turns = list(failed_turn_item.attribution_turns)
+        if not legacy_turns:
+            self._import_stop_requested = True
+            self._media_import_stop_reason = (
+                "Не удалось восстановить реплики для безопасного режима"
+            )
+            self._finish_media_import(stopped=True)
+            return
+        self._media_active_turns.clear()
+        self._media_current_turn_total = len(legacy_turns)
+        self._media_current_turn_done = 0
+        telemetry = self._media_telemetry_by_job.setdefault(
+            failed_key[0],
+            MediaImportTelemetry(),
+        )
+        telemetry.planned_turns = len(legacy_turns)
+        self._media_turn_queue = [
+            MediaTurnQueueItem(
+                media_item=failed_turn_item.media_item,
+                turn=turn,
+                turn_index=index,
+                total_turns=len(legacy_turns),
+                file_index=failed_turn_item.file_index,
+            )
+            for index, turn in enumerate(legacy_turns, start=1)
+        ] + self._media_turn_queue
+        self._media_import_adaptive_limit = 1
+        self._media_import_last_stable_worker_limit = 1
+        self._media_import_warmed_turn_slots = 0
+        logger.warning(
+            "attributed transcription failed; falling back atomically to "
+            "per-turn mode job_id=%s mode=%s turns=%s restart=%s message=%s",
+            failed_key[0],
+            failed_turn_item.mode,
+            len(legacy_turns),
+            restart_transcription,
+            message,
+        )
+        self._set_status(
+            f"Перехожу на безопасный режим: {len(legacy_turns)} реплик"
+        )
+        if restart_transcription:
+            self._restart_transcription_after_memory_failure()
+        self._refresh_transport_state()
+        self._submit_media_turns()
+
     def _handle_media_turn_memory_failure(
         self,
         failed_key: tuple[str, int],
@@ -4539,6 +7683,14 @@ class MainWindow(QMainWindow):
             f"{failed_turn_item.media_item.relative_path.as_posix()} turn "
             f"{failed_turn_item.turn_index}: RAM предел, повторю безопаснее"
         )
+        if failed_turn_item.mode in {"attributed_file", "attributed_chunks"}:
+            self._fallback_attributed_job_to_turns(
+                failed_key,
+                failed_turn_item,
+                message,
+                restart_transcription=True,
+            )
+            return
         if self._media_import_adaptive_limit <= 1:
             logger.error(
                 "media import stopping after OOM at minimum workers key=%s message=%s",
@@ -4565,14 +7717,25 @@ class MainWindow(QMainWindow):
             self._media_import_max_reached_workers,
         )
 
-        requeue_items = [failed_turn_item]
+        inserted_active_keys = {
+            key
+            for key in self._media_active_turns
+            if key in self._inserted_turn_keys
+        }
+        failed_already_inserted = failed_key in self._inserted_turn_keys
+        terminal_count = len(inserted_active_keys) + int(failed_already_inserted)
+        if terminal_count:
+            self._media_current_turn_done += terminal_count
+            telemetry.completed_turns += terminal_count
+
+        requeue_items = [] if failed_already_inserted else [failed_turn_item]
         requeue_items.extend(
             item
             for key, item in sorted(
                 self._media_active_turns.items(),
                 key=lambda entry: entry[0][1],
             )
-            if key not in self._inserted_turn_keys
+            if key not in inserted_active_keys
         )
         self._media_active_turns.clear()
         requeue_items = sorted(
@@ -4596,6 +7759,12 @@ class MainWindow(QMainWindow):
         )
         self._restart_transcription_after_memory_failure()
         self._refresh_transport_state()
+        if (
+            self._media_current_turn_done >= self._media_current_turn_total
+            and not self._media_turn_queue
+        ):
+            self._complete_current_media_file()
+            return
         self._submit_media_turns()
 
     def _restart_transcription_after_memory_failure(self) -> None:
@@ -4671,6 +7840,9 @@ class MainWindow(QMainWindow):
         self._cleanup_current_media_audio()
         self._media_turn_queue = []
         self._media_active_turns = {}
+        self._media_turn_submission_generation.clear()
+        self._cloud_media_turn_keys.clear()
+        self._cloud_media_futures.clear()
         self._media_import_current_item = None
         self._media_current_duration_seconds = 0.0
         self._media_current_turn_total = 0
@@ -4711,6 +7883,15 @@ class MainWindow(QMainWindow):
     def _request_stop_media_import(self) -> None:
         if not self._importing_media:
             return
+        has_active_attributed_file = any(
+            item.mode == "attributed_file"
+            for item in self._media_active_turns.values()
+        )
+        active_chunk_job_ids = {
+            key[0]
+            for key, item in self._media_active_turns.items()
+            if item.mode == "attributed_chunks"
+        }
         self._import_stop_requested = True
         self._import_paused = False
         self._media_import_pause_reason = None
@@ -4719,12 +7900,31 @@ class MainWindow(QMainWindow):
         self._media_turn_queue = []
         self._set_status("Останавливаю импорт")
         self._refresh_transport_state()
-        if not self._media_active_turns:
-            if (
-                self._media_import_current_item is not None
-                and self._media_current_turn_total == 0
-            ):
+        active_cloud_keys = self._cloud_media_turn_keys.intersection(
+            self._media_active_turns
+        )
+        if active_cloud_keys:
+            pending_cloud_futures = [
+                self._cloud_media_futures.get(key) for key in active_cloud_keys
+            ]
+            self._finish_media_import(stopped=True)
+            for future in pending_cloud_futures:
+                if future is not None:
+                    future.cancel()
+            return
+        if active_chunk_job_ids:
+            cancel = getattr(self.transcription, "cancel_attributed_chunks", None)
+            requested = bool(
+                callable(cancel)
+                and any(bool(cancel(job_id)) for job_id in active_chunk_job_ids)
+            )
+            if requested:
+                self._set_status("Останавливаю после текущего блока")
                 return
+        if has_active_attributed_file or active_chunk_job_ids:
+            self._finish_media_import(stopped=True)
+            return
+        if not self._media_active_turns:
             self._finish_media_import(stopped=True)
 
     def _finish_media_import(self, stopped: bool = False) -> None:
@@ -4735,7 +7935,8 @@ class MainWindow(QMainWindow):
         if self._importing_media and not self._listening:
             self._stop_worker_service(self.transcription, force=True)
             self.transcription = self._new_transcription_service(
-                self.model_combo.currentText()
+                self.transcription_settings.live_model_size,
+                live_mode=True,
             )
             self._preloaded_model_keys.clear()
         self._cleanup_current_media_audio()
@@ -4743,7 +7944,11 @@ class MainWindow(QMainWindow):
         self._media_import_queue = []
         self._media_turn_queue = []
         self._media_active_turns = {}
+        self._media_turn_submission_generation.clear()
+        self._cloud_media_turn_keys.clear()
+        self._cloud_media_futures.clear()
         self._importing_media = False
+        self._cloud_operation_active = False
         self._import_paused = False
         self._import_stop_requested = False
         self._media_import_pause_reason = None
@@ -4848,28 +8053,83 @@ class MainWindow(QMainWindow):
         self,
         operation_label: str,
         after_load: Callable[[], None],
+        *,
+        model_size: str | None = None,
+        live_mode: bool = False,
     ) -> None:
-        model = self.model_combo.currentText()
-        runtime = self._runtime_for_model(model)
-        key = self._model_key(model, runtime)
-        if key in self._preloaded_model_keys:
+        if self._cloud_processing_active():
             after_load()
             return
-        if not self._confirm_model_load(model, runtime, operation_label):
+        model = model_size or self.model_combo.currentText()
+        runtime = self._runtime_for_model(model)
+        key = self._model_key(model, runtime)
+        if self._local_model_is_ready(model, runtime, live_mode=live_mode):
+            after_load()
+            return
+        if not self._confirm_model_load(
+            model,
+            runtime,
+            operation_label,
+            live_mode=live_mode,
+        ):
             return
         self._pending_after_model_load = after_load
-        self._begin_model_load(model, runtime, key)
+        self._begin_model_load(model, runtime, key, live_mode=live_mode)
+
+    def _local_model_is_ready(
+        self,
+        model: str,
+        runtime: WhisperRuntime,
+        *,
+        live_mode: bool,
+    ) -> bool:
+        key = self._model_key(model, runtime)
+        return bool(
+            key in self._preloaded_model_keys
+            and getattr(self.transcription, "model_size", None) == model
+            and bool(getattr(self.transcription, "live_mode", False)) == live_mode
+        )
 
     def _confirm_model_load(
         self,
         model: str,
         runtime: WhisperRuntime,
         operation_label: str,
+        *,
+        live_mode: bool = False,
     ) -> bool:
         download_mb = transcription_model_download_mb(model)
         memory_mb = transcription_model_memory_mb(model)
-        workers = self._effective_worker_count(model, runtime)
-        cached = whisper_model_is_cached(model)
+        workers = 1 if live_mode else self._effective_worker_count(model, runtime)
+        is_parakeet = (
+            transcription_model_spec(model).backend
+            == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+        )
+        if is_parakeet:
+            cached = bool(verify_parakeet_install().get("ready"))
+        else:
+            cached = whisper_model_is_cached(model)
+        if is_parakeet and cached:
+            return self._confirm(
+                f"Для {operation_label} установка Parakeet и NeMo-Speech готова.\n\n"
+                "Скачивание не потребуется; перед запуском будет повторно "
+                "проверена целостность runtime и модели.\n"
+                "Parakeet загружается один раз на каждое задание распознавания.\n"
+                f"Примерное потребление памяти: {self._format_size_mb(memory_mb)}.\n"
+                f"Backend: {runtime.label}.\n\n"
+                "Во время проверки Start и импорт недоступны."
+            )
+        if is_parakeet:
+            return self._confirm(
+                f"Для {operation_label} нужно установить NeMo-Speech и скачать "
+                "Parakeet TDT v3 Q8.\n\n"
+                f"Примерный размер скачивания: {self._format_size_mb(download_mb)}.\n"
+                f"Примерное потребление памяти: {self._format_size_mb(memory_mb)}.\n"
+                f"Backend: {runtime.label}.\n"
+                "Модель будет загружаться один раз на каждое задание распознавания.\n\n"
+                "Во время установки можно читать чаты, искать и экспортировать; "
+                "Start и импорт временно недоступны."
+            )
         if cached:
             message = (
                 f"Для {operation_label} модель «{model}» уже найдена в локальном кэше.\n\n"
@@ -4906,6 +8166,28 @@ class MainWindow(QMainWindow):
         except Exception:
             return True
 
+    def _summary_worker_is_reusable(self, spec: SummaryModelSpec) -> bool:
+        if self._effective_summary_backend() != SUMMARY_BACKEND_BUILTIN_GGUF:
+            return False
+        checker = getattr(
+            self.summary_service.backend,
+            "has_compatible_worker",
+            None,
+        )
+        if not callable(checker):
+            return False
+        try:
+            return bool(
+                checker(
+                    spec.name,
+                    self.summary_settings.context_tokens,
+                    self.summary_settings.local_gguf_path,
+                )
+            )
+        except Exception:
+            logger.exception("failed to inspect resident summary worker")
+            return False
+
     def _confirm_summary_model_load(self, model_name: str) -> bool:
         spec = summary_model_by_name(model_name)
         estimate = estimate_summary_hardware(
@@ -4913,7 +8195,16 @@ class MainWindow(QMainWindow):
             self.summary_settings.device_mode,
             self.summary_settings.device_index,
             stt_runtime_label=self._whisper_runtime.label,
+            context_tokens=self.summary_settings.context_tokens,
+            model_path=self.summary_settings.local_gguf_path,
         )
+        if getattr(estimate, "blocked", False):
+            self._show_warning(
+                "Локальную AI-модель нельзя безопасно загрузить.\n\n"
+                f"{estimate.warning or 'Недостаточно свободной RAM/VRAM.'}\n\n"
+                "Уменьшите контекст, выберите меньшую модель или освободите память."
+            )
+            return False
         backend_label = self._summary_backend_label(self._effective_summary_backend())
         warning = f"\n\n{estimate.warning}" if estimate.warning else ""
         hf_warning = ""
@@ -4931,7 +8222,13 @@ class MainWindow(QMainWindow):
         return self._confirm(
             f"Будет загружена AI-модель «{spec.label}» ({spec.parameters}).\n\n"
             f"Backend: {backend_label}.\n"
-            f"Оценка памяти: {self._format_size_mb(spec.estimated_memory_mb)}.\n"
+            f"Контекст: {estimate.context_tokens} токенов.\n"
+            f"Оценка памяти: модель "
+            f"{self._format_size_mb(estimate.model_memory_mb)} + KV-кэш "
+            f"{self._format_size_mb(estimate.kv_cache_memory_mb)} + runtime "
+            f"{self._format_size_mb(estimate.runtime_memory_mb)} = пик "
+            f"{self._format_size_mb(estimate.peak_memory_mb)}; с запасом "
+            f"{self._format_size_mb(estimate.required_available_mb)}.\n"
             "Во время загрузки можно читать чаты, искать и экспортировать."
             f"{warning}{hf_warning}\n\n"
             "Скачать сейчас?"
@@ -4945,6 +8242,8 @@ class MainWindow(QMainWindow):
         if self._is_busy():
             return
         spec = summary_model_by_name(model_name)
+        job_id = uuid.uuid4().hex
+        self._summary_model_job_id = job_id
         self._summary_model_loading = True
         self._summary_started_at = time.monotonic()
         self.summary_progress.setRange(0, 0)
@@ -4952,15 +8251,24 @@ class MainWindow(QMainWindow):
         mode = "через Ollama" if force_ollama_cli else ""
         self._set_status(f"Скачивание AI-модели {mode}: {spec.label}".strip())
         self._refresh_transport_state()
+        summary_service = self.summary_service
+        pull_service: object
+        if force_ollama_cli:
+            pull_service = OllamaService()
+        else:
+            pull_service = summary_service.backend
+        self._summary_model_job_service = pull_service
+        if not force_ollama_cli:
+            summary_service.begin_job()
 
         def pull_model() -> str:
             if force_ollama_cli:
-                OllamaService().pull_model_cli(
+                pull_service.pull_model_cli(  # type: ignore[attr-defined]
                     summary_model_ollama_tag(spec.name),
                     progress=self.signals.summary_progress.emit,
                 )
             else:
-                self.summary_service.ensure_model(
+                summary_service.ensure_model(
                     spec.name,
                     progress=self.signals.summary_progress.emit,
                 )
@@ -4968,13 +8276,22 @@ class MainWindow(QMainWindow):
 
         future = self._summary_executor.submit(pull_model)
         self._summary_model_future = future
-        future.add_done_callback(self._on_summary_model_future_done)
+        future.add_done_callback(
+            lambda done, job_id=job_id: self._on_summary_model_future_done(
+                done,
+                job_id,
+            )
+        )
 
     def _on_summary_model_future_done(
         self,
         future: concurrent.futures.Future[str],
+        job_id: str,
     ) -> None:
-        if not self._summary_model_loading:
+        if (
+            not self._summary_model_loading
+            or job_id != self._summary_model_job_id
+        ):
             return
         try:
             label = future.result()
@@ -4999,17 +8316,28 @@ class MainWindow(QMainWindow):
         if not self._summary_model_loading:
             return
         try:
-            cancel = getattr(self.summary_service.backend, "cancel_download", None)
+            old_summary_service = self.summary_service
+            job_service = self._summary_model_job_service
+            cancel = getattr(job_service, "cancel_download", None)
             if callable(cancel):
                 cancel()
-            else:
-                close = getattr(self.summary_service.backend, "close", None)
-                if callable(close):
-                    close()
+            close = getattr(job_service, "close", None)
+            if callable(close):
+                close()
+            if job_service is not old_summary_service.backend:
+                close_backend = getattr(old_summary_service.backend, "close", None)
+                if callable(close_backend):
+                    close_backend()
         except Exception:
             logger.exception("failed to cancel summary model download")
         if self._summary_model_future is not None:
             self._summary_model_future.cancel()
+        try:
+            self._summary_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            logger.exception("failed to shutdown summary download executor")
+        self._summary_executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        self.summary_service = DialogSummaryService(self._new_summary_backend())
         self._finish_summary_ui()
         self._set_status("Загрузка AI-модели остановлена; прогресс сохранён")
 
@@ -5018,11 +8346,16 @@ class MainWindow(QMainWindow):
         model: str,
         runtime: WhisperRuntime,
         key: tuple[str, str, str, int],
+        *,
+        live_mode: bool = False,
     ) -> None:
+        self._model_load_generation += 1
+        self._model_load_active_generation = self._model_load_generation
         self._model_loading = True
         self._model_load_key = key
         self._model_load_started_at = time.monotonic()
         self._model_load_model = model
+        self._model_load_is_live = live_mode
         self._model_load_runtime_label = runtime.label
         self._model_load_stage = "checking"
         self._model_load_downloaded_bytes = None
@@ -5039,6 +8372,12 @@ class MainWindow(QMainWindow):
         try:
             self._stop_worker_service(self.transcription, force=True)
             self._preloaded_model_keys.clear()
+            if (
+                transcription_model_spec(model).backend
+                == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+            ):
+                self._begin_parakeet_install(model, runtime, key)
+                return
             cached_path = whisper_model_cached_path(model)
             if cached_path is not None:
                 self._handle_model_load_progress(
@@ -5066,6 +8405,107 @@ class MainWindow(QMainWindow):
             logger.exception("failed to start model download/preload")
             self._finish_model_load_failed(str(exc))
 
+    def _begin_parakeet_install(
+        self,
+        model: str,
+        runtime: WhisperRuntime,
+        key: tuple[str, str, str, int],
+    ) -> None:
+        generation = self._model_load_active_generation
+        cancel_event = threading.Event()
+        self._model_install_cancel_event = cancel_event
+        self._model_load_stage = "checking"
+        self._model_load_detail = "Проверка кэша"
+        self._refresh_model_load_status()
+
+        def report(event: ModelDownloadProgress) -> None:
+            self.signals.model_load_progress.emit(
+                ModelLoadProgress(
+                    model_size=model,
+                    stage=event.stage,
+                    downloaded_bytes=event.downloaded_bytes,
+                    total_bytes=event.total_bytes,
+                    detail=event.detail,
+                    updated_at=event.updated_at,
+                    speed_bps=event.speed_bps,
+                    eta_seconds=event.eta_seconds,
+                    route=event.route,
+                    engine=event.engine,
+                    retry_count=event.retry_count,
+                    resumed_bytes=event.resumed_bytes,
+                )
+            )
+
+        def install() -> ParakeetRuntime:
+            try:
+                return resolve_parakeet_runtime()
+            except ParakeetRuntimeUnavailable:
+                return install_parakeet_runtime(
+                    progress=report,
+                    cancel_event=cancel_event,
+                )
+
+        future = self._model_install_executor.submit(install)
+        self._model_install_future = future
+        future.add_done_callback(
+            lambda done: self._on_parakeet_install_future_done(
+                done,
+                model,
+                runtime,
+                key,
+                cancel_event,
+                generation,
+            )
+        )
+
+    def _on_parakeet_install_future_done(
+        self,
+        future: concurrent.futures.Future[ParakeetRuntime],
+        model: str,
+        runtime: WhisperRuntime,
+        key: tuple[str, str, str, int],
+        cancel_event: threading.Event,
+        generation: int | None,
+    ) -> None:
+        if cancel_event.is_set():
+            return
+        try:
+            installed = future.result()
+        except concurrent.futures.CancelledError:
+            return
+        except Exception as exc:
+            logger.exception("Parakeet install failed")
+            try:
+                self.signals.model_load_failed.emit((generation, key, str(exc)))
+            except RuntimeError:
+                pass
+            return
+        try:
+            self.signals.parakeet_install_ready.emit(
+                (generation, model, runtime, key, str(installed.model_path))
+            )
+        except RuntimeError:
+            pass
+
+    @Slot(object)
+    def _on_parakeet_install_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
+        if getattr(self, "_closing", False) or not self._model_loading:
+            return
+        if isinstance(payload, tuple) and len(payload) == 5:
+            generation, model, runtime, key, model_path = payload
+        else:
+            model, runtime, key, model_path = payload
+            generation = self._model_load_active_generation
+        if (
+            generation != self._model_load_active_generation
+            or key != self._model_load_key
+            or model != self._model_load_model
+        ):
+            return
+        self._model_install_future = None
+        self._model_install_cancel_event = None
+        self._start_model_preload(model, runtime, key, model_path)
+
     def _start_model_preload(
         self,
         model: str,
@@ -5073,25 +8513,42 @@ class MainWindow(QMainWindow):
         key: tuple[str, str, str, int],
         model_path: str,
     ) -> None:
+        generation = self._model_load_active_generation
         self._whisper_model_path = model_path
         self._whisper_model_path_model = model
-        self._model_load_stage = "loading"
-        self._model_load_detail = "Модель скачана, faster-whisper загружает её в память."
+        is_parakeet = (
+            transcription_model_spec(model).backend
+            == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+        )
+        if is_parakeet:
+            self._model_load_stage = "checking"
+            self._model_load_detail = (
+                "Проверяю целостность NeMo-Speech и Parakeet. "
+                "Модель будет загружаться один раз на задание распознавания."
+            )
+        else:
+            self._model_load_stage = "loading"
+            self._model_load_detail = (
+                "Модель скачана, выбранный STT backend загружает её в память."
+            )
         self._refresh_model_load_status()
         try:
             self.transcription = self._new_transcription_service(
                 model,
                 model_path=model_path,
+                live_mode=self._model_load_is_live,
             )
             future = self.transcription.submit_model_preload(model_path)
+            self._model_preload_future = future
         except Exception as exc:
             logger.exception("failed to submit model preload")
             self._finish_model_load_failed(str(exc))
             return
         future.add_done_callback(
-            lambda done, expected_key=key: self._on_model_load_future_done(
+            lambda done, expected_key=key, expected_generation=generation: self._on_model_load_future_done(
                 done,
                 expected_key,
+                expected_generation,
             )
         )
 
@@ -5111,15 +8568,26 @@ class MainWindow(QMainWindow):
             self.processing_progress.setFormat(
                 self._t(f"{stage_label}: {model} · {elapsed}")
             )
-        detail = self._model_load_detail or (
-            f"Модель {model} готовится для {runtime_label}. "
-            "Если её нет в локальном кэше, сейчас идёт скачивание; "
-            "после скачивания faster-whisper загрузит модель в память."
-        )
+        if (
+            transcription_model_spec(model).backend
+            == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+        ):
+            default_detail = (
+                "Проверяю установку NeMo-Speech и Parakeet. "
+                "После проверки модель будет загружаться один раз "
+                "на задание распознавания."
+            )
+        else:
+            default_detail = (
+                f"Модель {model} готовится для {runtime_label}. "
+                "Если её нет в локальном кэше, сейчас идёт скачивание; "
+                "после скачивания выбранный STT backend загрузит модель в память."
+            )
+        detail = self._model_load_detail or default_detail
         if elapsed_seconds >= 180:
             detail += (
-                " Загрузка дольше 3 минут: для turbo/large это возможно на медленной сети "
-                "или при первом запуске."
+                " Загрузка дольше 3 минут возможна для крупных моделей, "
+                "первой установки Parakeet или на медленной сети."
             )
         if elapsed_seconds >= 600:
             detail += (
@@ -5173,10 +8641,19 @@ class MainWindow(QMainWindow):
                 self._t(f"{stage_label}: {event.model_size}")
             )
             if event.total_bytes:
-                self._model_load_detail = (
-                    f"{self._format_bytes(event.total_bytes)} готово. "
-                    "Теперь модель загружается в память."
-                )
+                if (
+                    transcription_model_spec(event.model_size).backend
+                    == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+                ):
+                    self._model_load_detail = (
+                        f"{self._format_bytes(event.total_bytes)} готово. "
+                        "Теперь проверяется целостность модели и runtime."
+                    )
+                else:
+                    self._model_load_detail = (
+                        f"{self._format_bytes(event.total_bytes)} готово. "
+                        "Теперь модель загружается в память."
+                    )
             else:
                 self._model_load_detail = (
                     event.detail or "Модель уже есть в локальном кэше."
@@ -5187,7 +8664,8 @@ class MainWindow(QMainWindow):
                 self._t(f"Загрузка в память: {event.model_size}")
             )
             self._model_load_detail = (
-                event.detail or "Модель скачана, faster-whisper загружает её в память."
+                event.detail
+                or "Модель скачана, выбранный STT backend загружает её в память."
             )
         else:
             self.processing_progress.setRange(0, 0)
@@ -5222,35 +8700,74 @@ class MainWindow(QMainWindow):
         self,
         future: concurrent.futures.Future[WhisperRuntime],
         expected_key: tuple[str, str, str, int],
+        expected_generation: int | None = None,
     ) -> None:
         try:
             runtime = future.result()
+        except concurrent.futures.CancelledError:
+            return
         except Exception as exc:
             logger.exception("model preload failed key=%s", expected_key)
-            self.signals.model_load_failed.emit(str(exc))
+            try:
+                self.signals.model_load_failed.emit(
+                    (expected_generation, expected_key, str(exc))
+                )
+            except RuntimeError:
+                pass
             return
-        self.signals.model_load_ready.emit((expected_key, runtime))
+        try:
+            self.signals.model_load_ready.emit(
+                (expected_generation, expected_key, runtime)
+            )
+        except RuntimeError:
+            pass
 
     @Slot(object)
     def _on_model_load_ready(self, payload) -> None:  # type: ignore[no-untyped-def]
-        expected_key, runtime = payload
-        model = self.model_combo.currentText()
-        current_runtime = self._whisper_runtime
+        if getattr(self, "_closing", False) or not self._model_loading:
+            return
+        if isinstance(payload, tuple) and len(payload) == 3:
+            generation, expected_key, runtime = payload
+        else:
+            expected_key, runtime = payload
+            generation = self._model_load_active_generation
+        if (
+            generation != self._model_load_active_generation
+            or expected_key != self._model_load_key
+        ):
+            logger.info(
+                "ignoring stale model preload ready generation=%s key=%s "
+                "active_generation=%s active_key=%s",
+                generation,
+                expected_key,
+                self._model_load_active_generation,
+                self._model_load_key,
+            )
+            return
+        self._model_preload_future = None
+        model = self._model_load_model or self.model_combo.currentText()
+        current_runtime = self._runtime_for_model(model)
         current_key = self._model_key(model, current_runtime)
         if self._model_key(model, runtime) == current_key:
             runtime = current_runtime
         self._whisper_runtime = runtime
         self._whisper_runtime_model = model
+        runtime_cache = getattr(self, "_whisper_runtime_by_model", None)
+        if runtime_cache is None:
+            runtime_cache = {}
+            self._whisper_runtime_by_model = runtime_cache
+        runtime_cache[model] = runtime
         self.runtime_label.setText(runtime.label)
         self.runtime_label.setToolTip(runtime.reason)
         self.transcription.device = runtime.device
         self.transcription.compute_type = runtime.compute_type
         self.transcription.device_index = runtime.device_index
         self.transcription.runtime = runtime
-        self.media_import.device = runtime.device
-        self.media_import.compute_type = runtime.compute_type
-        self.media_import.device_index = runtime.device_index
-        self.media_import.runtime = runtime
+        if model == self.transcription_settings.model_size:
+            self.media_import.device = runtime.device
+            self.media_import.compute_type = runtime.compute_type
+            self.media_import.device_index = runtime.device_index
+            self.media_import.runtime = runtime
         loaded_key = self._model_key(model, runtime)
         self._preloaded_model_keys.add(loaded_key)
         if loaded_key != expected_key:
@@ -5282,27 +8799,89 @@ class MainWindow(QMainWindow):
                 logger.exception("post model-load action failed")
                 self._show_warning(str(exc))
 
-    @Slot(str)
-    def _on_model_load_failed(self, message: str) -> None:
-        self._finish_model_load_failed(message)
+    @Slot(object)
+    def _on_model_load_failed(self, payload: object) -> None:
+        if getattr(self, "_closing", False):
+            return
+        if isinstance(payload, tuple) and len(payload) == 3:
+            generation, expected_key, message = payload
+            if (
+                not self._model_loading
+                or generation != self._model_load_active_generation
+                or expected_key != self._model_load_key
+            ):
+                logger.info(
+                    "ignoring stale model preload failure generation=%s key=%s",
+                    generation,
+                    expected_key,
+                )
+                return
+        else:
+            message = payload
+            if not self._model_loading:
+                return
+        self._finish_model_load_failed(str(message))
 
     def _finish_model_load_failed(self, message: str) -> None:
+        if not self._model_loading:
+            logger.info("ignoring model load failure without an active load: %s", message)
+            return
+        failed_live_mode = self._model_load_is_live
+        self._invalidate_model_load_callbacks()
         self._finish_model_load_ui()
         self._pending_after_model_load = None
         self._pending_summary_model_pull = None
-        self._stop_worker_service(self.transcription, force=True)
-        self.transcription = self._new_transcription_service(self.model_combo.currentText())
+        self._recreate_transcription_after_model_load_failure(
+            live_mode=failed_live_mode
+        )
         self._set_status("Ошибка загрузки модели")
         self._show_warning(f"Не удалось загрузить модель:\n{message}")
+        self._reject_pending_model_load(message)
+
+    def _invalidate_model_load_callbacks(self) -> None:
+        self._model_load_generation += 1
+        self._model_load_active_generation = None
+        self._model_preload_future = None
+
+    def _recreate_transcription_after_model_load_failure(
+        self,
+        *,
+        live_mode: bool,
+    ) -> None:
+        try:
+            self._stop_worker_service(self.transcription, force=True)
+        except Exception:
+            logger.exception("failed to stop transcription after model load failure")
+        fallback_model = (
+            self.transcription_settings.live_model_size
+            if live_mode
+            else self.transcription_settings.model_size
+        )
+        try:
+            self.transcription = self._new_transcription_service(
+                fallback_model,
+                live_mode=live_mode,
+            )
+        except Exception:
+            # Rejecting fallback waiters is more important than constructing a
+            # replacement service here. The next explicit Start recreates or
+            # retries the service through the normal model-load path.
+            logger.exception(
+                "failed to recreate transcription after model load failure"
+            )
 
     def _finish_model_load_ui(self) -> None:
         self.model_load_timer.stop()
         self._model_loading = False
+        self._model_install_future = None
+        self._model_install_cancel_event = None
         self._active_model_download_job_id = None
         self._pending_stt_download = None
         self._model_load_key = None
+        self._model_preload_future = None
         self._model_load_started_at = None
         self._model_load_model = ""
+        self._model_load_is_live = False
         self._model_load_runtime_label = ""
         self._model_load_stage = ""
         self._model_load_downloaded_bytes = None
@@ -5349,14 +8928,31 @@ class MainWindow(QMainWindow):
 
     def _runtime_for_model(self, model_size: str | None = None) -> WhisperRuntime:
         model = model_size or self.model_combo.currentText()
-        if self._whisper_runtime_model != model:
-            self._refresh_whisper_runtime(model)
-        return self._whisper_runtime
+        runtime_cache = getattr(self, "_whisper_runtime_by_model", None)
+        if runtime_cache is None:
+            runtime_cache = {}
+            self._whisper_runtime_by_model = runtime_cache
+        runtime = runtime_cache.get(model)
+        if runtime is None:
+            runtime = self._resolve_runtime_for_settings(model)
+            runtime_cache[model] = runtime
+            logger.info(
+                "whisper runtime resolved model=%s runtime=%s reason=%s",
+                model,
+                runtime.label,
+                runtime.reason,
+            )
+        return runtime
 
     def _refresh_whisper_runtime(self, model_size: str | None = None) -> None:
         model = model_size or self.model_combo.currentText()
         self._whisper_runtime = self._resolve_runtime_for_settings(model)
         self._whisper_runtime_model = model
+        runtime_cache = getattr(self, "_whisper_runtime_by_model", None)
+        if runtime_cache is None:
+            runtime_cache = {}
+            self._whisper_runtime_by_model = runtime_cache
+        runtime_cache[model] = self._whisper_runtime
         if hasattr(self, "runtime_label"):
             self.runtime_label.setText(self._whisper_runtime.label)
             self.runtime_label.setToolTip(self._whisper_runtime.reason)
@@ -5370,6 +8966,11 @@ class MainWindow(QMainWindow):
         )
 
     def _resolve_runtime_for_settings(self, model_size: str) -> WhisperRuntime:
+        if (
+            transcription_model_spec(model_size).backend
+            == TRANSCRIPTION_BACKEND_NEMO_SPEECH
+        ):
+            return parakeet_runtime_descriptor()
         settings = getattr(self, "transcription_settings", TranscriptionSettings())
         return resolve_whisper_runtime(
             model_size,
@@ -5436,6 +9037,28 @@ class MainWindow(QMainWindow):
     def _new_job_id(self, prefix: str) -> str:
         return f"{prefix}-{uuid.uuid4().hex}"
 
+    def _remember_terminal_processing_job(self, job_id: str) -> None:
+        if not job_id or job_id in self._terminal_processing_job_ids:
+            return
+        self._terminal_processing_job_ids.add(job_id)
+        self._terminal_processing_job_order.append(job_id)
+        while len(self._terminal_processing_job_order) > TERMINAL_PROCESSING_JOB_HISTORY:
+            expired = self._terminal_processing_job_order.popleft()
+            self._terminal_processing_job_ids.discard(expired)
+
+    def _ignore_terminal_job(self, job_id: str | None) -> bool:
+        return bool(
+            getattr(self, "_closing", False)
+            or (
+                job_id
+                and (
+                    job_id in getattr(self, "_discarded_live_job_ids", set())
+                    or job_id
+                    in getattr(self, "_terminal_processing_job_ids", set())
+                )
+            )
+        )
+
     @Slot()
     def _drain_processing_events(self) -> None:
         self._drain_model_download_events()
@@ -5458,7 +9081,8 @@ class MainWindow(QMainWindow):
             events = self.model_download_service.poll_events()
         except Exception as exc:
             logger.exception("failed to poll model download service")
-            self._finish_model_load_failed(str(exc))
+            if self._model_loading:
+                self._finish_model_load_failed(str(exc))
             return
         for event in events:
             if isinstance(event, ModelDownloadProgress):
@@ -5497,8 +9121,18 @@ class MainWindow(QMainWindow):
                     continue
                 self._active_model_download_job_id = None
                 self._pending_stt_download = None
+                failed_live_mode = self._model_load_is_live
+                had_local_fallback = self._pending_model_load_failure is not None
+                self._invalidate_model_load_callbacks()
                 self._finish_model_load_ui()
-                self._set_status("Загрузка модели остановлена; прогресс сохранён")
+                self._recreate_transcription_after_model_load_failure(
+                    live_mode=failed_live_mode
+                )
+                self._reject_pending_model_load(str(event))
+                if not had_local_fallback:
+                    self._set_status(
+                        "Загрузка модели остановлена; прогресс сохранён"
+                    )
                 continue
             if isinstance(event, Exception):
                 self._active_model_download_job_id = None
@@ -5508,6 +9142,14 @@ class MainWindow(QMainWindow):
     def _handle_processing_event(self, event: object) -> None:
         if isinstance(event, ModelLoadProgress):
             self._handle_model_load_progress(event)
+            return
+        job_id = getattr(event, "job_id", None)
+        if isinstance(job_id, str) and MainWindow._ignore_terminal_job(self, job_id):
+            logger.info(
+                "ignoring event for terminal job_id=%s event=%s",
+                job_id,
+                type(event).__name__,
+            )
             return
         if isinstance(event, ProcessingProgress):
             self._processing_jobs[event.job_id] = event
@@ -5519,6 +9161,7 @@ class MainWindow(QMainWindow):
                 plan = self.repository.plan_speaker_clusters(
                     event.cluster_results,
                     dialog_id=event.dialog_id,
+                    allow_short_neural_clusters=(event.kind == "media_import"),
                 )
                 self._job_speaker_assignments[event.job_id] = dict(plan.assignments)
                 self._job_provisional_speaker_clusters[event.job_id] = set(
@@ -5531,6 +9174,12 @@ class MainWindow(QMainWindow):
             self._handle_transcribed_turn(event)
 
     def _handle_transcribed_turn(self, event: TranscribedTurnResult) -> None:
+        if MainWindow._ignore_terminal_job(self, event.job_id):
+            logger.info(
+                "ignoring late transcribed turn for terminal job_id=%s",
+                event.job_id,
+            )
+            return
         if (
             event.job_id
             and event.job_id not in self._job_dialog_ids
@@ -5609,6 +9258,11 @@ class MainWindow(QMainWindow):
                 speaker_id = self.repository.create_speaker()
                 assignments[cluster_id] = speaker_id
                 provisional.discard(cluster_id)
+            self.repository.assign_recording_speaker(
+                event.job_id,
+                cluster_id,
+                speaker_id,
+            )
         result = replace(event.result, assigned_speaker_id=speaker_id)
         previous_progress = self._processing_jobs.get(event.job_id)
         if previous_progress is not None:
@@ -5696,6 +9350,9 @@ class MainWindow(QMainWindow):
         )
 
     def _finish_processing_job(self, job_id: str) -> None:
+        self._remember_terminal_processing_job(job_id)
+        self._discarded_live_job_ids.discard(job_id)
+        live_envelope = self._live_envelopes_by_job.pop(job_id, None)
         self._processing_jobs.pop(job_id, None)
         self._job_dialog_ids.pop(job_id, None)
         self._job_sources.pop(job_id, None)
@@ -5714,11 +9371,40 @@ class MainWindow(QMainWindow):
         }
         self._live_turn_total_by_job.pop(job_id, None)
         self._live_turn_done_by_job.pop(job_id, None)
+        self._live_batches_by_job.pop(job_id, None)
         self._live_active_turns = {
             key for key in self._live_active_turns if key[0] != job_id
         }
-        self.repository.cleanup_orphan_default_speakers()
-        self._refresh_processing_progress()
+        try:
+            self.repository.cleanup_orphan_default_speakers()
+        except Exception:
+            logger.exception("failed to clean orphan speakers for job_id=%s", job_id)
+        try:
+            self._refresh_processing_progress()
+        finally:
+            if live_envelope is not None:
+                self._complete_live_envelope(envelope=live_envelope)
+
+    def _complete_live_envelope(self, *, envelope: LiveBatchEnvelope) -> None:
+        scheduler = self._live_scheduler
+        if scheduler is None or envelope.session_id != scheduler.session_id:
+            return
+        try:
+            next_envelope = scheduler.complete(envelope)
+        except RuntimeError:
+            logger.exception(
+                "failed to complete live envelope session=%s sequence=%s key=%s",
+                envelope.session_id,
+                envelope.sequence,
+                envelope.device_key,
+            )
+            return
+        self._live_final_latency_seconds.append(
+            max(0.0, time.monotonic() - envelope.captured_at)
+        )
+        if next_envelope is not None:
+            self._submit_live_batch(next_envelope.batch, next_envelope)
+        self._maybe_finish_live_drain()
 
     def _clear_processing_jobs(self, kind: str | None = None) -> None:
         job_ids = [
@@ -5745,6 +9431,8 @@ class MainWindow(QMainWindow):
             }
             self._live_turn_total_by_job.pop(job_id, None)
             self._live_turn_done_by_job.pop(job_id, None)
+            self._live_batches_by_job.pop(job_id, None)
+            self._live_envelopes_by_job.pop(job_id, None)
             self._live_active_turns = {
                 key for key in self._live_active_turns if key[0] != job_id
             }
@@ -5763,7 +9451,13 @@ class MainWindow(QMainWindow):
             detail=message,
             updated_at=time.time(),
         )
-        self.repository.cleanup_orphan_default_speakers()
+        try:
+            self.repository.cleanup_orphan_default_speakers()
+        except Exception:
+            logger.exception(
+                "failed to clean orphan speakers while marking job failed job_id=%s",
+                job_id,
+            )
         self._refresh_processing_progress()
 
     def _refresh_processing_progress(self) -> None:
@@ -5823,6 +9517,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _rebuild_active_dialog_speakers(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._active_dialog_id is None:
             self._show_info("Выберите диалог.")
             return
@@ -5847,6 +9543,9 @@ class MainWindow(QMainWindow):
         if self._loading_dialogs:
             return
         if current is None:
+            if self._edit_session is not None and not self._resolve_pending_edit():
+                self._restore_active_dialog_selection()
+                return
             self._active_dialog_id = None
             self._load_dialog_history()
             return
@@ -5862,6 +9561,9 @@ class MainWindow(QMainWindow):
             return
 
         if dialog_id == self._active_dialog_id:
+            return
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            self._restore_active_dialog_selection()
             return
         self._active_dialog_id = dialog_id
         self._load_dialog_history()
@@ -5888,6 +9590,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _rename_selected_speaker(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Остановите текущую операцию перед переименованием.")
             return
@@ -5916,6 +9620,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _merge_selected_speakers(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Остановите текущую операцию перед объединением.")
             return
@@ -5949,6 +9655,8 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _delete_selected_speaker_label(self) -> None:
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            return
         if self._is_busy():
             self._show_info("Остановите текущую операцию перед удалением метки.")
             return
@@ -5983,7 +9691,14 @@ class MainWindow(QMainWindow):
         row_layout = QHBoxLayout(row)
         row_layout.setContentsMargins(0, 0, 0, 0)
         row_layout.setSpacing(0)
-        bubble = Bubble(utterance, self._t)
+        bubble = Bubble(
+            utterance,
+            self._t,
+            on_edit_requested=self._begin_utterance_edit,
+            on_save_requested=self._save_utterance_edit,
+            on_cancel_requested=self._cancel_utterance_edit,
+        )
+        bubble.edit_button.setEnabled(self._ui_state() == "idle")
         if alignment_for_source(utterance.source) == "right":
             row_layout.addStretch(1)
             row_layout.addWidget(bubble)
@@ -6015,6 +9730,8 @@ class MainWindow(QMainWindow):
         self,
         model_size: str,
         model_path: str | None = None,
+        *,
+        live_mode: bool = False,
     ) -> TranscriptionService:
         runtime = self._runtime_for_model(model_size)
         effective_model_path = model_path
@@ -6026,14 +9743,19 @@ class MainWindow(QMainWindow):
         return TranscriptionService(
             model_size=model_size,
             runtime=runtime,
-            max_workers=self._transcription_worker_count(
-                model_size,
-                runtime,
-                self.transcription_settings.worker_limit,
+            max_workers=(
+                1
+                if live_mode
+                else self._transcription_worker_count(
+                    model_size,
+                    runtime,
+                    self.transcription_settings.worker_limit,
+                )
             ),
             download_route=self.model_download_settings.route_mode,
             download_profile=self.model_download_settings.profile,
             model_path=effective_model_path,
+            live_mode=live_mode,
         )
 
     def _new_media_import_service(self, model_size: str) -> MediaImportService:
@@ -6041,6 +9763,7 @@ class MainWindow(QMainWindow):
         return MediaImportService(
             model_size=model_size,
             runtime=runtime,
+            diarization_backend=self.transcription_settings.diarization_backend,
         )
 
     def _new_summary_backend(self):
@@ -6071,24 +9794,127 @@ class MainWindow(QMainWindow):
             stop(wait=False)
 
     def closeEvent(self, event) -> None:  # type: ignore[no-untyped-def]
-        persist_pending_sidebar_move = self._sidebar_width_save_timer.isActive()
-        self._sidebar_width_save_timer.stop()
-        if persist_pending_sidebar_move:
-            self._persist_sidebar_width()
-        self.audio_backend.stop()
-        self.model_download_service.close()
-        self._stop_worker_service(self.transcription, force=True)
-        self._stop_worker_service(self.media_import, force=True)
-        self._cleanup_current_media_audio()
+        if self._closing:
+            super().closeEvent(event)
+            return
+        if self._edit_session is not None and not self._resolve_pending_edit():
+            event.ignore()
+            return
+        self._closing = True
+        self._invalidate_model_load_callbacks()
+        self._pending_after_model_load = None
+        self._pending_model_load_failure = None
+        self._local_fallback_waiters.clear()
+        self._cloud_local_fallback_pending = False
+        self._local_fallback_target = None
+
+        def teardown(label: str, action: Callable[[], None]) -> None:
+            try:
+                action()
+            except Exception:
+                logger.exception("failed during window teardown phase=%s", label)
+
         try:
-            close = getattr(self.summary_service.backend, "close", None)
-            if callable(close):
-                close()
-        except Exception:
-            logger.exception("failed to close summary backend")
-        self._summary_executor.shutdown(wait=False, cancel_futures=True)
-        self.repository.close()
-        super().closeEvent(event)
+            persist_pending_sidebar_move = self._sidebar_width_save_timer.isActive()
+            self._sidebar_width_save_timer.stop()
+            self.live_drain_watchdog.stop()
+            if persist_pending_sidebar_move:
+                teardown("persist_sidebar", self._persist_sidebar_width)
+
+            live_job_ids = set(self._live_envelopes_by_job)
+            live_job_ids.update(self._live_batches_by_job)
+            live_job_ids.update(job_id for job_id, _ in self._live_active_turns)
+            self._discarded_live_job_ids.update(live_job_ids)
+            for job_id in live_job_ids:
+                self._remember_terminal_processing_job(job_id)
+                self._processing_jobs.pop(job_id, None)
+                self._job_dialog_ids.pop(job_id, None)
+                self._job_sources.pop(job_id, None)
+                self._job_speaker_assignments.pop(job_id, None)
+                self._job_provisional_speaker_clusters.pop(job_id, None)
+                self._pending_turn_results.pop(job_id, None)
+            self._live_envelopes_by_job.clear()
+            self._live_batches_by_job.clear()
+            self._live_active_turns.clear()
+            if self._live_scheduler is not None:
+                teardown("cancel_live_scheduler", self._live_scheduler.cancel_all)
+            if self._live_session.state is not LiveSessionState.IDLE:
+                teardown("abort_live_session", self._live_session.abort)
+
+            # Native audio shutdown may block in an OS API.  Never hold the
+            # GUI teardown hostage: callbacks are already tombstoned above.
+            capture_thread = self._live_capture_stop_thread
+            if capture_thread is None or not capture_thread.is_alive():
+                capture_thread = threading.Thread(
+                    target=lambda: teardown("audio_backend", self.audio_backend.stop),
+                    name="live-capture-close",
+                    daemon=True,
+                )
+                self._live_capture_stop_thread = capture_thread
+                capture_thread.start()
+            capture_thread.join(timeout=5.0)
+            if capture_thread.is_alive():
+                logger.error("audio backend did not stop within close timeout")
+
+            if self._model_install_cancel_event is not None:
+                self._model_install_cancel_event.set()
+            if self._model_install_future is not None:
+                self._model_install_future.cancel()
+            teardown("model_download", self.model_download_service.close)
+            teardown(
+                "transcription",
+                lambda: self._stop_worker_service(self.transcription, force=True),
+            )
+            teardown(
+                "media_import",
+                lambda: self._stop_worker_service(self.media_import, force=True),
+            )
+            teardown("temporary_media", self._cleanup_current_media_audio)
+
+            def close_summary_backend() -> None:
+                backend = self.summary_service.backend
+                job_service = self._summary_model_job_service
+                services = []
+                if job_service is not None:
+                    services.append(job_service)
+                if backend is not job_service:
+                    services.append(backend)
+                for service in services:
+                    close = getattr(service, "close", None)
+                    if callable(close):
+                        close()
+
+            teardown("summary_backend", close_summary_backend)
+            teardown(
+                "summary_executor",
+                lambda: self._summary_executor.shutdown(
+                    wait=False,
+                    cancel_futures=True,
+                ),
+            )
+            if self.auth_client is not None:
+                teardown("cloud_auth", self.auth_client.close)
+            if self.cloud_processing is not None:
+                teardown("cloud_processing", self.cloud_processing.close)
+            elif self.cloud_api is not None:
+                teardown("cloud_api", self.cloud_api.close)
+            teardown(
+                "cloud_executor",
+                lambda: self._cloud_executor.shutdown(
+                    wait=False,
+                    cancel_futures=True,
+                ),
+            )
+            teardown(
+                "model_install_executor",
+                lambda: self._model_install_executor.shutdown(
+                    wait=False,
+                    cancel_futures=True,
+                ),
+            )
+            teardown("repository", self.repository.close)
+        finally:
+            super().closeEvent(event)
 
 
 def run() -> int:

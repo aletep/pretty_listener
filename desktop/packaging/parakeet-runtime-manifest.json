@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "runtime_version": "1.0.0",
+  "runtime_source_url": "https://github.com/NVIDIA/NeMo-Speech.cpp.git",
+  "runtime_source_revision": "5be7bfb104802131e61fe679b3f1401b27270216",
+  "ggml_source_revision": "c03b4e2bcece5134827881af90242086daf75be5",
+  "sentencepiece_source_revision": "17d7580d6407802f85855d2cc9190634e2c95624",
+  "runtime_backend": "nemo-speech",
+  "runtime_device": "cpu",
+  "notice": "A release target remains blocked until register_parakeet_runtime.py records its reviewed archive provenance and complete runtime hashes.",
+  "targets": {
+    "linux-x64-cpu": {
+      "release_ready": false,
+      "reason": "The pinned GCC 14/manylinux source-build path and receipt validation pass, but reviewed runtime/source archives still need publication at immutable HTTPS URLs and registration."
+    },
+    "windows-x64-cpu": {
+      "release_ready": false,
+      "reason": "No reviewed Windows x64 CPU runtime archive is registered."
+    },
+    "macos-arm64-cpu": {
+      "release_ready": false,
+      "reason": "No reviewed and signed macOS arm64 CPU runtime archive is registered."
+    },
+    "macos-x64-cpu": {
+      "release_ready": false,
+      "reason": "No reviewed and signed macOS x64 CPU runtime archive is registered."
+    }
+  }
+}

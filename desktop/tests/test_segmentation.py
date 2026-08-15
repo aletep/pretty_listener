@@ -11,7 +11,10 @@ from pretty_listener.segmentation import (
     SpeechDecision,
     normalized_pcm_rms,
 )
-from pretty_listener.speaker_turns import _find_speech_regions_with_detector
+from pretty_listener.speaker_turns import (
+    _find_speech_regions_with_detector,
+    find_media_speech_regions,
+)
 from pretty_listener.config import (
     MIN_VOICE_RMS,
     SELF_VOICE_RMS_MARGIN,
@@ -75,6 +78,24 @@ class SequenceSpeechDetector:
 
 
 class AudioSegmenterTest(unittest.TestCase):
+    def test_media_vad_uses_offline_calibrated_thresholds(self) -> None:
+        with mock.patch(
+            "pretty_listener.speaker_turns.find_speech_regions",
+            return_value=[(0.0, 1.0)],
+        ) as finder:
+            regions = find_media_speech_regions(b"pcm", 16_000, 2)
+
+        self.assertEqual([(0.0, 1.0)], regions)
+        self.assertEqual(90, finder.call_args.kwargs["start_ms"])
+        self.assertEqual(
+            0.35,
+            finder.call_args.kwargs["silero_speech_threshold"],
+        )
+        self.assertEqual(
+            0.15,
+            finder.call_args.kwargs["silero_silence_threshold"],
+        )
+
     def test_offline_vad_ignores_single_silent_frame_inside_speech(self) -> None:
         detector = SequenceSpeechDetector(
             ([0.9] * 10) + [0.0] + ([0.9] * 10) + ([0.0] * 12)
@@ -131,8 +152,17 @@ class AudioSegmenterTest(unittest.TestCase):
         self.assertTrue(all(batch is None for batch in batches))
         self.assertIsNone(segmenter.flush())
 
-    def test_default_silence_limit_is_three_seconds(self) -> None:
-        self.assertEqual(3_000, SILENCE_END_MS)
+    def test_default_silence_limit_is_one_and_a_half_seconds(self) -> None:
+        self.assertEqual(1_500, SILENCE_END_MS)
+
+    def test_silence_limit_rounds_up_to_a_complete_frame(self) -> None:
+        config = SegmenterConfig(frame_ms=30, silence_end_ms=1_000)
+
+        self.assertEqual(34, config.silence_end_frames)
+        self.assertGreaterEqual(
+            config.silence_end_frames * config.frame_ms,
+            config.silence_end_ms,
+        )
 
     def test_default_voice_rms_gate_filters_quiet_vad_false_positives(self) -> None:
         self.assertEqual(0.01, MIN_VOICE_RMS)
@@ -297,6 +327,14 @@ class AudioSegmenterTest(unittest.TestCase):
 
         self.assertIsNotNone(segmenter.detector_warning)
         self.assertIn("WebRTC fallback", segmenter.detector_warning)
+
+    def test_native_webrtc_adapter_works_without_pkg_resources_wrapper(self) -> None:
+        from pretty_listener.segmentation import _NativeWebRtcVad
+
+        vad = _NativeWebRtcVad(2)
+        silence = b"\x00" * (16_000 * 30 // 1000 * 2)
+
+        self.assertFalse(vad.is_speech(silence, 16_000))
 
     def test_sources_can_overlap_independently(self) -> None:
         config = SegmenterConfig(

@@ -18,6 +18,14 @@ _TEXT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     "Интерфейс": ("Interfaz", "Interface"),
     "Цвет интерфейса": ("Color de la interfaz", "Cor da interface"),
     "Язык интерфейса": ("Idioma de la interfaz", "Idioma da interface"),
+    "Диаризация файлов": ("Diarización de archivos", "Diarização de ficheiros"),
+    "Community-1 (рекомендуется)": ("Community-1 (recomendado)", "Community-1 (recomendado)"),
+    "ONNX алгоритм": ("Algoritmo ONNX", "Algoritmo ONNX"),
+    "Community-1 установлен": ("Community-1 está instalado", "Community-1 está instalado"),
+    "Community-1 не установлен: используйте команду установки": (
+        "Community-1 no está instalado: usa el comando de instalación",
+        "Community-1 não está instalado: use o comando de instalação",
+    ),
     "Язык интерфейса изменится после перезапуска Pretty Listener.": (
         "El idioma de la interfaz cambiará después de reiniciar Pretty Listener.",
         "O idioma da interface será alterado após reiniciar o Pretty Listener.",
@@ -66,6 +74,17 @@ _TEXT_TRANSLATIONS: dict[str, tuple[str, str]] = {
         "Línea de exportación: fecha y hora / interlocutor / texto",
         "Linha de exportação: data e hora / interlocutor / texto",
     ),
+    "Скачивание саммери": ("Exportación del resumen", "Exportação do resumo"),
+    "Выберите сохранённую версию саммери": (
+        "Seleccione una versión guardada del resumen",
+        "Selecione uma versão salva do resumo",
+    ),
+    "Форматы саммери": ("Formatos del resumen", "Formatos do resumo"),
+    "Скачать саммери": ("Exportar resumen", "Exportar resumo"),
+    "Сохранить выбранную версию саммери": (
+        "Exportar la versión seleccionada del resumen",
+        "Exportar a versão selecionada do resumo",
+    ),
     "Подготовить саммери": ("Preparar resumen", "Preparar resumo"),
     "Собрать структурное саммери текущего диалога": (
         "Crear un resumen estructurado del diálogo actual",
@@ -78,6 +97,12 @@ _TEXT_TRANSLATIONS: dict[str, tuple[str, str]] = {
         "Aquí aparecerá el resumen del diálogo seleccionado",
         "O resumo do diálogo selecionado aparecerá aqui",
     ),
+    "Редактировать саммери": ("Editar resumen", "Editar resumo"),
+    "Сохранить · Ctrl+S": ("Guardar · Ctrl+S", "Salvar · Ctrl+S"),
+    "Сохранить саммери": ("Guardar resumen", "Salvar resumo"),
+    "Выйти из редактирования": ("Salir del modo de edición", "Sair do modo de edição"),
+    "Редактировать реплику": ("Editar intervención", "Editar fala"),
+    "Сохранить реплику": ("Guardar intervención", "Salvar fala"),
     "Саммери ещё не подготовлено": (
         "Todavía no se ha preparado ningún resumen",
         "Nenhum resumo foi preparado ainda",
@@ -114,8 +139,17 @@ _TEXT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     "AI / Саммери": ("IA / Resumen", "IA / Resumo"),
     "Модели": ("Modelos", "Modelos"),
     "Модель AI": ("Modelo de IA", "Modelo de IA"),
+    "Контекст модели": ("Contexto del modelo", "Contexto do modelo"),
+    "Контекст": ("Contexto", "Contexto"),
+    " токенов": (" tokens", " tokens"),
     "Железо AI": ("Dispositivo de IA", "Dispositivo de IA"),
     "Оценка": ("Estimación", "Estimativa"),
+    "Память": ("Memoria", "Memória"),
+    "Распределение": ("Distribución", "Distribuição"),
+    "Больший контекст вмещает больше текста, но увеличивает расход RAM/VRAM на KV-кэш и может замедлить генерацию.": (
+        "Un contexto mayor admite más texto, pero aumenta el uso de RAM/VRAM de la caché KV y puede ralentizar la generación.",
+        "Um contexto maior comporta mais texto, mas aumenta o uso de RAM/VRAM do cache KV e pode deixar a geração mais lenta.",
+    ),
     "Локальный GGUF": ("GGUF local", "GGUF local"),
     "Не выбран": ("No seleccionado", "Não selecionado"),
     "Выбрать...": ("Seleccionar...", "Selecionar..."),
@@ -229,6 +263,9 @@ _TEXT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     "Как импортировать папку:": ("¿Cómo desea importar la carpeta?", "Como deseja importar a pasta?"),
     "Каждый файл = отдельный диалог": ("Cada archivo = un diálogo separado", "Cada arquivo = um diálogo separado"),
     "Вся папка = один диалог": ("Toda la carpeta = un diálogo", "Pasta inteira = um diálogo"),
+    "Как импортировать аудио из контейнера:": ("¿Cómo importar el audio de este contenedor?", "Como importar o áudio deste contêiner?"),
+    "Авто: основная аудиодорожка · mono mix": ("Automático: pista de audio predeterminada · mezcla mono", "Automático: faixa de áudio padrão · mix mono"),
+    "Все аудиодорожки · отдельные диалоги": ("Todas las pistas de audio · diálogos separados", "Todas as faixas de áudio · diálogos separados"),
     "Выбранный файл не похож на поддерживаемое медиа.": (
         "El archivo seleccionado no parece ser un formato multimedia compatible.",
         "O arquivo selecionado não parece ser um formato de mídia compatível.",
@@ -248,6 +285,36 @@ _TEXT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     "Выберите хотя бы двух собеседников.": ("Seleccione al menos dos interlocutores.", "Selecione pelo menos dois interlocutores."),
     "Выберите хотя бы один формат для экспорта.": ("Seleccione al menos un formato de exportación.", "Selecione pelo menos um formato de exportação."),
     "Куда сохранить чат": ("Seleccionar carpeta de exportación", "Selecionar pasta de exportação"),
+    "Выберите сохранённую версию саммери.": (
+        "Seleccione una versión guardada del resumen.",
+        "Selecione uma versão salva do resumo.",
+    ),
+    "Эта версия саммери уже была изменена. Скопируйте свои правки, выйдите из редактора и откройте версию заново.": (
+        "Esta versión del resumen ya ha sido modificada. Copie sus cambios, salga del editor y vuelva a abrir la versión.",
+        "Esta versão do resumo já foi alterada. Copie suas alterações, saia do editor e abra a versão novamente.",
+    ),
+    "Саммери сохранено": ("Resumen guardado", "Resumo salvo"),
+    "Эта реплика уже была изменена. Скопируйте свои правки и откройте диалог заново.": (
+        "Esta intervención ya ha sido modificada. Copie sus cambios y vuelva a abrir el diálogo.",
+        "Esta fala já foi alterada. Copie suas alterações e abra o diálogo novamente.",
+    ),
+    "Не удалось сохранить реплику:\n": ("No se pudo guardar la intervención:\n", "Não foi possível salvar a fala:\n"),
+    "Реплика сохранена": ("Intervención guardada", "Fala salva"),
+    "Есть несохранённые изменения. При переходе они будут потеряны.\n\nСохраните их кнопкой с дискетой или сочетанием Ctrl+S.": (
+        "Hay cambios sin guardar. Si continúa, se perderán.\n\nGuárdelos con el botón del disquete o con Ctrl+S.",
+        "Há alterações não salvas. Se continuar, elas serão perdidas.\n\nSalve-as com o botão de disquete ou com Ctrl+S.",
+    ),
+    "Сохранить": ("Guardar", "Salvar"),
+    "Не сохранять": ("No guardar", "Não salvar"),
+    "Остановите текущую операцию перед экспортом саммери.": (
+        "Detenga la operación actual antes de exportar el resumen.",
+        "Interrompa a operação atual antes de exportar o resumo.",
+    ),
+    "Выберите хотя бы один формат для экспорта саммери.": (
+        "Seleccione al menos un formato para exportar el resumen.",
+        "Selecione pelo menos um formato para exportar o resumo.",
+    ),
+    "Куда сохранить саммери": ("Seleccionar carpeta de exportación del resumen", "Selecionar pasta de exportação do resumo"),
     "Готовлю саммери...": ("Preparando resumen...", "Preparando resumo..."),
     "Саммери готово": ("Resumen listo", "Resumo concluído"),
     "Саммери остановлено": ("Resumen detenido", "Resumo interrompido"),
@@ -256,6 +323,7 @@ _TEXT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     "Ошибка саммери": ("Error del resumen", "Erro no resumo"),
     "Не удалось подготовить саммери:\n": ("No se pudo preparar el resumen:\n", "Não foi possível preparar o resumo:\n"),
     "Не удалось сохранить саммери:\n": ("No se pudo guardar el resumen:\n", "Não foi possível salvar o resumo:\n"),
+    "Не удалось экспортировать саммери:\n": ("No se pudo exportar el resumen:\n", "Não foi possível exportar o resumo:\n"),
     "Не удалось экспортировать диалог:\n": ("No se pudo exportar el diálogo:\n", "Não foi possível exportar o diálogo:\n"),
     "Не удалось загрузить модель:\n": ("No se pudo cargar el modelo:\n", "Não foi possível carregar o modelo:\n"),
     "Не удалось загрузить AI-модель:\n": ("No se pudo cargar el modelo de IA:\n", "Não foi possível carregar o modelo de IA:\n"),
@@ -272,9 +340,25 @@ _TEXT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     ),
     "Модель найдена в локальном кэше": ("Modelo encontrado en la caché local", "Modelo encontrado no cache local"),
     "Модель уже есть в локальном кэше.": ("El modelo ya está en la caché local.", "O modelo já está no cache local."),
-    "Модель скачана, faster-whisper загружает её в память.": (
-        "Modelo descargado; faster-whisper lo está cargando en memoria.",
-        "Modelo baixado; o faster-whisper está carregando-o na memória.",
+    "Модель скачана, выбранный STT backend загружает её в память.": (
+        "Modelo descargado; el backend STT seleccionado lo está cargando en memoria.",
+        "Modelo baixado; o backend STT selecionado está carregando-o na memória.",
+    ),
+    "Parakeet TDT v3 Q8 работает через CPU backend NeMo-Speech.": (
+        "Parakeet TDT v3 Q8 utiliza el backend de CPU de NeMo-Speech.",
+        "O Parakeet TDT v3 Q8 usa o backend de CPU do NeMo-Speech.",
+    ),
+    "Parakeet использует один CPU-процесс: один запуск NeMo-Speech загружает модель один раз на задание распознавания.": (
+        "Parakeet utiliza un proceso de CPU: cada ejecución de NeMo-Speech carga el modelo una vez por tarea de reconocimiento.",
+        "O Parakeet usa um processo de CPU: cada execução do NeMo-Speech carrega o modelo uma vez por tarefa de reconhecimento.",
+    ),
+    "Проверяю целостность NeMo-Speech и Parakeet. Модель будет загружаться один раз на задание распознавания.": (
+        "Verificando la integridad de NeMo-Speech y Parakeet. El modelo se cargará una vez por tarea de reconocimiento.",
+        "Verificando a integridade do NeMo-Speech e do Parakeet. O modelo será carregado uma vez por tarefa de reconhecimento.",
+    ),
+    "Проверяю установку NeMo-Speech и Parakeet. После проверки модель будет загружаться один раз на задание распознавания.": (
+        "Verificando la instalación de NeMo-Speech y Parakeet. Después, el modelo se cargará una vez por tarea de reconocimiento.",
+        "Verificando a instalação do NeMo-Speech e do Parakeet. Depois, o modelo será carregado uma vez por tarefa de reconhecimento.",
     ),
     "Проверка кэша": ("Comprobando caché", "Verificando cache"),
     "Переход на HTTP": ("Cambiando a HTTP", "Mudando para HTTP"),
@@ -289,7 +373,13 @@ _FRAGMENT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     "Диалог сохранён": ("Diálogo exportado", "Diálogo exportado"),
     "Диалог: ": ("Diálogo: ", "Diálogo: "),
     "Созвон ": ("Llamada ", "Chamada "),
+    "Саммери сохранено.\nФайлы:\n": ("Resumen exportado.\nArchivos:\n", "Resumo exportado.\nArquivos:\n"),
+    "Не удалось сохранить саммери:\n": ("No se pudo guardar el resumen:\n", "Não foi possível salvar o resumo:\n"),
+    "Не удалось сохранить реплику:\n": ("No se pudo guardar la intervención:\n", "Não foi possível salvar a fala:\n"),
+    "Не удалось экспортировать саммери:\n": ("No se pudo exportar el resumen:\n", "Não foi possível exportar o resumo:\n"),
+    "Саммери сохранено": ("Resumen guardado", "Resumo salvo"),
     "Саммери: ": ("Resumen: ", "Resumo: "),
+    " · версия #": (" · versión n.º ", " · versão n.º "),
     "Обработка: ": ("Procesamiento: ", "Processamento: "),
     "Распознавание: ": ("Transcripción: ", "Transcrição: "),
     "Скачивание/загрузка модели: ": ("Descarga/carga del modelo: ", "Download/carregamento do modelo: "),
@@ -331,6 +421,8 @@ _FRAGMENT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     "Импорт идет": ("Importación en curso", "Importação em andamento"),
     "Импорт ": ("Importación ", "Importação "),
     "Нет файлов для импорта.": ("No hay archivos para importar.", "Não há arquivos para importar."),
+    "Только ": ("Solo ", "Apenas "),
+    "L/R в отдельные диалоги": ("L/R en diálogos separados", "L/R em diálogos separados"),
     "Вы хотите удалить ": ("¿Desea eliminar ", "Deseja remover "),
     " собеседников, вы уверены?": (" interlocutores? ¿Está seguro?", " interlocutores? Tem certeza?"),
     "Удалить диалог «": ("¿Eliminar el diálogo «", "Excluir o diálogo «"),
@@ -345,6 +437,22 @@ _FRAGMENT_TRANSLATIONS: dict[str, tuple[str, str]] = {
     ": ещё не загружалась": (": aún no se ha cargado", ": ainda não foi carregado"),
     "AI-модель: ": ("Modelo de IA: ", "Modelo de IA: "),
     "AI-модель готова: ": ("Modelo de IA listo: ", "Modelo de IA pronto: "),
+    "Локальную AI-модель нельзя безопасно запустить.": (
+        "El modelo de IA local no se puede iniciar de forma segura.",
+        "Não é possível iniciar o modelo de IA local com segurança.",
+    ),
+    "Локальную AI-модель нельзя безопасно загрузить.": (
+        "El modelo de IA local no se puede cargar de forma segura.",
+        "Não é possível carregar o modelo de IA local com segurança.",
+    ),
+    "Недостаточно свободной RAM/VRAM.": (
+        "No hay suficiente RAM/VRAM libre.",
+        "RAM/VRAM livre insuficiente.",
+    ),
+    "Уменьшите контекст, выберите меньшую модель или освободите память.": (
+        "Reduzca el contexto, elija un modelo más pequeño o libere memoria.",
+        "Reduza o contexto, escolha um modelo menor ou libere memória.",
+    ),
     "Будет загружена AI-модель «": ("Se descargará el modelo de IA «", "O modelo de IA «"),
     " требует примерно ": (" requiere aproximadamente ", " requer aproximadamente "),
     " модель «": (" modelo «", " modelo «"),
@@ -397,4 +505,3 @@ SPANISH_TEXT = _catalog(0)
 PORTUGUESE_TEXT = _catalog(1)
 SPANISH_FRAGMENTS = _fragment_catalog(0)
 PORTUGUESE_FRAGMENTS = _fragment_catalog(1)
-

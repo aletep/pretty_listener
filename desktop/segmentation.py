@@ -46,15 +46,48 @@ class Vad(Protocol):
         ...
 
 
+class _NativeWebRtcVad:
+    """Minimal adapter for old ``webrtcvad`` wheels on modern setuptools.
+
+    ``webrtcvad==2.0.10`` imports ``pkg_resources`` only to expose its package
+    version.  New setuptools releases no longer ship that compatibility module,
+    while the bundled ``_webrtcvad`` extension and its VAD API still work.  Use
+    the native extension directly when importing the thin Python wrapper fails.
+    """
+
+    def __init__(self, mode: int) -> None:
+        import _webrtcvad
+
+        self._module = _webrtcvad
+        self._handle = _webrtcvad.create()
+        _webrtcvad.init(self._handle)
+        _webrtcvad.set_mode(self._handle, mode)
+
+    def is_speech(self, frame: bytes, sample_rate: int) -> bool:
+        return bool(
+            self._module.process(
+                self._handle,
+                sample_rate,
+                frame,
+                len(frame) // 2,
+            )
+        )
+
+
 class WebRtcVad:
     def __init__(self, mode: int = VAD_MODE) -> None:
         try:
             import webrtcvad
         except ImportError as exc:
-            raise RuntimeError(
-                "Missing dependency 'webrtcvad'. Install the project dependencies first."
-            ) from exc
-        self._vad = webrtcvad.Vad(mode)
+            try:
+                self._vad = _NativeWebRtcVad(mode)
+            except ImportError:
+                raise RuntimeError(
+                    "Missing dependency 'webrtcvad'. "
+                    "Install the project dependencies first."
+                ) from exc
+        else:
+            self._vad = webrtcvad.Vad(mode)
 
     def is_speech(self, frame: bytes, sample_rate: int) -> bool:
         return self._vad.is_speech(frame, sample_rate)
@@ -262,7 +295,7 @@ class SegmenterConfig:
 
     @property
     def silence_end_frames(self) -> int:
-        return max(1, self.silence_end_ms // self.frame_ms)
+        return max(1, math.ceil(self.silence_end_ms / self.frame_ms))
 
     @property
     def max_segment_frames(self) -> int | None:

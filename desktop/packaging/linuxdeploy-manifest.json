@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "tool": "linuxdeploy",
+  "version": "1-alpha-20251107-1",
+  "source_revision": "cc7b86472c3caa3fd729b9dc502fd2aa78394257",
+  "filename": "linuxdeploy-x86_64.AppImage",
+  "url": "https://github.com/linuxdeploy/linuxdeploy/releases/download/1-alpha-20251107-1/linuxdeploy-x86_64.AppImage",
+  "size": 19421688,
+  "sha256": "c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d",
+  "source_archive_url": "https://github.com/linuxdeploy/linuxdeploy/archive/cc7b86472c3caa3fd729b9dc502fd2aa78394257.tar.gz",
+  "source_archive_size": 62367,
+  "source_archive_sha256": "adb33f7dcbd75566706fb713ad17c53a335f0a9108c1e9dd2ed6479b81d6b7d0",
+  "license": "MIT"
+}

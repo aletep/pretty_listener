@@ -32,6 +32,11 @@ logger = get_logger()
 SPEAKER_WINDOW_SECONDS = 1.5
 SPEAKER_WINDOW_STEP_SECONDS = 0.5
 SPEAKER_CLUSTER_THRESHOLD = 0.72
+# Window clustering and recording-wide identity clustering solve different
+# problems.  The strict window threshold keeps local speaker-change boundaries,
+# while the lower recording-wide threshold joins fragmented WeSpeaker turns
+# emitted by our local NumPy fbank pipeline.
+SPEAKER_RECLUSTER_THRESHOLD = 0.28
 LEGACY_SPEAKER_CLUSTER_THRESHOLD = 0.90
 SPEAKER_CHANGE_DEBOUNCE_WINDOWS = 2
 MIN_SPEAKER_TURN_SECONDS = 0.8
@@ -42,6 +47,9 @@ SPEAKER_CHANGE_CONFIRM_SECONDS = 1.2
 SHORT_CONTINUITY_SIMILARITY = 0.88
 MAX_UNCERTAIN_CONTINUITY_SECONDS = 1.2
 SPEECH_REGION_START_MS = 150
+MEDIA_SPEECH_REGION_START_MS = 90
+MEDIA_SILERO_SPEECH_THRESHOLD = 0.35
+MEDIA_SILERO_SILENCE_THRESHOLD = 0.15
 SPEECH_REGION_END_MS = 300
 SPEECH_REGION_PADDING_MS = 150
 SPEECH_REGION_MERGE_GAP_MS = 250
@@ -75,6 +83,7 @@ class SpeakerTurnAnalyzer:
         window_seconds: float = SPEAKER_WINDOW_SECONDS,
         step_seconds: float = SPEAKER_WINDOW_STEP_SECONDS,
         cluster_threshold: float = SPEAKER_CLUSTER_THRESHOLD,
+        recluster_threshold: float = SPEAKER_RECLUSTER_THRESHOLD,
         change_debounce_windows: int = SPEAKER_CHANGE_DEBOUNCE_WINDOWS,
         min_turn_seconds: float = MIN_SPEAKER_TURN_SECONDS,
         change_confirm_seconds: float = SPEAKER_CHANGE_CONFIRM_SECONDS,
@@ -92,6 +101,7 @@ class SpeakerTurnAnalyzer:
         self.window_seconds = window_seconds
         self.step_seconds = step_seconds
         self.cluster_threshold = cluster_threshold
+        self.recluster_threshold = recluster_threshold
         self.change_debounce_windows = max(1, change_debounce_windows)
         self.min_turn_seconds = min_turn_seconds
         self.change_confirm_seconds = change_confirm_seconds
@@ -190,14 +200,11 @@ class SpeakerTurnAnalyzer:
         ]
         concrete_vectors = [vector for vector in vectors if vector is not None]
         threshold = (
-            self.cluster_threshold
+            self.recluster_threshold
             if concrete_vectors and all(len(vector) == 256 for vector in concrete_vectors)
-            else max(self.cluster_threshold, LEGACY_SPEAKER_CLUSTER_THRESHOLD)
+            else max(self.recluster_threshold, LEGACY_SPEAKER_CLUSTER_THRESHOLD)
         )
-        cluster_ids = _iterative_cluster_vectors(
-            concrete_vectors,
-            threshold,
-        )
+        cluster_ids = _iterative_cluster_vectors(concrete_vectors, threshold)
         rebuilt = list(turns)
         for turn_index, cluster_id in zip(vector_indexes, cluster_ids):
             rebuilt[turn_index] = _replace_turn_cluster(rebuilt[turn_index], cluster_id)
@@ -468,7 +475,20 @@ class SpeakerTurnAnalyzer:
                 pending_count >= self.change_debounce_windows
                 and pending_duration >= self.change_confirm_seconds
             ):
-                boundary = max(current_start, pending_start)
+                # A neural window labels its whole span, but the identity
+                # decision is effectively centred in that span.  Put the
+                # boundary halfway between the centres of the last old and
+                # first new overlapping windows instead of at the new
+                # window's (too-early) left edge.
+                neural_boundary_offset = (
+                    max(0.0, (self.window_seconds - self.step_seconds) / 2.0)
+                    if self._uses_default_neural_clustering
+                    else 0.0
+                )
+                boundary = min(
+                    region_end,
+                    max(current_start, pending_start + neural_boundary_offset),
+                )
                 boundaries.append((current_start, boundary, current_cluster))
                 current_cluster = window.cluster_id
                 current_start = boundary
@@ -662,7 +682,10 @@ class SpeakerTurnCoalescer:
         if not self._is_weak(current):
             return False
         if next_turn is not None and self._same_identity(previous, next_turn, assignments):
-            return True
+            # A short turn with no usable voiceprint is safe to bridge across.
+            # When it has a different neural identity, however, swallowing it
+            # loses real interjections from a second speaker.
+            return _effective_turn_voiceprint(current) is None
         if self._has_strong_different_db_match(
             current,
             previous,
@@ -779,14 +802,30 @@ def find_speech_regions(
     sample_rate: int,
     sample_width_bytes: int = SAMPLE_WIDTH_BYTES,
     speech_detector: SpeechDetector | None = None,
+    *,
+    start_ms: int = SPEECH_REGION_START_MS,
+    silero_speech_threshold: float | None = None,
+    silero_silence_threshold: float | None = None,
 ) -> list[tuple[float, float]]:
     try:
-        detector = speech_detector or SileroStreamingVad()
+        if speech_detector is not None:
+            detector = speech_detector
+        elif (
+            silero_speech_threshold is not None
+            and silero_silence_threshold is not None
+        ):
+            detector = SileroStreamingVad(
+                speech_threshold=silero_speech_threshold,
+                silence_threshold=silero_silence_threshold,
+            )
+        else:
+            detector = SileroStreamingVad()
         return _find_speech_regions_with_detector(
             pcm_bytes,
             sample_rate,
             sample_width_bytes,
             detector,
+            start_ms=start_ms,
         )
     except Exception as exc:
         logger.warning("Silero offline VAD failed, trying WebRTC VAD: %s", exc)
@@ -796,6 +835,7 @@ def find_speech_regions(
                 sample_rate,
                 sample_width_bytes,
                 WebRtcSpeechDetector(source="remote"),
+                start_ms=start_ms,
             )
         except Exception as fallback_exc:
             logger.warning(
@@ -809,11 +849,29 @@ def find_speech_regions(
             )
 
 
+def find_media_speech_regions(
+    pcm_bytes: bytes,
+    sample_rate: int,
+    sample_width_bytes: int = SAMPLE_WIDTH_BYTES,
+) -> list[tuple[float, float]]:
+    """More sensitive VAD calibrated for complete offline media recordings."""
+    return find_speech_regions(
+        pcm_bytes,
+        sample_rate,
+        sample_width_bytes,
+        start_ms=MEDIA_SPEECH_REGION_START_MS,
+        silero_speech_threshold=MEDIA_SILERO_SPEECH_THRESHOLD,
+        silero_silence_threshold=MEDIA_SILERO_SILENCE_THRESHOLD,
+    )
+
+
 def _find_speech_regions_with_detector(
     pcm_bytes: bytes,
     sample_rate: int,
     sample_width_bytes: int,
     detector: SpeechDetector,
+    *,
+    start_ms: int = SPEECH_REGION_START_MS,
 ) -> list[tuple[float, float]]:
     frame_bytes = int(sample_rate * FRAME_MS / 1000) * sample_width_bytes
     if frame_bytes <= 0:
@@ -823,7 +881,7 @@ def _find_speech_regions_with_detector(
     voiced_run = 0
     silent_run = 0
     pending_start = 0.0
-    start_frames = max(1, round(SPEECH_REGION_START_MS / FRAME_MS))
+    start_frames = max(1, round(start_ms / FRAME_MS))
     end_frames = max(1, round(SPEECH_REGION_END_MS / FRAME_MS))
     padding = SPEECH_REGION_PADDING_MS / 1000.0
     frame_count = len(pcm_bytes) // frame_bytes
@@ -1122,7 +1180,11 @@ def combine_turns(
         left.local_cluster_id if left.local_cluster_id is not None else right.local_cluster_id
     )
     is_confident = (
-        is_confident_voiceprint(speech_duration, vector, window_count)
+        is_confident_voiceprint(
+            speech_duration,
+            vector or clustering_vector,
+            window_count,
+        )
         or inherited_confident
     )
     return SpeakerTurn(

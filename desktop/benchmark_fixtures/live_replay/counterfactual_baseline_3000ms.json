@@ -1,0 +1,1004 @@
+{
+  "benchmark": "deterministic_live_replay",
+  "comparison_reference_mode": "metadata_only_not_executed",
+  "comparison_reference_notes": {
+    "audio_macos.py": "unchanged at freeze time; digest taken from repository HEAD",
+    "live_session.py": "absent before the live refactor",
+    "settings.py": "hash was not captured before the live refactor"
+  },
+  "comparison_reference_sha256": {
+    "app.py": "3aec4c40a34317f5b9b0ebf713c9636eedd7e849fd662ec74c6515ac7218b660",
+    "audio.py": "de9d1d4729d97b6e217fabff410d93bc460f82bb4184b957fbb8df36cbd4f813",
+    "audio_macos.py": "a290b4986be9b585eed61af903a1d8a55eb1274004139dde6b5b78f165d0075f",
+    "config.py": "40fac9b1f4834ce672931c644d6a38b990b283750a9207fe77295b6a1ef9d47a",
+    "live_session.py": null,
+    "models.py": "64821beabcbf0ece614477742342c957643fa89d39ec01a1432ffd8fd818c0c5",
+    "parakeet_transcription.py": "7733811b97382b03be06df30c05a60adf57ded75870f8e3522f0903a97f8d325",
+    "runtime.py": "9c2e9e61dad03f0c62c333c5da0460c8bb8259e2d24be6d416267990a33203dc",
+    "segmentation.py": "78bc82c309b19dddcda6922041dd71005f9469047c628834c80a818c7f23a605",
+    "settings.py": null,
+    "transcription.py": "3082692f07e179807a716ee09f66349877cac716cf04032034ac7f7d32c95fe4",
+    "ui.py": "85e622b98c5fe92ecc38134874b5b6127276769d85c5096d6ae5debd867f0f65"
+  },
+  "executed_module_sha256": {
+    "config.py": "d595b99966324264a653e97fb25da71d167f89d2c653829befc783e99ee52f8a",
+    "live_session.py": "261b31adf928bf0991a125118c5e71986721d95d619091e4ce2f19f2dfaaf18b",
+    "models.py": "391ef2936e0828813ef6217444750ac8d1a333a7a23b65849ac8f70a208e90ea",
+    "segmentation.py": "99c449c29bdda09c4ccb338276a9d02ef1b9477db0445c6c2925287c57dc36f6"
+  },
+  "generated_at": "2026-08-10T21:15:36+00:00",
+  "generated_at_mode": "explicit_reproducibility_value",
+  "harness_sha256": "b2bffb6d93e58f670ad0db8c140b14649194e47c2a1e38055b2ffce265967bf6",
+  "measurement_scope": {
+    "acoustic_wer": "not measured; frozen speech fixtures are absent",
+    "aggregate_denominators": "stress_only scenarios are excluded from acceptance summary and reported under summary.stress",
+    "batch_count_definitions": {
+      "batch_count": "captured segmenter output",
+      "delivered_batch_count": "completed and retained after modeled stop",
+      "offered_batch_count": "after echo suppression, offered to scheduler",
+      "scheduled_batch_count": "accepted by scheduler"
+    },
+    "comparison_reference_executed": false,
+    "deterministic": true,
+    "device_selection": "modeled fixture filtering; platform device enumeration is not replayed",
+    "executed_module_files": [
+      "config.py",
+      "segmentation.py",
+      "models.py",
+      "live_session.py"
+    ],
+    "execution_engine": "current_worktree_imported_modules_at_run_time",
+    "fixture_audio": "event-specific deterministic PCM; the echo capture is an exact delayed waveform copy",
+    "latency_clock": "virtual replay clock",
+    "latency_denominators": {
+      "backlog_before_submit": "batches offered to the scheduler",
+      "endpoint": "captured batches with reference events",
+      "final": "reference events with a delivered hypothesis",
+      "processing_rtf_and_queue_wait": "delivered completed batches"
+    },
+    "provenance_guard": "imported/executed modules, related production source files, and benchmark harness hashes verified unchanged during run",
+    "reference_denominator": "events available on selected fixture devices; events available only on filtered physical devices are excluded and counted separately",
+    "related_production_source_files_not_executed_by_replay": [
+      "audio.py",
+      "audio_macos.py",
+      "transcription.py",
+      "parakeet_transcription.py",
+      "ui.py",
+      "app.py",
+      "runtime.py",
+      "settings.py"
+    ],
+    "source_attribution": "synthetic capture routing and exact-copy echo fixture; not an acoustic self/remote guarantee",
+    "source_metric_definitions": {
+      "coverage": "reference events with at least one hypothesis / effective reference events",
+      "precision": "correct-source hypothesis events / all hypothesis events",
+      "recall": "reference events with at least one correct-source hypothesis / effective reference events"
+    },
+    "stop_lifecycle": "modeled policy; the GUI lifecycle is not replayed",
+    "structural_wer": "oracle tokens reveal ordering, loss and duplication only",
+    "uses_production_audio_segmenter": true,
+    "uses_production_batch_scheduler": false,
+    "uses_production_echo_guard": false,
+    "uses_real_asr_model": false,
+    "uses_real_capture_devices": false,
+    "worker_count": "explicit benchmark input; runtime user settings are not loaded"
+  },
+  "production_parameters": {
+    "capture_device_policy": "all detected inputs and loopbacks",
+    "cross_device_deduplication": false,
+    "cross_device_echo_cancellation": false,
+    "device_policy": "all",
+    "frame_ms": 30,
+    "runtime_user_settings_loaded": false,
+    "sample_rate": 16000,
+    "scheduler": "unbounded",
+    "silence_end_ms": 3000,
+    "source_assignment": "capture device type (input=self, loopback=remote)",
+    "stop_behavior": "current_force_clear",
+    "virtual_transcriber": {
+      "normal_fixed_seconds": 0.35,
+      "normal_rtf": 0.3,
+      "stress_fixed_seconds": 4.0,
+      "stress_rtf": 1.25
+    },
+    "worker_policy": "explicit_virtual_workers",
+    "workers": 1
+  },
+  "related_production_source_sha256": {
+    "app.py": "3aec4c40a34317f5b9b0ebf713c9636eedd7e849fd662ec74c6515ac7218b660",
+    "audio.py": "a0b5442bb22fa541cc6d45ff8203db80db19eb7dfa82ceede4bf6350eb2c5373",
+    "audio_macos.py": "90e47a77187ecc2f6b5aa967f4f1385ccb0a7eb4007131e6d628b494d16ba534",
+    "parakeet_transcription.py": "7733811b97382b03be06df30c05a60adf57ded75870f8e3522f0903a97f8d325",
+    "runtime.py": "a7ed4424dd8441f0fb4e7ea621227217f96dffcbff7f432edc0769f03525f9a1",
+    "settings.py": "3f3731c9da9d27253ce38d0e61d83a5910fa14aa8116da1d65c8c3f18aee5146",
+    "transcription.py": "d1b8fba7207024010ffab87cd55fe1f1ba16483f7ecedae9fc0bb8644b020a55",
+    "ui.py": "daa66e4954c97885d1b70d4797c782e31d9db6e6193fb4a46f10e0c8c1b3e35d"
+  },
+  "report_label": "counterfactual_pre_change_policies_current_engine",
+  "scenarios": [
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 1,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "batch_count": 1,
+      "delivered_batch_count": 1,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 0,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_latency_seconds": {
+        "count": 1,
+        "max": 3.0,
+        "mean": 3.0,
+        "p50": 3.0,
+        "p95": 3.0
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 1,
+        "max": 4.583,
+        "mean": 4.583,
+        "p50": 4.583,
+        "p95": 4.583
+      },
+      "hypothesis_events": 1,
+      "hypothesis_words": 2,
+      "missing_event_ids": [],
+      "name": "self_only",
+      "offered_batch_count": 1,
+      "peak_backlog": 1,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 1,
+        "max": 0.385158,
+        "mean": 0.385158,
+        "p50": 0.385158,
+        "p95": 0.385158
+      },
+      "queue_wait_seconds": {
+        "count": 1,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "reference_events": 1,
+      "reference_words": 2,
+      "scheduled_batch_count": 1,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 1,
+        "correctly_sourced_reference_events": 1,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 1,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 0,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 0.0
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 1,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "batch_count": 1,
+      "delivered_batch_count": 1,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 0,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_latency_seconds": {
+        "count": 1,
+        "max": 3.02,
+        "mean": 3.02,
+        "p50": 3.02,
+        "p95": 3.02
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 1,
+        "max": 4.639,
+        "mean": 4.639,
+        "p50": 4.639,
+        "p95": 4.639
+      },
+      "hypothesis_events": 1,
+      "hypothesis_words": 2,
+      "missing_event_ids": [],
+      "name": "remote_only",
+      "offered_batch_count": 1,
+      "peak_backlog": 1,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 1,
+        "max": 0.382742,
+        "mean": 0.382742,
+        "p50": 0.382742,
+        "p95": 0.382742
+      },
+      "queue_wait_seconds": {
+        "count": 1,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "reference_events": 1,
+      "reference_words": 2,
+      "scheduled_batch_count": 1,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 1,
+        "correctly_sourced_reference_events": 1,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 1,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 0,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 0.0
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 2,
+        "max": 1.0,
+        "mean": 0.5,
+        "p50": 0.5,
+        "p95": 0.95
+      },
+      "batch_count": 2,
+      "delivered_batch_count": 2,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 0,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_latency_seconds": {
+        "count": 2,
+        "max": 3.01,
+        "mean": 3.005,
+        "p50": 3.005,
+        "p95": 3.0095
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 4,
+        "max": 8.382,
+        "mean": 6.7275,
+        "p50": 6.7025,
+        "p95": 8.20815
+      },
+      "hypothesis_events": 4,
+      "hypothesis_words": 4,
+      "missing_event_ids": [],
+      "name": "alternating_self_remote",
+      "offered_batch_count": 2,
+      "peak_backlog": 2,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 2,
+        "max": 0.359222,
+        "mean": 0.358632,
+        "p50": 0.358632,
+        "p95": 0.359163
+      },
+      "queue_wait_seconds": {
+        "count": 2,
+        "max": 1.013,
+        "mean": 0.5065,
+        "p50": 0.5065,
+        "p95": 0.96235
+      },
+      "reference_events": 4,
+      "reference_words": 4,
+      "scheduled_batch_count": 2,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 4,
+        "correctly_sourced_reference_events": 4,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 4,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 1,
+        "insertions": 1,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 50.0
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 2,
+        "max": 1.0,
+        "mean": 0.5,
+        "p50": 0.5,
+        "p95": 0.95
+      },
+      "batch_count": 2,
+      "delivered_batch_count": 2,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 0,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_latency_seconds": {
+        "count": 2,
+        "max": 3.02,
+        "mean": 3.015,
+        "p50": 3.015,
+        "p95": 3.0195
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 2,
+        "max": 6.038,
+        "mean": 5.3835,
+        "p50": 5.3835,
+        "p95": 5.97255
+      },
+      "hypothesis_events": 2,
+      "hypothesis_words": 4,
+      "missing_event_ids": [],
+      "name": "simultaneous_overlap",
+      "offered_batch_count": 2,
+      "peak_backlog": 2,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 2,
+        "max": 0.377263,
+        "mean": 0.377263,
+        "p50": 0.377263,
+        "p95": 0.377263
+      },
+      "queue_wait_seconds": {
+        "count": 2,
+        "max": 1.319,
+        "mean": 0.6595,
+        "p50": 0.6595,
+        "p95": 1.25305
+      },
+      "reference_events": 2,
+      "reference_words": 4,
+      "scheduled_batch_count": 2,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 2,
+        "correctly_sourced_reference_events": 2,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 2,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 0,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 0.0
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 2,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "batch_count": 2,
+      "delivered_batch_count": 2,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 0,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_latency_seconds": {
+        "count": 2,
+        "max": 3.01,
+        "mean": 3.005,
+        "p50": 3.005,
+        "p95": 3.0095
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 5,
+        "max": 10.619,
+        "mean": 7.6926,
+        "p50": 7.959,
+        "p95": 10.403
+      },
+      "hypothesis_events": 5,
+      "hypothesis_words": 5,
+      "missing_event_ids": [],
+      "name": "pause_sweep_0_6_1_1_1_6_3_2",
+      "offered_batch_count": 2,
+      "peak_backlog": 1,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 2,
+        "max": 0.394851,
+        "mean": 0.368185,
+        "p50": 0.368185,
+        "p95": 0.392184
+      },
+      "queue_wait_seconds": {
+        "count": 2,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "reference_events": 5,
+      "reference_words": 5,
+      "scheduled_batch_count": 2,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 5,
+        "correctly_sourced_reference_events": 5,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 5,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 0,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 0.0
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 2,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "batch_count": 2,
+      "delivered_batch_count": 2,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 1,
+      "duplicate_rate_percent": 33.333333,
+      "endpoint_latency_seconds": {
+        "count": 2,
+        "max": 3.025,
+        "mean": 3.0125,
+        "p50": 3.0125,
+        "p95": 3.02375
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 2,
+        "max": 5.537,
+        "mean": 5.122,
+        "p50": 5.122,
+        "p95": 5.4955
+      },
+      "hypothesis_events": 3,
+      "hypothesis_words": 5,
+      "missing_event_ids": [],
+      "name": "remote_echo_into_mic",
+      "offered_batch_count": 2,
+      "peak_backlog": 1,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 2,
+        "max": 0.378829,
+        "mean": 0.36342,
+        "p50": 0.36342,
+        "p95": 0.377288
+      },
+      "queue_wait_seconds": {
+        "count": 2,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "reference_events": 2,
+      "reference_words": 3,
+      "scheduled_batch_count": 2,
+      "source_attribution": {
+        "confused_hypothesis_events": 1,
+        "correct_hypothesis_events": 2,
+        "correctly_sourced_reference_events": 2,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 2,
+        "precision_percent": 66.666667,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 2,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 66.666667
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 4,
+        "max": 3.0,
+        "mean": 1.5,
+        "p50": 1.5,
+        "p95": 2.85
+      },
+      "batch_count": 4,
+      "delivered_batch_count": 4,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 2,
+      "duplicate_rate_percent": 50.0,
+      "endpoint_latency_seconds": {
+        "count": 4,
+        "max": 3.02,
+        "mean": 3.01,
+        "p50": 3.01,
+        "p95": 3.02
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 2,
+        "max": 6.477,
+        "mean": 5.558,
+        "p50": 5.558,
+        "p95": 6.3851
+      },
+      "hypothesis_events": 4,
+      "hypothesis_words": 8,
+      "missing_event_ids": [],
+      "name": "duplicate_devices",
+      "offered_batch_count": 4,
+      "peak_backlog": 4,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 4,
+        "max": 0.382742,
+        "mean": 0.382742,
+        "p50": 0.382742,
+        "p95": 0.382742
+      },
+      "queue_wait_seconds": {
+        "count": 4,
+        "max": 3.477,
+        "mean": 1.7385,
+        "p50": 1.7385,
+        "p95": 3.23415
+      },
+      "reference_events": 2,
+      "reference_words": 4,
+      "scheduled_batch_count": 4,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 4,
+        "correctly_sourced_reference_events": 2,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 2,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 4,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 100.0
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 1,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "batch_count": 1,
+      "delivered_batch_count": 0,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 1
+      },
+      "duplicate_events": 0,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_latency_seconds": {
+        "count": 1,
+        "max": 0.18,
+        "mean": 0.18,
+        "p50": 0.18,
+        "p95": 0.18
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 0,
+        "max": null,
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "hypothesis_events": 0,
+      "hypothesis_words": 0,
+      "missing_event_ids": [
+        "tail_1"
+      ],
+      "name": "stop_tail_flush",
+      "offered_batch_count": 1,
+      "peak_backlog": 1,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 0,
+        "max": null,
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "queue_wait_seconds": {
+        "count": 0,
+        "max": null,
+        "mean": null,
+        "p50": null,
+        "p95": null
+      },
+      "reference_events": 1,
+      "reference_words": 2,
+      "scheduled_batch_count": 1,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 0,
+        "correctly_sourced_reference_events": 0,
+        "coverage_percent": 0.0,
+        "covered_reference_events": 0,
+        "precision_percent": null,
+        "recall_percent": 0.0
+      },
+      "stop_lifecycle_evidence": "modeled_policy_not_ui_replay",
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 2,
+        "insertions": 0,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 100.0
+      },
+      "tail_events_expected": 1,
+      "tail_events_retained": 0,
+      "tail_retention_percent": 0.0
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 6,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "batch_count": 6,
+      "delivered_batch_count": 6,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 0,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_latency_seconds": {
+        "count": 6,
+        "max": 3.0,
+        "mean": 3.0,
+        "p50": 3.0,
+        "p95": 3.0
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 6,
+        "max": 4.448,
+        "mean": 4.436,
+        "p50": 4.43,
+        "p95": 4.448
+      },
+      "hypothesis_events": 6,
+      "hypothesis_words": 6,
+      "missing_event_ids": [],
+      "name": "normal_transcriber_load",
+      "offered_batch_count": 6,
+      "peak_backlog": 1,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 6,
+        "max": 0.397222,
+        "mean": 0.396691,
+        "p50": 0.397222,
+        "p95": 0.397222
+      },
+      "queue_wait_seconds": {
+        "count": 6,
+        "max": 0.0,
+        "mean": 0.0,
+        "p50": 0.0,
+        "p95": 0.0
+      },
+      "reference_events": 6,
+      "reference_words": 6,
+      "scheduled_batch_count": 6,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 6,
+        "correctly_sourced_reference_events": 6,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 6,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": false,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 0,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 0.0
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    },
+    {
+      "acoustic_wer": {
+        "reason": "No frozen speech recordings with reference transcripts are stored in the repository.",
+        "status": "not_measured"
+      },
+      "backlog_before_submit": {
+        "count": 10,
+        "max": 8.0,
+        "mean": 4.0,
+        "p50": 4.0,
+        "p95": 7.55
+      },
+      "batch_count": 10,
+      "delivered_batch_count": 10,
+      "dropped_batches": {
+        "backpressure": 0,
+        "echo_guard": 0,
+        "stop_force_clear": 0
+      },
+      "duplicate_events": 0,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_latency_seconds": {
+        "count": 10,
+        "max": 3.0,
+        "mean": 3.0,
+        "p50": 3.0,
+        "p95": 3.0
+      },
+      "excluded_reference_events_by_device_policy": 0,
+      "final_latency_seconds": {
+        "count": 10,
+        "max": 71.95,
+        "mean": 41.7925,
+        "p50": 41.8,
+        "p95": 68.935
+      },
+      "hypothesis_events": 10,
+      "hypothesis_words": 10,
+      "missing_event_ids": [],
+      "name": "slow_transcriber_backlog",
+      "offered_batch_count": 10,
+      "peak_backlog": 9,
+      "peak_pending_per_device": 0,
+      "processing_rtf": {
+        "count": 10,
+        "max": 2.361111,
+        "mean": 2.357468,
+        "p50": 2.361111,
+        "p95": 2.361111
+      },
+      "queue_wait_seconds": {
+        "count": 10,
+        "max": 60.45,
+        "mean": 30.2775,
+        "p50": 30.3,
+        "p95": 57.435
+      },
+      "reference_events": 10,
+      "reference_words": 10,
+      "scheduled_batch_count": 10,
+      "source_attribution": {
+        "confused_hypothesis_events": 0,
+        "correct_hypothesis_events": 10,
+        "correctly_sourced_reference_events": 10,
+        "coverage_percent": 100.0,
+        "covered_reference_events": 10,
+        "precision_percent": 100.0,
+        "recall_percent": 100.0
+      },
+      "stop_lifecycle_evidence": null,
+      "stress_only": true,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 0,
+        "scope": "oracle tokens; measures live ordering, loss and duplication, not acoustic ASR",
+        "substitutions": 0,
+        "wer_percent": 0.0
+      },
+      "tail_events_expected": 0,
+      "tail_events_retained": 0,
+      "tail_retention_percent": null
+    }
+  ],
+  "schema_version": 4,
+  "source_hash_mode": "captured_current_worktree_files_at_run_time",
+  "source_sha256": {
+    "app.py": "3aec4c40a34317f5b9b0ebf713c9636eedd7e849fd662ec74c6515ac7218b660",
+    "audio.py": "a0b5442bb22fa541cc6d45ff8203db80db19eb7dfa82ceede4bf6350eb2c5373",
+    "audio_macos.py": "90e47a77187ecc2f6b5aa967f4f1385ccb0a7eb4007131e6d628b494d16ba534",
+    "config.py": "d595b99966324264a653e97fb25da71d167f89d2c653829befc783e99ee52f8a",
+    "live_session.py": "261b31adf928bf0991a125118c5e71986721d95d619091e4ce2f19f2dfaaf18b",
+    "models.py": "391ef2936e0828813ef6217444750ac8d1a333a7a23b65849ac8f70a208e90ea",
+    "parakeet_transcription.py": "7733811b97382b03be06df30c05a60adf57ded75870f8e3522f0903a97f8d325",
+    "runtime.py": "a7ed4424dd8441f0fb4e7ea621227217f96dffcbff7f432edc0769f03525f9a1",
+    "segmentation.py": "99c449c29bdda09c4ccb338276a9d02ef1b9477db0445c6c2925287c57dc36f6",
+    "settings.py": "3f3731c9da9d27253ce38d0e61d83a5910fa14aa8116da1d65c8c3f18aee5146",
+    "transcription.py": "d1b8fba7207024010ffab87cd55fe1f1ba16483f7ecedae9fc0bb8644b020a55",
+    "ui.py": "daa66e4954c97885d1b70d4797c782e31d9db6e6193fb4a46f10e0c8c1b3e35d"
+  },
+  "source_sha256_scope": "compatibility union of executed_module_sha256 and related_production_source_sha256",
+  "summary": {
+    "acceptance_scenario_count": 9,
+    "batch_count": 21,
+    "delivered_batch_count": 20,
+    "duplicate_rate_percent": 11.538462,
+    "endpoint_p50_of_scenario_p50_seconds": 3.005,
+    "offered_batch_count": 21,
+    "overflow_batches": 0,
+    "peak_backlog": 4,
+    "peak_pending_per_device": 0,
+    "scenario_count": 10,
+    "scheduled_batch_count": 21,
+    "source_attribution_precision_percent": 96.153846,
+    "source_attribution_recall_percent": 95.833333,
+    "source_coverage_percent": 95.833333,
+    "stress": {
+      "batch_count": 10,
+      "delivered_batch_count": 10,
+      "duplicate_rate_percent": 0.0,
+      "endpoint_p50_of_scenario_p50_seconds": 3.0,
+      "offered_batch_count": 10,
+      "overflow_batches": 0,
+      "peak_backlog": 9,
+      "peak_pending_per_device": 0,
+      "scheduled_batch_count": 10,
+      "source_attribution_precision_percent": 100.0,
+      "source_attribution_recall_percent": 100.0,
+      "source_coverage_percent": 100.0,
+      "structural_wer": {
+        "deletions": 0,
+        "insertions": 0,
+        "reference_words": 10,
+        "substitutions": 0,
+        "wer_percent": 0.0
+      }
+    },
+    "structural_wer": {
+      "deletions": 3,
+      "insertions": 7,
+      "reference_words": 32,
+      "substitutions": 0,
+      "wer_percent": 31.25
+    },
+    "total_batch_count": 31
+  }
+}

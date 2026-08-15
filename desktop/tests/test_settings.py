@@ -13,6 +13,8 @@ from pretty_listener.settings import (
     DEVICE_AUTO,
     DEVICE_CUDA,
     DEVICE_METAL,
+    DIARIZATION_COMMUNITY,
+    DIARIZATION_LEGACY,
     LANGUAGE_ENGLISH,
     LANGUAGE_FRENCH,
     LANGUAGE_GERMAN,
@@ -21,6 +23,10 @@ from pretty_listener.settings import (
     LANGUAGE_SPANISH,
     LANGUAGE_SYSTEM,
     ModelDownloadSettings,
+    PROCESSING_CLOUD,
+    PROCESSING_LOCAL,
+    ProcessingSettings,
+    SummaryExportSettings,
     SummarySettings,
     THEME_BLACK,
     THEME_SYSTEM,
@@ -28,25 +34,95 @@ from pretty_listener.settings import (
     UiSettings,
     load_chat_export_settings,
     load_model_download_settings,
+    load_processing_settings,
+    load_summary_export_settings,
     load_summary_settings,
     load_transcription_settings,
     load_ui_settings,
     save_chat_export_settings,
     save_model_download_settings,
+    save_processing_settings,
+    save_summary_export_settings,
     save_summary_settings,
     save_transcription_settings,
     save_ui_settings,
 )
-from pretty_listener.summary import SUMMARY_MODEL_AUTO
 from pretty_listener.summary import (
     SUMMARY_BACKEND_API,
     SUMMARY_BACKEND_AUTO,
     SUMMARY_BACKEND_BUILTIN_GGUF,
+    SUMMARY_CONTEXT_TOKENS,
+    SUMMARY_MAX_CONTEXT_TOKENS,
+    SUMMARY_MIN_CONTEXT_TOKENS,
+    SUMMARY_MODEL_AUTO,
     SummaryApiProfile,
 )
 
 
 class SettingsTest(unittest.TestCase):
+    def test_processing_settings_default_local_and_roundtrip_cloud(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+
+            self.assertEqual(PROCESSING_LOCAL, load_processing_settings(path).location)
+            save_transcription_settings(
+                TranscriptionSettings(model_size="medium"),
+                path,
+            )
+            save_processing_settings(
+                ProcessingSettings(location=PROCESSING_CLOUD),
+                path,
+            )
+
+            loaded = load_processing_settings(path)
+            transcription = load_transcription_settings(path)
+
+        self.assertEqual(PROCESSING_CLOUD, loaded.location)
+        self.assertEqual("medium", transcription.model_size)
+
+    def test_processing_settings_normalize_unknown_location_to_local(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+            path.write_text(
+                json.dumps({"processing_location": "external-service"}),
+                encoding="utf-8",
+            )
+
+            loaded = load_processing_settings(path)
+
+        self.assertEqual(PROCESSING_LOCAL, loaded.location)
+
+    def test_transcription_settings_default_to_parakeet(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            loaded = load_transcription_settings(Path(temp_dir) / "missing.json")
+
+        self.assertEqual("parakeet", TranscriptionSettings().model_size)
+        self.assertEqual("turbo", TranscriptionSettings().live_model_size)
+        self.assertEqual("parakeet", loaded.model_size)
+        self.assertEqual("turbo", loaded.live_model_size)
+
+    def test_legacy_settings_migrate_live_model_to_turbo(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+            path.write_text(json.dumps({"model_size": "small"}), encoding="utf-8")
+
+            loaded = load_transcription_settings(path)
+
+        self.assertEqual("small", loaded.model_size)
+        self.assertEqual("turbo", loaded.live_model_size)
+
+    def test_parakeet_model_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+            save_transcription_settings(
+                TranscriptionSettings(model_size="parakeet"),
+                path,
+            )
+
+            loaded = load_transcription_settings(path)
+
+        self.assertEqual("parakeet", loaded.model_size)
+
     def test_ui_settings_accept_all_explicit_interface_languages(self) -> None:
         for language in (
             LANGUAGE_ENGLISH,
@@ -118,6 +194,7 @@ class SettingsTest(unittest.TestCase):
             path = Path(temp_dir) / "settings.json"
             settings = TranscriptionSettings(
                 model_size="medium",
+                live_model_size="small",
                 device_mode=DEVICE_CUDA,
                 device_index=1,
                 worker_limit=4,
@@ -128,6 +205,48 @@ class SettingsTest(unittest.TestCase):
 
         self.assertEqual(settings, loaded)
 
+    def test_live_model_rejects_offline_parakeet(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+            path.write_text(
+                json.dumps(
+                    {
+                        "model_size": "parakeet",
+                        "live_model_size": "parakeet",
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+            loaded = load_transcription_settings(path)
+
+        self.assertEqual("parakeet", loaded.model_size)
+        self.assertEqual("turbo", loaded.live_model_size)
+
+    def test_diarization_backend_roundtrip(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+            save_transcription_settings(
+                TranscriptionSettings(diarization_backend=DIARIZATION_LEGACY),
+                path,
+            )
+
+            loaded = load_transcription_settings(path)
+
+        self.assertEqual(DIARIZATION_LEGACY, loaded.diarization_backend)
+
+    def test_invalid_diarization_backend_falls_back_to_community(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+            path.write_text(
+                json.dumps({"diarization_backend": "unknown-backend"}),
+                encoding="utf-8",
+            )
+
+            loaded = load_transcription_settings(path)
+
+        self.assertEqual(DIARIZATION_COMMUNITY, loaded.diarization_backend)
+
     def test_invalid_settings_are_normalized(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "settings.json"
@@ -135,6 +254,7 @@ class SettingsTest(unittest.TestCase):
                 json.dumps(
                     {
                         "model_size": "huge",
+                        "live_model_size": "huge",
                         "device_mode": "rocm",
                         "device_index": -5,
                         "worker_limit": 999,
@@ -145,7 +265,8 @@ class SettingsTest(unittest.TestCase):
             with mock.patch("pretty_listener.settings.os.cpu_count", return_value=8):
                 loaded = load_transcription_settings(path)
 
-        self.assertEqual("small", loaded.model_size)
+        self.assertEqual("parakeet", loaded.model_size)
+        self.assertEqual("turbo", loaded.live_model_size)
         self.assertEqual(DEVICE_AUTO, loaded.device_mode)
         self.assertIsNone(loaded.device_index)
         self.assertEqual(8, loaded.worker_limit)
@@ -204,6 +325,41 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual("none", export.time_format)
         self.assertEqual("none", export.speaker_mode)
 
+    def test_summary_export_settings_are_independent_from_chat_export(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+            save_chat_export_settings(
+                ChatExportSettings(export_formats=("pdf", "docx")),
+                path,
+            )
+            save_summary_export_settings(
+                SummaryExportSettings(export_formats=("md", "html", "txt")),
+                path,
+            )
+
+            chat_export = load_chat_export_settings(path)
+            summary_export = load_summary_export_settings(path)
+
+        self.assertEqual(("pdf", "docx"), chat_export.export_formats)
+        self.assertEqual("md", summary_export.export_format)
+        self.assertEqual(("md", "html", "txt"), summary_export.export_formats)
+
+    def test_summary_export_settings_normalize_invalid_and_duplicate_formats(self) -> None:
+        normalized = SummaryExportSettings(
+            export_format="invalid",
+            export_formats=("docx", "docx", "invalid", "csv"),
+        ).normalized()
+
+        self.assertEqual("docx", normalized.export_format)
+        self.assertEqual(("docx", "csv"), normalized.export_formats)
+
+        default = SummaryExportSettings(
+            export_format="invalid",
+            export_formats=(),
+        ).normalized()
+        self.assertEqual("txt", default.export_format)
+        self.assertEqual(("txt",), default.export_formats)
+
     def test_summary_settings_share_json_without_overwriting_others(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             path = Path(temp_dir) / "settings.json"
@@ -242,6 +398,47 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(SUMMARY_BACKEND_AUTO, summary.backend)
         self.assertEqual(DEVICE_AUTO, summary.device_mode)
         self.assertIsNone(summary.device_index)
+        self.assertEqual(SUMMARY_CONTEXT_TOKENS, summary.context_tokens)
+
+    def test_summary_context_tokens_roundtrip_without_overwriting_legacy_keys(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "settings.json"
+            path.write_text(
+                json.dumps({"model_size": "medium", "legacy_extension": True}),
+                encoding="utf-8",
+            )
+
+            save_summary_settings(SummarySettings(context_tokens=12_288), path)
+            loaded = load_summary_settings(path)
+            payload = json.loads(path.read_text(encoding="utf-8"))
+
+        self.assertEqual(12_288, loaded.context_tokens)
+        self.assertEqual(12_288, payload["summary_context_tokens"])
+        self.assertEqual("medium", payload["model_size"])
+        self.assertTrue(payload["legacy_extension"])
+
+    def test_summary_context_tokens_normalize_invalid_and_out_of_range_values(self) -> None:
+        cases = (
+            (None, SUMMARY_CONTEXT_TOKENS),
+            ("invalid", SUMMARY_CONTEXT_TOKENS),
+            (True, SUMMARY_CONTEXT_TOKENS),
+            (0, SUMMARY_MIN_CONTEXT_TOKENS),
+            (-99, SUMMARY_MIN_CONTEXT_TOKENS),
+            (999_999, SUMMARY_MAX_CONTEXT_TOKENS),
+            ("12288", 12_288),
+        )
+        for raw_value, expected in cases:
+            with self.subTest(raw_value=raw_value):
+                with tempfile.TemporaryDirectory() as temp_dir:
+                    path = Path(temp_dir) / "settings.json"
+                    path.write_text(
+                        json.dumps({"summary_context_tokens": raw_value}),
+                        encoding="utf-8",
+                    )
+
+                    loaded = load_summary_settings(path)
+
+                self.assertEqual(expected, loaded.context_tokens)
 
     def test_summary_settings_accept_metal_without_device_index(self) -> None:
         summary = SummarySettings(

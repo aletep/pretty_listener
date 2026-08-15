@@ -10,6 +10,9 @@
 #ifndef AppIcon
   #error AppIcon is required
 #endif
+#ifndef ArtifactFlavor
+  #define ArtifactFlavor ""
+#endif
 
 [Setup]
 AppId={{E0951D62-69B7-4B89-B25C-4CA90AC97C17}
@@ -23,12 +26,14 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#ReleaseDir}
-OutputBaseFilename=PrettyListener-{#MyAppVersion}-windows-x64-setup
+OutputBaseFilename=PrettyListener-{#MyAppVersion}{#ArtifactFlavor}-windows-x64-setup
 SetupIconFile={#AppIcon}
 UninstallDisplayIcon={app}\PrettyListener.exe
 Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
+SignTool=prettylistenersign
+SignedUninstaller=yes
 
 [Files]
 Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs

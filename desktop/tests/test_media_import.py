@@ -9,6 +9,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from unittest import mock
 
+from pretty_listener.community_diarization import (
+    COMMUNITY_BACKEND,
+    CommunityDiarizationResult,
+    CommunityDiarizationUnavailable,
+    CommunitySegment,
+)
 from pretty_listener.media_import import (
     MediaFileAnalysis,
     MediaFileTranscription,
@@ -22,6 +28,7 @@ from pretty_listener.media_import import (
 )
 from pretty_listener.models import (
     ProcessingProgress,
+    SpeakerActivity,
     SpeakerAssignmentPlan,
     SpeakerTurn,
     TranscribedTurnResult,
@@ -283,6 +290,7 @@ class MediaImportTest(unittest.TestCase):
                     dialog_id=7,
                     file_index=1,
                     event_queue=event_queue,
+                    diarization_backend="legacy",
                 )
 
                 self.assertTrue(wav_path.exists())
@@ -299,6 +307,166 @@ class MediaImportTest(unittest.TestCase):
         self.assertEqual(1, len(analysis.turns))
         self.assertTrue(any(isinstance(event, ProcessingProgress) for event in events))
         self.assertTrue(any(isinstance(event, SpeakerAssignmentPlan) for event in events))
+
+    def test_analyze_media_file_uses_community_timelines_and_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            wav_path = Path(temp_dir) / "audio.wav"
+            _write_test_wav(wav_path, seconds=2.0)
+            community_result = CommunityDiarizationResult(
+                regular=(CommunitySegment(0.0, 2.0, "A"),),
+                exclusive=(CommunitySegment(0.0, 2.0, "A"),),
+                model_revision="community-revision",
+            )
+            turn = SpeakerTurn(
+                source="remote",
+                started_at=12.0,
+                ended_at=14.0,
+                sample_rate=16_000,
+                pcm_bytes=b"",
+                device_name="media:call.mp3",
+                local_cluster_id=1,
+                diarization_backend=COMMUNITY_BACKEND,
+                diarization_model_revision="community-revision",
+            )
+            activities = [
+                SpeakerActivity(
+                    started_at=12.0,
+                    ended_at=14.0,
+                    local_cluster_id=1,
+                    is_exclusive=False,
+                    backend=COMMUNITY_BACKEND,
+                    model_revision="community-revision",
+                ),
+                SpeakerActivity(
+                    started_at=12.0,
+                    ended_at=14.0,
+                    local_cluster_id=1,
+                    is_exclusive=True,
+                    backend=COMMUNITY_BACKEND,
+                    model_revision="community-revision",
+                ),
+            ]
+
+            with (
+                mock.patch(
+                    "pretty_listener.media_import.extract_audio_to_temp_wav",
+                    return_value=wav_path,
+                ),
+                mock.patch(
+                    "pretty_listener.media_import.diarize_with_community",
+                    return_value=community_result,
+                ) as diarize,
+                mock.patch(
+                    "pretty_listener.media_import.community_result_to_turns",
+                    return_value=([turn], activities),
+                ) as convert,
+                mock.patch("pretty_listener.media_import.SpeakerTurnAnalyzer") as legacy,
+            ):
+                analysis = analyze_media_file(
+                    media_path="/calls/call.mp3",
+                    relative_path="call.mp3",
+                    timeline_started_at=10.0,
+                    timeline_offset_seconds=2.0,
+                    diarization_backend="community",
+                )
+
+            self.assertEqual(COMMUNITY_BACKEND, analysis.diarization_backend)
+            self.assertEqual("community-revision", analysis.diarization_model_revision)
+            self.assertEqual([], analysis.warnings)
+            self.assertEqual(activities, analysis.speaker_activities)
+            self.assertEqual(str(wav_path), analysis.turns[0].audio_path)
+            self.assertEqual(0.0, analysis.turns[0].audio_start_seconds)
+            self.assertEqual(2.0, analysis.turns[0].audio_end_seconds)
+            diarize.assert_called_once_with(wav_path)
+            convert.assert_called_once()
+            legacy.assert_not_called()
+            Path(analysis.temporary_audio_path or "").unlink(missing_ok=True)
+
+    def test_analyze_media_file_falls_back_to_versioned_legacy_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            wav_path = Path(temp_dir) / "audio.wav"
+            _write_test_wav(wav_path, seconds=2.0)
+            legacy_turn = SpeakerTurn(
+                source="remote",
+                started_at=5.0,
+                ended_at=7.0,
+                sample_rate=16_000,
+                pcm_bytes=b"\x00\x00" * 32_000,
+                device_name="media:call.mp3",
+                local_cluster_id=3,
+            )
+
+            with (
+                mock.patch.dict(
+                    "pretty_listener.media_import.os.environ",
+                    {"PRETTY_LISTENER_DIARIZATION_STRICT": "0"},
+                ),
+                mock.patch(
+                    "pretty_listener.media_import.extract_audio_to_temp_wav",
+                    return_value=wav_path,
+                ),
+                mock.patch(
+                    "pretty_listener.media_import.diarize_with_community",
+                    side_effect=CommunityDiarizationUnavailable("runtime missing"),
+                ),
+                mock.patch("pretty_listener.media_import.SpeakerTurnAnalyzer") as analyzer,
+            ):
+                analyzer.return_value.analyze.return_value = [legacy_turn]
+                analysis = analyze_media_file(
+                    media_path="/calls/call.mp3",
+                    relative_path="call.mp3",
+                    timeline_started_at=5.0,
+                    timeline_offset_seconds=0.0,
+                    diarization_backend="community",
+                )
+
+            self.assertEqual("legacy", analysis.diarization_backend)
+            self.assertEqual(
+                "speaker-turn-analyzer-v1",
+                analysis.diarization_model_revision,
+            )
+            self.assertIn("runtime missing", "\n".join(analysis.warnings))
+            self.assertEqual({False, True}, {row.is_exclusive for row in analysis.speaker_activities})
+            self.assertTrue(all(row.backend == "legacy" for row in analysis.speaker_activities))
+            analyzer.return_value.analyze.assert_called_once()
+            Path(analysis.temporary_audio_path or "").unlink(missing_ok=True)
+
+    def test_strict_community_failure_never_runs_legacy_and_is_marked_failed(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            wav_path = Path(temp_dir) / "audio.wav"
+            _write_test_wav(wav_path, seconds=2.0)
+
+            with (
+                mock.patch.dict(
+                    "pretty_listener.media_import.os.environ",
+                    {"PRETTY_LISTENER_DIARIZATION_STRICT": "1"},
+                ),
+                mock.patch(
+                    "pretty_listener.media_import.extract_audio_to_temp_wav",
+                    return_value=wav_path,
+                ),
+                mock.patch(
+                    "pretty_listener.media_import.diarize_with_community",
+                    side_effect=CommunityDiarizationUnavailable("runtime missing"),
+                ),
+                mock.patch("pretty_listener.media_import.SpeakerTurnAnalyzer") as analyzer,
+            ):
+                analysis = analyze_media_file(
+                    media_path="/calls/call.mp3",
+                    relative_path="call.mp3",
+                    timeline_started_at=5.0,
+                    timeline_offset_seconds=0.0,
+                    diarization_backend="community",
+                )
+
+            self.assertEqual([], analysis.turns)
+            self.assertEqual("failed", analysis.diarization_backend)
+            self.assertIsNone(analysis.diarization_model_revision)
+            self.assertIn("runtime missing", "\n".join(analysis.warnings))
+            analyzer.assert_not_called()
+            self.assertFalse(wav_path.exists())
 
     def test_media_import_service_uses_mocked_worker(self) -> None:
         service = MediaImportService(

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+import hashlib
+import json
 from pathlib import Path
 import re
 import sys
@@ -16,6 +18,9 @@ from PyInstaller.utils.hooks import (
 project_root = Path(SPECPATH).parent
 sys.path.insert(0, str(project_root / "packaging"))
 from stage_package import stage_flat_package
+from frozen_payload import verify_no_forbidden_pyav_entries
+from nvidia_runtime import without_external_nvidia_runtime
+from release_tools import load_release_cloud_config
 
 staged_source = stage_flat_package(
     project_root,
@@ -39,7 +44,20 @@ build_mode = os.environ.get("PRETTY_LISTENER_BUILD_MODE", "onedir")
 executable_name = os.environ.get("PRETTY_LISTENER_EXECUTABLE_NAME", "PrettyListener")
 distribution_name = os.environ.get("PRETTY_LISTENER_DISTRIBUTION_NAME", "PrettyListener")
 ffmpeg_dir = project_path(os.environ["PRETTY_LISTENER_FFMPEG_DIR"])
+parakeet_runtime_value = os.environ.get("PRETTY_LISTENER_PARAKEET_RUNTIME_DIR", "")
+parakeet_runtime_target = os.environ.get(
+    "PRETTY_LISTENER_PARAKEET_RUNTIME_TARGET", ""
+)
+if bool(parakeet_runtime_value) != bool(parakeet_runtime_target):
+    raise SystemExit(
+        "Parakeet runtime directory and target must either both be set or both be unset"
+    )
+parakeet_runtime_dir = (
+    project_path(parakeet_runtime_value) if parakeet_runtime_value else None
+)
 capabilities_path = project_path(os.environ["PRETTY_LISTENER_BUILD_CAPABILITIES"])
+cloud_config_path = project_path(os.environ["PRETTY_LISTENER_CLOUD_CONFIG"])
+load_release_cloud_config(cloud_config_path)
 ffmpeg_manifest = project_path(
     os.environ.get(
         "PRETTY_LISTENER_FFMPEG_MANIFEST",
@@ -55,18 +73,87 @@ icon_path = project_path(
 
 datas = [
     (str(capabilities_path), "."),
+    (str(cloud_config_path), "."),
     (
         str(project_root / "assets" / "pretty-listener.png"),
         "assets",
     ),
     (str(project_root / "THIRD_PARTY_NOTICES.md"), "."),
     (str(ffmpeg_manifest), "licenses"),
+    (str(project_root / "community_worker.py"), "."),
     (str(project_root / "packaging" / "licenses" / "LGPL-2.1.txt"), "licenses"),
     (str(project_root / "packaging" / "licenses" / "LGPL-3.0.txt"), "licenses"),
     (str(project_root / "packaging" / "licenses" / "GPL-3.0.txt"), "licenses"),
 ]
 binaries = []
 hiddenimports = []
+
+if parakeet_runtime_dir is not None:
+    parakeet_bundle_manifest_path = parakeet_runtime_dir / "bundle-manifest.json"
+    try:
+        parakeet_bundle_manifest = json.loads(
+            parakeet_bundle_manifest_path.read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError) as exc:
+        raise SystemExit(
+            "Verified Parakeet runtime manifest is missing: "
+            f"{parakeet_bundle_manifest_path}"
+        ) from exc
+    expected_parakeet_bundle = {
+        "schema_version": 1,
+        "target": parakeet_runtime_target,
+        "runtime_version": "1.0.0",
+        "runtime_source_revision": "5be7bfb104802131e61fe679b3f1401b27270216",
+        "ggml_source_revision": "c03b4e2bcece5134827881af90242086daf75be5",
+        "sentencepiece_source_revision": "17d7580d6407802f85855d2cc9190634e2c95624",
+        "runtime_backend": "nemo-speech",
+        "runtime_device": "cpu",
+    }
+    if any(
+        parakeet_bundle_manifest.get(key) != value
+        for key, value in expected_parakeet_bundle.items()
+    ):
+        raise SystemExit(
+            "Parakeet runtime bundle metadata does not match the release lock"
+        )
+    if re.fullmatch(
+        r"[0-9a-f]{64}",
+        str(parakeet_bundle_manifest.get("build_receipt_sha256") or ""),
+    ) is None:
+        raise SystemExit("Parakeet runtime build receipt hash is missing")
+    parakeet_files = parakeet_bundle_manifest.get("files")
+    if not isinstance(parakeet_files, dict) or not parakeet_files:
+        raise SystemExit("Parakeet runtime file manifest is empty")
+    for relative, info in parakeet_files.items():
+        source = (parakeet_runtime_dir / relative).resolve()
+        try:
+            source.relative_to(parakeet_runtime_dir.resolve())
+        except ValueError as exc:
+            raise SystemExit(
+                f"Parakeet runtime path escapes its root: {relative}"
+            ) from exc
+        if not source.is_file():
+            raise SystemExit(f"Required Parakeet runtime file is missing: {source}")
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        if source.stat().st_size != info.get("size") or digest != info.get("sha256"):
+            raise SystemExit(f"Parakeet runtime checksum mismatch: {relative}")
+        destination = str(
+            Path("parakeet-runtime")
+            / parakeet_runtime_target
+            / Path(relative).parent
+        )
+        if Path(relative).parent == Path("bin") and source.name.startswith(
+            "nemo-speech"
+        ):
+            binaries.append((str(source), destination))
+        else:
+            datas.append((str(source), destination))
+    datas.append(
+        (
+            str(parakeet_bundle_manifest_path),
+            str(Path("parakeet-runtime") / parakeet_runtime_target),
+        )
+    )
 
 for tool_name in ("ffmpeg", "ffprobe"):
     suffix = ".exe" if sys.platform.startswith("win") else ""
@@ -105,8 +192,14 @@ hiddenimports += [
     "backports",
     "backports.tarfile",
     "hf_xet",
+    "jwt",
     "webrtcvad",
 ]
+
+keyring_datas, keyring_binaries, keyring_hiddenimports = collect_all("keyring")
+datas += keyring_datas
+binaries += keyring_binaries
+hiddenimports += keyring_hiddenimports
 
 for distribution in (
     "pretty-listener",
@@ -116,6 +209,9 @@ for distribution in (
     "llama-cpp-python",
     "huggingface-hub",
     "hf-xet",
+    "keyring",
+    "PyJWT",
+    "cryptography",
     "PySide6",
     "python-docx",
     "reportlab",
@@ -161,9 +257,18 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[str(project_root / "packaging" / "hooks")],
     runtime_hooks=[str(project_root / "packaging" / "hooks" / "rthook_pretty_listener.py")],
-    excludes=["pytest", "tkinter"],
+    # llama-cpp-python imports diskcache eagerly, but Pretty Listener installs a
+    # fail-closed in-memory compatibility guard before every llama_cpp import.
+    # Never ship diskcache's unsafe pickle-backed implementation.
+    excludes=["av", "diskcache", "pytest", "tkinter"],
     noarchive=False,
 )
+# NVIDIA's driver/CUDA/cuDNN runtime is an explicit host prerequisite.  PyInstaller
+# may discover it transitively on a CUDA build host; never copy it into the artifact.
+# CUDA backend libraries owned by ctranslate2/llama_cpp (for example
+# libggml-cuda.so) are retained.
+a.binaries = without_external_nvidia_runtime(a.binaries)
+verify_no_forbidden_pyav_entries((*a.pure, *a.binaries, *a.datas))
 pyz = PYZ(a.pure)
 
 onefile = build_mode == "onefile"

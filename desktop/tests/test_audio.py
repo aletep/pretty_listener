@@ -1,26 +1,38 @@
 from __future__ import annotations
 
 import sys
+import threading
+import time
 import types
 import unittest
 from unittest import mock
 
 from pretty_listener import audio_macos as audio_macos_module
 from pretty_listener.audio import (
+    AUDIO_DEVICE_DISABLED,
+    AudioDeviceSelectionError,
     CaptureDevice,
+    CaptureDeviceSelection,
+    CaptureWorker,
     LinuxPulseAudioBackend,
     PcmFrameNormalizer,
+    PulseAudioSource,
     UnsupportedAudioBackend,
     WindowsWasapiBackend,
+    WindowsWasapiCaptureWorker,
+    _wasapi_default_input_index,
     build_wasapi_capture_devices,
     build_capture_devices,
     create_audio_backend,
     diff_worker_sets,
     parse_pulseaudio_sources,
+    select_capture_devices,
 )
 from pretty_listener.audio_macos import (
     MAC_SYSTEM_AUDIO_KEY,
+    MacMicrophoneCaptureWorker,
     MacOSAudioBackend,
+    MacSystemAudioCaptureWorker,
     ScreenCaptureKitBridge,
     build_macos_capture_devices,
 )
@@ -55,6 +67,27 @@ class FakeBackend(LinuxPulseAudioBackend):
         self.started.append(device.name)
 
 
+class SelectionFakeBackend(LinuxPulseAudioBackend):
+    def __init__(
+        self,
+        devices: dict[str, CaptureDevice],
+        selection: CaptureDeviceSelection,
+    ) -> None:
+        super().__init__(
+            reconcile_seconds=0.01,
+            device_selection=selection,
+        )
+        self.devices = devices
+        self.started: list[str] = []
+
+    def _available_devices(self) -> dict[str, CaptureDevice]:
+        return self.devices
+
+    def _start_worker(self, device: CaptureDevice) -> None:
+        self._workers[device.name] = FakeWorker(device)  # type: ignore[assignment]
+        self.started.append(device.name)
+
+
 class PulseAudioParsingTest(unittest.TestCase):
     def test_parse_and_classify_all_sources(self) -> None:
         output = "\n".join(
@@ -62,7 +95,7 @@ class PulseAudioParsingTest(unittest.TestCase):
                 "1\talsa_output.pci.analog-stereo.monitor\tmodule-alsa-card.c\ts16le 2ch 44100Hz\tSUSPENDED",
                 "2\talsa_input.pci.analog-stereo\tmodule-alsa-card.c\ts16le 2ch 44100Hz\tSUSPENDED",
                 "3\tbluez_source.headset\tmodule-bluez5-device.c\ts16le 1ch 16000Hz\tIDLE",
-            ]
+            ],
         )
 
         sources = parse_pulseaudio_sources(output)
@@ -73,6 +106,36 @@ class PulseAudioParsingTest(unittest.TestCase):
         self.assertEqual("self", devices["alsa_input.pci.analog-stereo"].source)
         self.assertEqual("self", devices["bluez_source.headset"].source)
 
+    def test_pulseaudio_defaults_are_marked_for_auto_selection(self) -> None:
+        sources = [
+            PulseAudioSource(1, "mic-a", "driver", "s16le", "IDLE"),
+            PulseAudioSource(2, "mic-b", "driver", "s16le", "IDLE"),
+            PulseAudioSource(
+                3,
+                "speaker-a.monitor",
+                "driver",
+                "s16le",
+                "IDLE",
+            ),
+            PulseAudioSource(
+                4,
+                "speaker-b.monitor",
+                "driver",
+                "s16le",
+                "IDLE",
+            ),
+        ]
+
+        devices = build_capture_devices(
+            sources,
+            default_source_name="mic-b",
+            default_sink_name="speaker-b",
+        )
+
+        self.assertTrue(devices["mic-b"].is_default)
+        self.assertTrue(devices["speaker-b.monitor"].is_default)
+        self.assertFalse(devices["mic-a"].is_default)
+
     def test_worker_set_diff(self) -> None:
         plan = diff_worker_sets(
             current={"old", "same"},
@@ -82,6 +145,106 @@ class PulseAudioParsingTest(unittest.TestCase):
         self.assertEqual({"new"}, plan.start)
         self.assertEqual({"old"}, plan.stop)
         self.assertEqual({"same"}, plan.keep)
+
+
+class CaptureDeviceSelectionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.devices = {
+            "mic-z": CaptureDevice("mic-z", "self"),
+            "mic-default": CaptureDevice(
+                "mic-default",
+                "self",
+                is_default=True,
+            ),
+            "speaker-z": CaptureDevice("speaker-z", "remote", is_loopback=True),
+            "speaker-default": CaptureDevice(
+                "speaker-default",
+                "remote",
+                is_loopback=True,
+                is_default=True,
+            ),
+        }
+
+    def test_auto_selects_one_default_per_source(self) -> None:
+        selected = select_capture_devices(
+            self.devices,
+            CaptureDeviceSelection(),
+        )
+
+        self.assertEqual({"mic-default", "speaker-default"}, set(selected))
+        self.assertEqual("self", selected["mic-default"].source)
+        self.assertEqual("remote", selected["speaker-default"].source)
+
+    def test_auto_without_os_default_is_deterministic(self) -> None:
+        devices = {
+            "mic-z": CaptureDevice("mic-z", "self"),
+            "mic-a": CaptureDevice("mic-a", "self"),
+            "speaker-z": CaptureDevice("speaker-z", "remote"),
+            "speaker-a": CaptureDevice("speaker-a", "remote"),
+        }
+
+        selected = select_capture_devices(devices, CaptureDeviceSelection())
+
+        self.assertEqual({"mic-a", "speaker-a"}, set(selected))
+
+    def test_explicit_selection_is_exact(self) -> None:
+        selected = select_capture_devices(
+            self.devices,
+            CaptureDeviceSelection(
+                self_device_name="mic-z",
+                remote_device_name="speaker-z",
+            ),
+        )
+
+        self.assertEqual({"mic-z", "speaker-z"}, set(selected))
+
+    def test_explicit_device_from_wrong_source_fails_closed(self) -> None:
+        with self.assertRaisesRegex(AudioDeviceSelectionError, "self.*speaker-z"):
+            select_capture_devices(
+                self.devices,
+                CaptureDeviceSelection(
+                    self_device_name="speaker-z",
+                    remote_device_name=AUDIO_DEVICE_DISABLED,
+                ),
+            )
+
+    def test_source_can_be_explicitly_disabled(self) -> None:
+        selected = select_capture_devices(
+            self.devices,
+            CaptureDeviceSelection(
+                self_device_name=AUDIO_DEVICE_DISABLED,
+                remote_device_name="speaker-z",
+            ),
+        )
+
+        self.assertEqual({"speaker-z"}, set(selected))
+
+    def test_backend_reconcile_starts_only_selected_pair(self) -> None:
+        backend = SelectionFakeBackend(self.devices, CaptureDeviceSelection())
+        backend._on_batch = lambda batch: None
+
+        backend._reconcile_once()
+
+        self.assertEqual({"mic-default", "speaker-default"}, set(backend.started))
+        self.assertEqual({"mic-default", "speaker-default"}, set(backend._workers))
+
+    def test_missing_explicit_device_stops_existing_capture(self) -> None:
+        backend = SelectionFakeBackend(self.devices, CaptureDeviceSelection())
+        statuses: list[str] = []
+        backend._on_batch = lambda batch: None
+        backend._on_status = statuses.append
+        backend._reconcile_once()
+        old_workers = list(backend._workers.values())
+
+        backend._device_selection = CaptureDeviceSelection(
+            self_device_name="missing-microphone",
+            remote_device_name=AUDIO_DEVICE_DISABLED,
+        )
+        backend._reconcile_once()
+
+        self.assertEqual({}, backend._workers)
+        self.assertTrue(all(worker.stopped for worker in old_workers))
+        self.assertTrue(any("unavailable" in status for status in statuses))
 
 
 class ReconciliationTest(unittest.TestCase):
@@ -222,7 +385,9 @@ class WindowsWasapiTest(unittest.TestCase):
                     "defaultSampleRate": 44100.0,
                     "isLoopbackDevice": False,
                 },
-            ]
+            ],
+            default_self_index=4,
+            default_remote_index=9,
         )
 
         self.assertEqual(2, len(devices))
@@ -230,6 +395,30 @@ class WindowsWasapiTest(unittest.TestCase):
         self.assertEqual(4, devices["wasapi:self:4:Microphone Array"].index)
         self.assertEqual("remote", devices["wasapi:remote:9:Speakers [Loopback]"].source)
         self.assertTrue(devices["wasapi:remote:9:Speakers [Loopback]"].is_loopback)
+        self.assertTrue(devices["wasapi:self:4:Microphone Array"].is_default)
+        self.assertTrue(devices["wasapi:remote:9:Speakers [Loopback]"].is_default)
+
+    def test_wasapi_default_microphone_never_uses_another_host_api(self) -> None:
+        self.assertEqual(
+            7,
+            _wasapi_default_input_index(
+                {"index": 3, "defaultInputDevice": 7},
+                {"index": 11, "hostApi": 1},
+            ),
+        )
+        self.assertIsNone(
+            _wasapi_default_input_index(
+                {"index": 3, "defaultInputDevice": -1},
+                {"index": 11, "hostApi": 1},
+            )
+        )
+        self.assertEqual(
+            11,
+            _wasapi_default_input_index(
+                {"index": 3},
+                {"index": 11, "hostApi": 3},
+            ),
+        )
 
     def test_reconcile_starts_new_and_stops_removed_wasapi_workers(self) -> None:
         mic = CaptureDevice("wasapi:self:1:mic", "self", backend="wasapi")
@@ -291,14 +480,17 @@ class FakeMacWorker(FakeWorker):
 class MacAudioTest(unittest.TestCase):
     def test_macos_device_classification_includes_system_audio(self) -> None:
         devices = build_macos_capture_devices(
-            [{"id": "mic-id", "name": "Studio Mic"}]
+            [{"id": "mic-id", "name": "Studio Mic"}],
+            default_microphone_id="mic-id",
         )
 
         mic = next(device for device in devices.values() if device.source == "self")
         self.assertEqual("mic-id", mic.backend_id)
         self.assertEqual("coreaudio", mic.backend)
+        self.assertTrue(mic.is_default)
         self.assertIn(MAC_SYSTEM_AUDIO_KEY, devices)
         self.assertEqual("remote", devices[MAC_SYSTEM_AUDIO_KEY].source)
+        self.assertTrue(devices[MAC_SYSTEM_AUDIO_KEY].is_default)
 
     def test_macos_reconcile_adds_and_removes_microphones(self) -> None:
         provider = FakeMacMicrophoneProvider(
@@ -411,6 +603,120 @@ class MacAudioTest(unittest.TestCase):
 
 
 class PcmFrameNormalizerTest(unittest.TestCase):
+    def test_antiphase_stereo_keeps_a_voice_channel(self) -> None:
+        import numpy as np
+
+        left = np.full(480, 8_000, dtype="<i2")
+        right = np.full(480, -8_000, dtype="<i2")
+        stereo = np.column_stack([left, right]).astype("<i2")
+        normalizer = PcmFrameNormalizer(
+            input_sample_rate=16_000,
+            input_channels=2,
+            output_sample_rate=16_000,
+            frame_ms=30,
+        )
+
+        frames = normalizer.feed(stereo.tobytes())
+
+        self.assertEqual(1, len(frames))
+        output = np.frombuffer(frames[0], dtype="<i2")
+        self.assertGreater(float(np.mean(np.abs(output))), 7_000.0)
+
+    def test_one_silent_stereo_side_uses_the_active_channel(self) -> None:
+        import numpy as np
+
+        active = np.full(480, 6_000, dtype="<i2")
+        silent = np.zeros(480, dtype="<i2")
+        normalizer = PcmFrameNormalizer(
+            input_sample_rate=16_000,
+            input_channels=2,
+            output_sample_rate=16_000,
+            frame_ms=30,
+        )
+
+        frames = normalizer.feed(
+            np.column_stack([silent, active]).astype("<i2").tobytes()
+        )
+
+        output = np.frombuffer(frames[0], dtype="<i2")
+        self.assertAlmostEqual(6_000.0, float(np.mean(output)), delta=1.0)
+
+    def test_active_stereo_side_can_move_from_left_to_right(self) -> None:
+        import numpy as np
+
+        active = np.full(480, 6_000, dtype="<i2")
+        silent = np.zeros(480, dtype="<i2")
+        normalizer = PcmFrameNormalizer(
+            input_sample_rate=16_000,
+            input_channels=2,
+            output_sample_rate=16_000,
+            frame_ms=30,
+        )
+
+        left_frame = normalizer.feed(
+            np.column_stack([active, silent]).astype("<i2").tobytes()
+        )[0]
+        right_frame = normalizer.feed(
+            np.column_stack([silent, active]).astype("<i2").tobytes()
+        )[0]
+
+        self.assertAlmostEqual(
+            6_000.0,
+            float(np.mean(np.frombuffer(left_frame, dtype="<i2"))),
+            delta=1.0,
+        )
+        self.assertAlmostEqual(
+            6_000.0,
+            float(np.mean(np.frombuffer(right_frame, dtype="<i2"))),
+            delta=1.0,
+        )
+
+    def test_antiphase_payload_does_not_pin_next_payload_channel(self) -> None:
+        import numpy as np
+
+        anti_left = np.full(480, 8_000, dtype="<i2")
+        anti_right = np.full(480, -8_000, dtype="<i2")
+        next_left = np.full(480, 1_000, dtype="<i2")
+        next_right = np.full(480, 7_000, dtype="<i2")
+        normalizer = PcmFrameNormalizer(
+            input_sample_rate=16_000,
+            input_channels=2,
+            output_sample_rate=16_000,
+            frame_ms=30,
+        )
+
+        normalizer.feed(
+            np.column_stack([anti_left, anti_right]).astype("<i2").tobytes()
+        )
+        next_frame = normalizer.feed(
+            np.column_stack([next_left, next_right]).astype("<i2").tobytes()
+        )[0]
+
+        self.assertAlmostEqual(
+            4_000.0,
+            float(np.mean(np.frombuffer(next_frame, dtype="<i2"))),
+            delta=1.0,
+        )
+
+    def test_normal_stereo_is_still_downmixed(self) -> None:
+        import numpy as np
+
+        left = np.full(480, 4_000, dtype="<i2")
+        right = np.full(480, 2_000, dtype="<i2")
+        normalizer = PcmFrameNormalizer(
+            input_sample_rate=16_000,
+            input_channels=2,
+            output_sample_rate=16_000,
+            frame_ms=30,
+        )
+
+        frames = normalizer.feed(
+            np.column_stack([left, right]).astype("<i2").tobytes()
+        )
+
+        output = np.frombuffer(frames[0], dtype="<i2")
+        self.assertAlmostEqual(3_000.0, float(np.mean(output)), delta=1.0)
+
     def test_float32_stereo_48khz_to_mono_s16le_16khz_frame(self) -> None:
         import numpy as np
 
@@ -445,6 +751,495 @@ class PcmFrameNormalizerTest(unittest.TestCase):
 
         self.assertEqual(2, len(frames))
         self.assertTrue(all(len(frame) == 960 for frame in frames))
+
+    def test_downsampling_rejects_out_of_band_alias(self) -> None:
+        import numpy as np
+
+        input_rate = 48_000
+        sample_count = 47_520  # 0.99 s -> exactly 33 output/VAD frames.
+        positions = np.arange(sample_count, dtype=np.float64) / input_rate
+        in_band = (0.8 * np.sin(2 * np.pi * 1_000 * positions)).astype(np.float32)
+        out_of_band = (0.8 * np.sin(2 * np.pi * 12_000 * positions)).astype(
+            np.float32
+        )
+
+        def normalized_rms(samples: np.ndarray) -> float:
+            normalizer = PcmFrameNormalizer(
+                input_sample_rate=input_rate,
+                input_channels=1,
+                output_sample_rate=16_000,
+                frame_ms=30,
+                input_format="float32",
+            )
+            frames = normalizer.feed(samples.tobytes()) + normalizer.flush()
+            output = np.frombuffer(b"".join(frames), dtype="<i2").astype(np.float64)
+            # Exclude the bounded causal-filter startup transient; the steady
+            # state is what can alias throughout a live recording.
+            output = output[64:-64]
+            return float(np.sqrt(np.mean(np.square(output)))) / 32768.0
+
+        self.assertGreater(normalized_rms(in_band), 0.5)
+        self.assertLess(normalized_rms(out_of_band), 0.01)
+
+    def test_streaming_resample_has_no_per_callback_count_drift(self) -> None:
+        import numpy as np
+
+        normalizer = PcmFrameNormalizer(
+            input_sample_rate=48_000,
+            input_channels=2,
+            output_sample_rate=16_000,
+            frame_ms=30,
+            input_format="float32",
+        )
+        callback = np.zeros((1_024, 2), dtype=np.float32).tobytes()
+        frames: list[bytes] = []
+        for _ in range(450):
+            frames.extend(normalizer.feed(callback))
+        frames.extend(normalizer.flush())
+
+        # 450 * 1024 / 3 = 153600 samples, exactly 320 VAD frames.
+        self.assertEqual(153_600, sum(len(frame) // 2 for frame in frames))
+
+    def test_streaming_resample_is_independent_of_callback_boundaries(self) -> None:
+        import numpy as np
+
+        generator = np.random.default_rng(404)
+        samples = generator.integers(
+            -20_000,
+            20_000,
+            size=48_000 * 3,
+            dtype=np.int16,
+        ).astype("<i2")
+        payload = samples.tobytes()
+
+        def normalize(chunk_sizes: list[int]) -> bytes:
+            normalizer = PcmFrameNormalizer(
+                input_sample_rate=48_000,
+                input_channels=1,
+                output_sample_rate=16_000,
+                frame_ms=30,
+            )
+            frames: list[bytes] = []
+            offset = 0
+            for chunk_size in chunk_sizes:
+                if offset >= len(payload):
+                    break
+                frames.extend(normalizer.feed(payload[offset : offset + chunk_size]))
+                offset += chunk_size
+            frames.extend(normalizer.feed(payload[offset:]))
+            frames.extend(normalizer.flush())
+            return b"".join(frames)
+
+        whole = normalize([len(payload)])
+        fragmented = normalize([137, 509, 2_048, 3, 777] * 100)
+
+        self.assertEqual(whole, fragmented)
+        self.assertEqual(48_000, len(whole) // 2)
+
+    def test_flush_can_pad_one_final_vad_frame(self) -> None:
+        import numpy as np
+
+        normalizer = PcmFrameNormalizer(
+            input_sample_rate=48_000,
+            input_channels=1,
+            output_sample_rate=16_000,
+            frame_ms=30,
+            input_format="float32",
+        )
+        self.assertEqual([], normalizer.feed(np.ones(480, dtype=np.float32).tobytes()))
+
+        frames = normalizer.flush(pad=True)
+
+        self.assertEqual(1, len(frames))
+        self.assertEqual(960, len(frames[0]))
+        self.assertEqual([], normalizer.flush(pad=True))
+
+
+class CaptureWorkerStopTest(unittest.TestCase):
+    @staticmethod
+    def _batch() -> object:
+        from pretty_listener.models import AudioBatch
+
+        return AudioBatch(
+            source="self",
+            device_name="test-device",
+            started_at=1.0,
+            ended_at=1.03,
+            sample_rate=16_000,
+            pcm_bytes=b"\x01\x00" * 480,
+        )
+
+    def _assert_stop_drains_and_closes_callback(
+        self,
+        worker,  # type: ignore[no-untyped-def]
+        delivered: list[object],
+    ) -> None:
+        batch = self._batch()
+        callback_finished = threading.Event()
+
+        def emit_tail_after_stop() -> None:
+            self.assertTrue(worker._stop_event.wait(1.0))
+            time.sleep(0.01)
+            worker._emit_batch(batch)
+
+        original_callback = worker._batch_callback._callback
+
+        def tracked_callback(value) -> None:  # type: ignore[no-untyped-def]
+            original_callback(value)
+            callback_finished.set()
+
+        worker._batch_callback._callback = tracked_callback
+        thread = threading.Thread(target=emit_tail_after_stop, daemon=True)
+        worker._thread = thread
+        thread.start()
+
+        worker.stop()
+
+        self.assertTrue(callback_finished.is_set())
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([batch], delivered)
+        self.assertFalse(worker._emit_batch(batch))
+        self.assertEqual([batch], delivered)
+
+    def test_linux_stop_drains_tail_before_return_and_rejects_late_callback(self) -> None:
+        delivered: list[object] = []
+        worker = CaptureWorker(
+            CaptureDevice("linux-mic", "self"),
+            sample_rate=16_000,
+            channels=1,
+            frame_ms=30,
+            on_batch=delivered.append,
+            on_activity=None,
+            on_status=None,
+        )
+        self._assert_stop_drains_and_closes_callback(worker, delivered)
+
+    def test_wasapi_stop_drains_tail_before_return_and_rejects_late_callback(self) -> None:
+        delivered: list[object] = []
+        worker = WindowsWasapiCaptureWorker(
+            CaptureDevice("wasapi:self:1:mic", "self", index=1, backend="wasapi"),
+            sample_rate=16_000,
+            channels=1,
+            frame_ms=30,
+            on_batch=delivered.append,
+            on_activity=None,
+            on_status=None,
+        )
+        self._assert_stop_drains_and_closes_callback(worker, delivered)
+
+    def test_macos_microphone_stop_drains_tail_before_return(self) -> None:
+        delivered: list[object] = []
+        worker = MacMicrophoneCaptureWorker(
+            CaptureDevice(
+                "macos:self:mic:test",
+                "self",
+                index=1,
+                backend_id="mic",
+                backend="coreaudio",
+            ),
+            provider=mock.Mock(),
+            on_batch=delivered.append,
+            on_activity=None,
+            on_status=None,
+        )
+        self._assert_stop_drains_and_closes_callback(worker, delivered)
+
+    def test_macos_system_stop_drains_tail_before_return(self) -> None:
+        delivered: list[object] = []
+        worker = MacSystemAudioCaptureWorker(
+            CaptureDevice(
+                MAC_SYSTEM_AUDIO_KEY,
+                "remote",
+                backend_id="system",
+                is_loopback=True,
+                backend="screencapturekit",
+            ),
+            on_batch=delivered.append,
+            on_activity=None,
+            on_status=None,
+        )
+        self._assert_stop_drains_and_closes_callback(worker, delivered)
+
+    def test_linux_worker_terminates_process_created_after_stop_request(self) -> None:
+        entered_popen = threading.Event()
+        release_popen = threading.Event()
+
+        class FakeStdout:
+            def read(self, size: int) -> bytes:
+                return b""
+
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.stdout = FakeStdout()
+                self.returncode = None
+                self.terminated = False
+                self.killed = False
+
+            def poll(self):  # type: ignore[no-untyped-def]
+                return self.returncode
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = -15
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            def wait(self, timeout=None):  # type: ignore[no-untyped-def]
+                return self.returncode
+
+        process = FakeProcess()
+
+        def delayed_popen(*args, **kwargs):  # type: ignore[no-untyped-def]
+            entered_popen.set()
+            self.assertTrue(release_popen.wait(1.0))
+            return process
+
+        class FakeSegmenter:
+            detector_warning = None
+            frame_bytes = 960
+            config = types.SimpleNamespace(frame_seconds=0.03)
+            last_activity = None
+
+            def __init__(self, *args, **kwargs) -> None:
+                return
+
+            def flush(self):  # type: ignore[no-untyped-def]
+                return None
+
+        worker = CaptureWorker(
+            CaptureDevice("linux-mic", "self"),
+            sample_rate=16_000,
+            channels=1,
+            frame_ms=30,
+            on_batch=lambda batch: None,
+            on_activity=None,
+            on_status=None,
+        )
+        with (
+            mock.patch("pretty_listener.audio.subprocess.Popen", side_effect=delayed_popen),
+            mock.patch("pretty_listener.audio.AudioSegmenter", FakeSegmenter),
+        ):
+            worker.start()
+            self.assertTrue(entered_popen.wait(1.0))
+            worker.request_stop()
+            release_popen.set()
+            worker.stop()
+
+        self.assertTrue(process.terminated or process.killed)
+        self.assertFalse(worker.is_alive())
+
+    def test_linux_watcher_does_not_publish_late_subscribe_process(self) -> None:
+        entered_popen = threading.Event()
+        release_popen = threading.Event()
+
+        class FakeProcess:
+            def __init__(self) -> None:
+                self.stdout = object()
+                self.returncode = None
+                self.terminated = False
+                self.killed = False
+
+            def poll(self):  # type: ignore[no-untyped-def]
+                return self.returncode
+
+            def terminate(self) -> None:
+                self.terminated = True
+                self.returncode = -15
+
+            def kill(self) -> None:
+                self.killed = True
+                self.returncode = -9
+
+            def wait(self, timeout=None):  # type: ignore[no-untyped-def]
+                return self.returncode
+
+        process = FakeProcess()
+
+        def delayed_popen(*args, **kwargs):  # type: ignore[no-untyped-def]
+            entered_popen.set()
+            self.assertTrue(release_popen.wait(1.0))
+            return process
+
+        backend = LinuxPulseAudioBackend(reconcile_seconds=60)
+        backend._reconcile_once = mock.Mock()  # type: ignore[method-assign]
+        with mock.patch(
+            "pretty_listener.audio.subprocess.Popen",
+            side_effect=delayed_popen,
+        ):
+            watcher = threading.Thread(target=backend._watch_devices, daemon=True)
+            watcher.start()
+            self.assertTrue(entered_popen.wait(1.0))
+            backend._stop_event.set()
+            release_popen.set()
+            watcher.join(timeout=1.0)
+
+        self.assertFalse(watcher.is_alive())
+        self.assertIsNone(backend._subscribe_process)
+        self.assertTrue(process.terminated or process.killed)
+
+
+class BackendStopOrderingTest(unittest.TestCase):
+    def test_all_routes_receive_stop_request_before_any_join(self) -> None:
+        for backend in (
+            LinuxPulseAudioBackend(),
+            WindowsWasapiBackend(),
+            MacOSAudioBackend(microphone_provider=mock.Mock()),
+        ):
+            events: list[str] = []
+
+            class OrderedWorker:
+                def __init__(self, name: str) -> None:
+                    self.device = CaptureDevice(name, "self")
+
+                def request_stop(self) -> None:
+                    events.append(f"request:{self.device.name}")
+
+                def stop(self) -> None:
+                    self.assert_all_requested()
+                    events.append(f"join:{self.device.name}")
+
+                @staticmethod
+                def assert_all_requested() -> None:
+                    if len([event for event in events if event.startswith("request:")]) != 2:
+                        raise AssertionError("a worker joined before both stop requests")
+
+            backend._workers = {  # type: ignore[attr-defined]
+                "first": OrderedWorker("first"),
+                "second": OrderedWorker("second"),
+            }
+            backend.stop()
+
+            self.assertEqual(
+                ["request:first", "request:second", "join:first", "join:second"],
+                events,
+            )
+
+    def test_reconcile_requests_all_removed_routes_before_any_join(self) -> None:
+        for backend in (
+            LinuxPulseAudioBackend(),
+            WindowsWasapiBackend(),
+            MacOSAudioBackend(microphone_provider=mock.Mock()),
+        ):
+            events: list[str] = []
+
+            class OrderedWorker:
+                def __init__(self, name: str) -> None:
+                    self.device = CaptureDevice(name, "self")
+
+                def request_stop(self) -> None:
+                    events.append(f"request:{self.device.name}")
+
+                def stop(self) -> None:
+                    if len(
+                        [event for event in events if event.startswith("request:")]
+                    ) != 2:
+                        raise AssertionError(
+                            "reconcile joined a route before both stop requests"
+                        )
+                    events.append(f"join:{self.device.name}")
+
+            backend._workers = {  # type: ignore[attr-defined]
+                "first": OrderedWorker("first"),
+                "second": OrderedWorker("second"),
+            }
+            backend._desired_devices = lambda: {}  # type: ignore[method-assign]
+
+            backend._reconcile_once()  # type: ignore[attr-defined]
+
+            self.assertEqual(
+                ["request:first", "request:second", "join:first", "join:second"],
+                events,
+            )
+
+
+class MacSystemAudioDrainTest(unittest.TestCase):
+    def test_bridge_native_wait_is_interruptible_by_stop(self) -> None:
+        bridge = ScreenCaptureKitBridge()
+        native_completion = threading.Event()
+        result: list[bool] = []
+        waiter = threading.Thread(
+            target=lambda: result.append(
+                bridge._wait_for_native_completion(
+                    native_completion,
+                    timeout=5.0,
+                )
+            ),
+            daemon=True,
+        )
+
+        waiter.start()
+        bridge.request_stop()
+        waiter.join(timeout=0.5)
+
+        self.assertFalse(waiter.is_alive())
+        self.assertEqual([False], result)
+
+    def test_failed_bridge_start_still_releases_native_resources(self) -> None:
+        bridge = mock.Mock()
+        bridge.start.side_effect = RuntimeError("start failed")
+        worker = MacSystemAudioCaptureWorker(
+            CaptureDevice(MAC_SYSTEM_AUDIO_KEY, "remote"),
+            on_batch=lambda batch: None,
+            on_activity=None,
+            on_status=None,
+            bridge_factory=lambda: bridge,
+        )
+
+        worker._capture_loop()
+
+        bridge.stop.assert_called_once_with()
+
+    def test_stopped_worker_drains_queued_pcm_and_normalizer_tail(self) -> None:
+        import numpy as np
+
+        processed_frames: list[bytes] = []
+
+        class FakeBridge:
+            def start(self, callback, error_callback=None) -> None:  # type: ignore[no-untyped-def]
+                return
+
+            def stop(self) -> None:
+                return
+
+        class FakeSegmenter:
+            last_activity = None
+            config = types.SimpleNamespace(frame_seconds=0.03)
+
+            def __init__(self, *args, **kwargs) -> None:
+                return
+
+            def process_frame(self, frame: bytes, started_at: float):  # type: ignore[no-untyped-def]
+                processed_frames.append(frame)
+                return None
+
+            def flush(self):  # type: ignore[no-untyped-def]
+                return None
+
+        worker = MacSystemAudioCaptureWorker(
+            CaptureDevice(MAC_SYSTEM_AUDIO_KEY, "remote"),
+            on_batch=lambda batch: None,
+            on_activity=None,
+            on_status=None,
+            bridge_factory=FakeBridge,
+        )
+        worker._queue.put_nowait(
+            (
+                np.ones((1_440, 2), dtype=np.float32).tobytes(),
+                48_000,
+                2,
+                "float32",
+            )
+        )
+        worker.request_stop()
+
+        with mock.patch("pretty_listener.audio_macos.AudioSegmenter", FakeSegmenter):
+            worker._capture_loop()
+
+        self.assertTrue(worker._queue.empty())
+        self.assertEqual(1, len(processed_frames))
+        self.assertEqual(960, len(processed_frames[0]))
 
 
 if __name__ == "__main__":

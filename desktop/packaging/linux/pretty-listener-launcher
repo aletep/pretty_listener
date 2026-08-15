@@ -4,4 +4,8 @@ APP_ROOT="${PRETTY_LISTENER_APP_ROOT:-/opt/pretty-listener}"
 if [ -n "${APPDIR:-}" ]; then
     APP_ROOT="$APPDIR/usr/lib/pretty-listener"
 fi
+CUDA_ROOT="${CUDA_PATH:-${CUDA_HOME:-/usr/local/cuda}}"
+if [ -d "$CUDA_ROOT/lib64" ]; then
+    export LD_LIBRARY_PATH="$CUDA_ROOT/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+fi
 exec "$APP_ROOT/pretty-listener" "$@"

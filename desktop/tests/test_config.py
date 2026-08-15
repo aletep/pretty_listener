@@ -8,6 +8,32 @@ from pretty_listener import config
 
 
 class PlatformConfigTest(unittest.TestCase):
+    def test_transcription_model_catalog_has_parakeet_as_default(self) -> None:
+        self.assertEqual(
+            ("tiny", "base", "small", "medium", "turbo", "parakeet", "large"),
+            config.MODEL_CHOICES,
+        )
+        self.assertEqual("parakeet", config.DEFAULT_MODEL_SIZE)
+        self.assertEqual("turbo", config.DEFAULT_LIVE_MODEL_SIZE)
+        self.assertEqual(
+            ("tiny", "base", "small", "medium", "turbo", "large"),
+            config.LIVE_MODEL_CHOICES,
+        )
+        self.assertNotIn("parakeet", config.LIVE_MODEL_CHOICES)
+
+        parakeet = config.transcription_model_spec("parakeet")
+        self.assertEqual("Parakeet TDT v3 Q8", parakeet.label)
+        self.assertEqual(config.TRANSCRIPTION_BACKEND_NEMO_SPEECH, parakeet.backend)
+        self.assertFalse(parakeet.supports_cuda)
+        self.assertEqual(1_400, config.transcription_model_memory_mb("parakeet"))
+        self.assertEqual(700, config.transcription_model_download_mb("parakeet"))
+
+    def test_unknown_transcription_model_spec_falls_back_to_default(self) -> None:
+        self.assertEqual(
+            config.transcription_model_spec(),
+            config.transcription_model_spec("not-a-model"),
+        )
+
     def test_windows_data_dir_uses_local_app_data(self) -> None:
         with (
             mock.patch.object(config.sys, "platform", "win32"),

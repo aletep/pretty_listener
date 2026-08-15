@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "package": "llama-cpp-python",
+  "package_version": "0.3.25",
+  "cuda_toolkit_version": "12.4",
+  "upstream_release_tag": "v0.3.25-cu124",
+  "notice": "The CUDA wheels are optional release inputs. They contain CUDA-enabled llama.cpp code but not the NVIDIA CUDA runtime libraries or display driver.",
+  "targets": {
+    "linux-x64": {
+      "release_ready": true,
+      "filename": "llama_cpp_python-0.3.25-py3-none-linux_x86_64.whl",
+      "url": "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.25-cu124/llama_cpp_python-0.3.25-py3-none-linux_x86_64.whl",
+      "sha256": "d4651fe74e66275aa1f6f16027bc9113c91cc828c421c156151c3d392a27020d",
+      "size": 1564590793,
+      "license": "MIT",
+      "host_runtime": "NVIDIA driver plus CUDA 12.x runtime exposing libcudart.so.12, libcublas.so.12, and libcublasLt.so.12"
+    },
+    "windows-x64": {
+      "release_ready": true,
+      "filename": "llama_cpp_python-0.3.25-py3-none-win_amd64.whl",
+      "url": "https://github.com/abetlen/llama-cpp-python/releases/download/v0.3.25-cu124/llama_cpp_python-0.3.25-py3-none-win_amd64.whl",
+      "sha256": "2db95a16a5f68c63698f33281bf7e066b2d303a1e201c42020c23fbffd9e43dd",
+      "size": 525136626,
+      "license": "MIT",
+      "host_runtime": "NVIDIA driver plus CUDA 12.x runtime exposing cudart64_12.dll, cublas64_12.dll, and cublasLt64_12.dll"
+    }
+  }
+}

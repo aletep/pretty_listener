@@ -8,6 +8,7 @@ import multiprocessing
 import os
 import queue
 import re
+import shutil
 import threading
 import time
 import traceback
@@ -55,6 +56,7 @@ class ModelDownloadRequest:
     token: str | None = None
     endpoint: str = "https://huggingface.co"
     expected_sha256: str | None = None
+    expected_size_bytes: int | None = None
     probe_filename: str | None = None
     repo_candidates: tuple[str, ...] = ()
     filename_regexes: tuple[str, ...] = ()
@@ -64,6 +66,12 @@ class ModelDownloadRequest:
         route = self.route_policy if self.route_policy in {"auto", "proxy", "direct"} else "auto"
         profile = self.profile if self.profile in PROFILE_CONCURRENCY else "maximum"
         route_hint = self.route_hint if self.route_hint in {"proxy", "direct"} else None
+        try:
+            expected_size = int(self.expected_size_bytes or 0) or None
+        except (TypeError, ValueError):
+            expected_size = None
+        if expected_size is not None and expected_size < 0:
+            expected_size = None
         return replace(
             self,
             job_id=self.job_id or uuid.uuid4().hex,
@@ -72,6 +80,7 @@ class ModelDownloadRequest:
             profile=profile,
             route_hint=route_hint,
             endpoint=(self.endpoint or "https://huggingface.co").rstrip("/"),
+            expected_size_bytes=expected_size,
             repo_candidates=self.repo_candidates or (self.repo_id,),
         )
 
@@ -263,6 +272,7 @@ def download_model_request(
             "cache",
             False,
         )
+    _prepare_invalid_final_for_download(request_value)
 
     probe_filename = request_value.probe_filename
     if probe_filename is None and request_value.filenames:
@@ -292,7 +302,9 @@ def download_model_request(
     )
     _check_cancel(cancel_event)
     request_value = _resolve_dynamic_request(request_value, route)
-    if not force_http:
+    _prepare_invalid_final_for_download(request_value)
+    resumable_partial = _resumable_partial_path(request_value)
+    if not force_http and (resumable_partial is None or not resumable_partial.is_file()):
         try:
             return _download_with_huggingface_xet(
                 request_value,
@@ -379,6 +391,26 @@ def _download_with_huggingface_xet(
     )
     if not result_path.exists():
         raise RuntimeError(f"Hugging Face завершил загрузку, но путь не найден: {result_path}")
+    verified_sha: str | None = None
+    if (
+        request_value.expected_size_bytes is not None
+        or request_value.expected_sha256 is not None
+    ):
+        if not result_path.is_file():
+            raise RuntimeError(
+                "Xet завершил загрузку, но вместо файла модели получен каталог."
+            )
+        valid, verified_sha, reason = _verify_file_integrity(
+            result_path,
+            request_value.expected_size_bytes,
+            request_value.expected_sha256,
+        )
+        if not valid:
+            _recover_invalid_final_file(result_path, request_value.expected_size_bytes)
+            raise RuntimeError(
+                "Xet завершил загрузку, но файл не прошёл проверку: "
+                f"{reason or result_path.name}"
+            )
     _emit_progress(
         progress,
         request_value,
@@ -395,7 +427,7 @@ def _download_with_huggingface_xet(
         route,
         "xet",
         False,
-        request_value.expected_sha256,
+        verified_sha,
     )
 
 
@@ -416,7 +448,9 @@ def _download_request_over_http(
         _check_cancel(cancel_event)
         destination = Path(request_value.destination) / filename
         if destination.is_file() and destination.stat().st_size > 0:
-            continue
+            if len(filenames) != 1 or _request_file_is_valid(destination, request_value):
+                continue
+            _recover_invalid_final_file(destination, request_value.expected_size_bytes)
         file_url = huggingface_resolve_url(request_value, filename)
         route_box = [route]
 
@@ -448,6 +482,9 @@ def _download_request_over_http(
             profile=request_value.profile,
             expected_sha256=(
                 request_value.expected_sha256 if len(filenames) == 1 else None
+            ),
+            expected_size_bytes=(
+                request_value.expected_size_bytes if len(filenames) == 1 else None
             ),
             progress=lambda downloaded, total, speed, eta, retries, resumed_bytes: _emit_progress(
                 progress,
@@ -504,6 +541,7 @@ def resumable_http_download(
     route: str = "direct",
     profile: str = "maximum",
     expected_sha256: str | None = None,
+    expected_size_bytes: int | None = None,
     progress: Callable[[int, int, float | None, float | None, int, int], None] | None = None,
     cancel_event: Any | None = None,
     chunk_size: int = DEFAULT_CHUNK_SIZE,
@@ -517,6 +555,11 @@ def resumable_http_download(
     partial = destination.with_name(destination.name + ".part")
     metadata_path = destination.with_name(destination.name + ".part.json")
     info = _remote_file_info(url, token, route)
+    if expected_size_bytes is not None and info.total_size != expected_size_bytes:
+        raise RuntimeError(
+            "Размер файла модели на сервере не совпадает с зафиксированным: "
+            f"{info.total_size} != {expected_size_bytes}."
+        )
     expected_hash = expected_sha256 or info.sha256
     state = _load_partial_state(metadata_path)
     if state and not _partial_state_matches(state, info, chunk_size):
@@ -915,12 +958,124 @@ def _cached_request_path(request_value: ModelDownloadRequest) -> Path | None:
     destination = Path(request_value.destination)
     if len(request_value.filenames) == 1 and not request_value.allow_patterns:
         path = destination / request_value.filenames[0]
-        return path if path.is_file() and path.stat().st_size > 0 else None
+        return path if _request_file_is_valid(path, request_value) else None
     if request_value.required_files:
         found = {item.name for item in destination.rglob("*") if item.is_file()}
         if set(request_value.required_files).issubset(found):
             return destination
     return None
+
+
+def _request_file_is_valid(path: Path, request_value: ModelDownloadRequest) -> bool:
+    if not path.is_file():
+        return False
+    if request_value.expected_size_bytes is None and request_value.expected_sha256 is None:
+        try:
+            return path.stat().st_size > 0
+        except OSError:
+            return False
+    return model_file_matches_integrity(
+        path,
+        request_value.expected_size_bytes,
+        request_value.expected_sha256,
+    )
+
+
+def model_file_matches_integrity(
+    path: Path,
+    expected_size_bytes: int | None = None,
+    expected_sha256: str | None = None,
+) -> bool:
+    valid, _, _ = _verify_file_integrity(path, expected_size_bytes, expected_sha256)
+    return valid
+
+
+def _verify_file_integrity(
+    path: Path,
+    expected_size_bytes: int | None,
+    expected_sha256: str | None,
+) -> tuple[bool, str | None, str | None]:
+    try:
+        actual_size = path.stat().st_size
+    except OSError as exc:
+        return False, None, f"не удалось прочитать файл: {exc}"
+    if actual_size <= 0:
+        return False, None, "файл пуст"
+    if expected_size_bytes is not None and actual_size != expected_size_bytes:
+        return (
+            False,
+            None,
+            f"размер {actual_size} байт вместо {expected_size_bytes}",
+        )
+    actual_sha: str | None = None
+    if expected_sha256:
+        try:
+            actual_sha = _sha256_file(path)
+        except OSError as exc:
+            return False, None, f"не удалось проверить SHA-256: {exc}"
+        if actual_sha.lower() != expected_sha256.lower():
+            return False, actual_sha, "SHA-256 не совпадает"
+    return True, actual_sha, None
+
+
+def _prepare_invalid_final_for_download(request_value: ModelDownloadRequest) -> None:
+    if (
+        len(request_value.filenames) != 1
+        or request_value.allow_patterns
+        or (
+            request_value.expected_size_bytes is None
+            and request_value.expected_sha256 is None
+        )
+    ):
+        return
+    path = Path(request_value.destination) / request_value.filenames[0]
+    if path.is_file() and not _request_file_is_valid(path, request_value):
+        _recover_invalid_final_file(path, request_value.expected_size_bytes)
+
+
+def _resumable_partial_path(request_value: ModelDownloadRequest) -> Path | None:
+    if len(request_value.filenames) != 1 or request_value.allow_patterns:
+        return None
+    path = Path(request_value.destination) / request_value.filenames[0]
+    return path.with_name(path.name + ".part")
+
+
+def _recover_invalid_final_file(path: Path, expected_size_bytes: int | None) -> None:
+    """Recover a bad managed final, retaining a contiguous prefix for HTTP resume."""
+    try:
+        actual_size = path.stat().st_size
+    except OSError:
+        return
+    partial = path.with_name(path.name + ".part")
+    metadata_path = path.with_name(path.name + ".part.json")
+    can_resume = (
+        expected_size_bytes is not None
+        and 0 < actual_size < expected_size_bytes
+        and not partial.exists()
+    )
+    if can_resume:
+        metadata_path.unlink(missing_ok=True)
+        if path.is_symlink():
+            shutil.copyfile(path, partial)
+            path.unlink(missing_ok=True)
+        else:
+            path.replace(partial)
+        get_logger().warning(
+            "preserved truncated managed model for HTTP resume file=%s bytes=%s expected=%s",
+            path.name,
+            actual_size,
+            expected_size_bytes,
+        )
+        return
+    quarantine = path.with_name(f"{path.name}.corrupt-{uuid.uuid4().hex[:8]}")
+    path.replace(quarantine)
+    get_logger().warning(
+        "quarantined invalid managed model file=%s quarantine=%s bytes=%s expected=%s",
+        path.name,
+        quarantine.name,
+        actual_size,
+        expected_size_bytes,
+    )
 
 
 def _route_probe_detail(route: str, probes: tuple[RouteProbeResult, ...]) -> str:

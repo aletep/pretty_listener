@@ -51,6 +51,24 @@ class SpeakerTurn:
     audio_path: str | None = None
     audio_start_seconds: float | None = None
     audio_end_seconds: float | None = None
+    diarization_backend: str | None = None
+    diarization_model_revision: str | None = None
+
+    @property
+    def duration_ms(self) -> int:
+        return max(0, round((self.ended_at - self.started_at) * 1000))
+
+
+@dataclass(frozen=True)
+class SpeakerActivity:
+    """One local-speaker activity interval produced by a diarization model."""
+
+    started_at: float
+    ended_at: float
+    local_cluster_id: int
+    is_exclusive: bool
+    backend: str
+    model_revision: str
 
     @property
     def duration_ms(self) -> int:
@@ -72,6 +90,7 @@ class TranscriptionResult:
     local_cluster_id: int | None = None
     assigned_speaker_id: int | None = None
     voiceprint_quality: dict[str, Any] | None = None
+    allow_context_speaker_assignment: bool = True
 
     @property
     def duration_ms(self) -> int:
@@ -93,6 +112,8 @@ class Utterance:
     device_name: str | None = None
     speaker_id: int | None = None
     speaker_display_name: str | None = None
+    revision: int = 1
+    updated_at: float | None = None
 
 
 @dataclass(frozen=True)
@@ -116,6 +137,8 @@ class DialogSummaryResult:
     source_utterance_count: int
     created_at: float
     completed_at: float
+    revision: int = 1
+    updated_at: float | None = None
 
 
 @dataclass(frozen=True)

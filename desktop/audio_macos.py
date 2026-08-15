@@ -9,14 +9,19 @@ import numpy as np
 
 from .audio import (
     ActivityCallback,
+    AudioDeviceSelectionError,
     BatchCallback,
     CaptureDevice,
+    CaptureDeviceSelection,
     PcmFrameNormalizer,
     StatusCallback,
+    _BatchCallbackGate,
     diff_worker_sets,
+    select_capture_devices,
     worker_is_alive,
 )
 from .config import CHANNELS, DEVICE_RECONCILE_SECONDS, FRAME_MS, SAMPLE_RATE
+from .models import AudioBatch
 from .segmentation import AudioSegmenter, SegmenterConfig
 
 MAC_SYSTEM_AUDIO_KEY = "macos:remote:system"
@@ -72,11 +77,22 @@ class SoundCardMicrophoneProvider:
             blocksize=block_size,
         )
 
+    def default_microphone_id(self) -> str | None:
+        try:
+            import soundcard as soundcard
+
+            microphone = soundcard.default_microphone()
+        except Exception:
+            return None
+        identifier = getattr(microphone, "id", None)
+        return str(identifier) if identifier is not None else None
+
 
 def build_macos_capture_devices(
     microphone_infos: list[dict[str, object]],
     *,
     include_system_audio: bool = True,
+    default_microphone_id: str | None = None,
 ) -> dict[str, CaptureDevice]:
     devices: dict[str, CaptureDevice] = {}
     for index, info in enumerate(microphone_infos):
@@ -91,6 +107,7 @@ def build_macos_capture_devices(
             sample_rate=MAC_NATIVE_SAMPLE_RATE,
             channels=1,
             backend="coreaudio",
+            is_default=identifier == default_microphone_id,
         )
     if include_system_audio:
         devices[MAC_SYSTEM_AUDIO_KEY] = CaptureDevice(
@@ -101,6 +118,7 @@ def build_macos_capture_devices(
             channels=MAC_NATIVE_CHANNELS,
             is_loopback=True,
             backend="screencapturekit",
+            is_default=True,
         )
     return devices
 
@@ -116,7 +134,7 @@ class MacMicrophoneCaptureWorker:
     ) -> None:
         self.device = device
         self.provider = provider
-        self._on_batch = on_batch
+        self._batch_callback = _BatchCallbackGate(on_batch)
         self._on_activity = on_activity
         self._on_status = on_status
         self._stop_event = threading.Event()
@@ -136,7 +154,7 @@ class MacMicrophoneCaptureWorker:
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
         self._stop_event.set()
         recorder = self._recorder
         if recorder is not None:
@@ -146,8 +164,22 @@ class MacMicrophoneCaptureWorker:
                     close(None, None, None)
                 except Exception:
                     pass
-        if self._thread is not None:
-            self._thread.join(timeout=2)
+
+    def stop(self) -> None:
+        self.request_stop()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=2)
+        if thread is not None and thread.is_alive():
+            # Some CoreAudio recorders only unblock after their context exit
+            # has propagated through the native callback queue.
+            thread.join(timeout=2)
+        self._batch_callback.close()
+        if thread is not None and thread.is_alive():
+            self._emit_status(
+                f"{self.device.name}: CoreAudio capture thread did not stop; "
+                "late audio callbacks were disabled"
+            )
         self._thread = None
         self._recorder = None
 
@@ -189,15 +221,28 @@ class MacMicrophoneCaptureWorker:
                     if segmenter.last_activity is not None and self._on_activity:
                         self._on_activity(segmenter.last_activity)
                     if batch is not None:
-                        self._on_batch(batch)
+                        self._emit_batch(batch)
                     frame_started_at += segmenter.config.frame_seconds
         except Exception as exc:
             if not self._stop_event.is_set():
                 self._emit_status(f"{self.device.name}: CoreAudio read error: {exc}")
         finally:
+            for frame in normalizer.flush(pad=True):
+                try:
+                    batch = segmenter.process_frame(frame, frame_started_at)
+                except Exception as exc:
+                    self._emit_status(
+                        f"{self.device.name}: microphone tail error: {exc}"
+                    )
+                    break
+                if segmenter.last_activity is not None and self._on_activity:
+                    self._on_activity(segmenter.last_activity)
+                if batch is not None:
+                    self._emit_batch(batch)
+                frame_started_at += segmenter.config.frame_seconds
             batch = segmenter.flush()
             if batch is not None:
-                self._on_batch(batch)
+                self._emit_batch(batch)
             try:
                 context.__exit__(None, None, None)
             except Exception:
@@ -207,6 +252,9 @@ class MacMicrophoneCaptureWorker:
     def _emit_status(self, message: str) -> None:
         if self._on_status:
             self._on_status(message)
+
+    def _emit_batch(self, batch: AudioBatch) -> bool:
+        return self._batch_callback.emit(batch)
 
 
 class ScreenCaptureKitBridge:
@@ -222,6 +270,8 @@ class ScreenCaptureKitBridge:
         callback: Callable[[bytes, int, int, str], None],
         error_callback: Callable[[str], None] | None = None,
     ) -> None:
+        if self._stop_event.is_set():
+            return
         try:
             import CoreAudio
             import CoreMedia
@@ -300,10 +350,14 @@ class ScreenCaptureKitBridge:
         ScreenCaptureKit.SCShareableContent.getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler_(
             True, True, content_ready
         )
-        if not content_event.wait(20):
+        if not self._wait_for_native_completion(content_event, timeout=20):
+            if self._stop_event.is_set():
+                return
             raise RuntimeError("Timed out while requesting ScreenCaptureKit permission")
         if content_result.get("error") is not None:
             raise RuntimeError(str(content_result["error"]))
+        if self._stop_event.is_set():
+            return
         content = content_result.get("content")
         displays = list(getattr(content, "displays", lambda: [])())
         if not displays:
@@ -339,6 +393,10 @@ class ScreenCaptureKitBridge:
             added, add_error = bool(add_result), None
         if not added:
             raise RuntimeError(str(add_error or "could not add ScreenCaptureKit audio output"))
+        if self._stop_event.is_set():
+            self._stream = None
+            self._delegate = None
+            return
 
         started = threading.Event()
         start_error: list[Any] = []
@@ -349,13 +407,22 @@ class ScreenCaptureKitBridge:
             started.set()
 
         self._stream.startCaptureWithCompletionHandler_(capture_started)
-        if not started.wait(20):
+        if not self._wait_for_native_completion(started, timeout=20):
+            if self._stop_event.is_set():
+                return
             raise RuntimeError("Timed out while starting ScreenCaptureKit")
         if start_error:
             raise RuntimeError(str(start_error[0]))
 
-    def stop(self) -> None:
+    def request_stop(self) -> None:
+        # Delegate callbacks consult this event before copying/enqueuing PCM.
+        # Native shutdown remains in stop(), allowing the consumer to drain all
+        # buffers that were already copied without blocking other workers'
+        # request_stop phase.
         self._stop_event.set()
+
+    def stop(self) -> None:
+        self.request_stop()
         stream = self._stream
         if stream is not None:
             stopped = threading.Event()
@@ -366,6 +433,21 @@ class ScreenCaptureKitBridge:
                 pass
         self._stream = None
         self._delegate = None
+
+    def _wait_for_native_completion(
+        self,
+        event: threading.Event,
+        *,
+        timeout: float,
+    ) -> bool:
+        deadline = time.monotonic() + timeout
+        while not event.is_set():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if self._stop_event.wait(min(0.05, remaining)):
+                return event.is_set()
+        return True
 
     @staticmethod
     def _extract_audio_buffer(
@@ -412,11 +494,12 @@ class MacSystemAudioCaptureWorker:
         bridge_factory: Callable[[], ScreenCaptureKitBridge] = ScreenCaptureKitBridge,
     ) -> None:
         self.device = device
-        self._on_batch = on_batch
+        self._batch_callback = _BatchCallbackGate(on_batch)
         self._on_activity = on_activity
         self._on_status = on_status
         self._bridge_factory = bridge_factory
         self._queue: queue.Queue[tuple[bytes, int, int, str]] = queue.Queue(maxsize=64)
+        self._enqueue_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._bridge: ScreenCaptureKitBridge | None = None
@@ -434,30 +517,60 @@ class MacSystemAudioCaptureWorker:
     def is_alive(self) -> bool:
         return self._thread is not None and self._thread.is_alive()
 
+    def request_stop(self) -> None:
+        bridge = self._bridge
+        if bridge is not None:
+            try:
+                request_stop = getattr(bridge, "request_stop", None)
+                if callable(request_stop):
+                    request_stop()
+            except Exception as exc:
+                self._emit_status(
+                    f"{self.device.name}: could not request system-audio stop: {exc}"
+                )
+        # Serialize the stop boundary with enqueue's check-and-put.  Anything
+        # accepted before this lock is released is already visible to the
+        # draining consumer; anything arriving afterwards is rejected.
+        with self._enqueue_lock:
+            self._stop_event.set()
+
     def stop(self) -> None:
-        self._stop_event.set()
-        if self._bridge is not None:
-            self._bridge.stop()
-        if self._thread is not None:
-            self._thread.join(timeout=3)
+        self.request_stop()
+        thread = self._thread
+        if thread is not None:
+            thread.join(timeout=3)
+        if thread is not None and thread.is_alive():
+            # ScreenCaptureKit stop is asynchronous; allow the capture loop's
+            # finally block to flush after the native stream has stopped.
+            thread.join(timeout=3)
+        self._batch_callback.close()
+        if thread is not None and thread.is_alive():
+            self._emit_status(
+                f"{self.device.name}: system-audio capture thread did not stop; "
+                "late audio callbacks were disabled"
+            )
         self._thread = None
         self._bridge = None
 
     def _capture_loop(self) -> None:
         self._bridge = self._bridge_factory()
+        bridge = self._bridge
 
         def enqueue(payload: bytes, rate: int, channels: int, fmt: str) -> None:
-            try:
-                self._queue.put_nowait((payload, rate, channels, fmt))
-            except queue.Full:
+            with self._enqueue_lock:
+                if self._stop_event.is_set():
+                    return
                 try:
-                    self._queue.get_nowait()
                     self._queue.put_nowait((payload, rate, channels, fmt))
-                except queue.Empty:
-                    pass
+                except queue.Full:
+                    try:
+                        self._queue.get_nowait()
+                        self._queue.put_nowait((payload, rate, channels, fmt))
+                    except queue.Empty:
+                        pass
 
         try:
-            self._bridge.start(
+            bridge.start(
                 enqueue,
                 lambda message: self._emit_status(
                     f"System audio buffer error: {message}"
@@ -468,6 +581,10 @@ class MacSystemAudioCaptureWorker:
                 "System audio capture is unavailable: "
                 f"{exc}. Check Privacy & Security > Screen & System Audio Recording."
             )
+            try:
+                bridge.stop()
+            except Exception:
+                pass
             return
 
         segmenter = AudioSegmenter(
@@ -478,36 +595,62 @@ class MacSystemAudioCaptureWorker:
         normalizer: PcmFrameNormalizer | None = None
         normalizer_key: tuple[int, int, str] | None = None
         frame_started_at = time.time()
+
+        def process_frames(frames: list[bytes]) -> None:
+            nonlocal frame_started_at
+            for frame in frames:
+                batch = segmenter.process_frame(frame, frame_started_at)
+                if segmenter.last_activity is not None and self._on_activity:
+                    self._on_activity(segmenter.last_activity)
+                if batch is not None:
+                    self._emit_batch(batch)
+                frame_started_at += segmenter.config.frame_seconds
+
         try:
-            while not self._stop_event.is_set():
+            while True:
                 try:
-                    payload, rate, channels, sample_format = self._queue.get(timeout=0.25)
+                    payload, rate, channels, sample_format = self._queue.get(
+                        timeout=0.05 if self._stop_event.is_set() else 0.25
+                    )
                 except queue.Empty:
+                    if self._stop_event.is_set():
+                        break
                     continue
                 key = (rate, channels, sample_format)
                 if normalizer is None or key != normalizer_key:
+                    if normalizer is not None:
+                        process_frames(normalizer.flush(pad=True))
                     normalizer = PcmFrameNormalizer(
                         rate,
                         channels,
                         input_format=sample_format,
                     )
                     normalizer_key = key
-                for frame in normalizer.feed(payload):
-                    batch = segmenter.process_frame(frame, frame_started_at)
-                    if segmenter.last_activity is not None and self._on_activity:
-                        self._on_activity(segmenter.last_activity)
-                    if batch is not None:
-                        self._on_batch(batch)
-                    frame_started_at += segmenter.config.frame_seconds
+                process_frames(normalizer.feed(payload))
         finally:
-            self._bridge.stop()
+            try:
+                bridge.stop()
+            except Exception as exc:
+                self._emit_status(
+                    f"{self.device.name}: could not finalize system-audio stream: {exc}"
+                )
+            if normalizer is not None:
+                try:
+                    process_frames(normalizer.flush(pad=True))
+                except Exception as exc:
+                    self._emit_status(
+                        f"{self.device.name}: system-audio tail error: {exc}"
+                    )
             batch = segmenter.flush()
             if batch is not None:
-                self._on_batch(batch)
+                self._emit_batch(batch)
 
     def _emit_status(self, message: str) -> None:
         if self._on_status:
             self._on_status(message)
+
+    def _emit_batch(self, batch: AudioBatch) -> bool:
+        return self._batch_callback.emit(batch)
 
 
 class MacOSAudioBackend:
@@ -517,32 +660,49 @@ class MacOSAudioBackend:
         microphone_provider: MacMicrophoneProvider | None = None,
         reconcile_seconds: float = DEVICE_RECONCILE_SECONDS,
         system_worker_factory: Callable[..., Any] = MacSystemAudioCaptureWorker,
+        device_selection: CaptureDeviceSelection | None = None,
     ) -> None:
         self.microphone_provider = microphone_provider or SoundCardMicrophoneProvider()
         self.reconcile_seconds = reconcile_seconds
         self.system_worker_factory = system_worker_factory
+        self._device_selection = device_selection
         self._workers: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._watcher_thread: threading.Thread | None = None
         self._on_batch: BatchCallback | None = None
+        self._batch_callback_gate: _BatchCallbackGate | None = None
         self._on_activity: ActivityCallback | None = None
         self._on_status: StatusCallback | None = None
         self._last_worker_summary: tuple[int, int] | None = None
 
     def list_devices(self) -> list[str]:
-        return sorted(self._desired_devices())
+        return sorted(self._available_devices())
+
+    def list_capture_devices(self) -> list[CaptureDevice]:
+        return sorted(self._available_devices().values(), key=lambda item: item.name)
 
     def start(
         self,
         on_batch: BatchCallback,
         on_status: StatusCallback | None = None,
         on_activity: ActivityCallback | None = None,
+        device_selection: CaptureDeviceSelection | None = None,
     ) -> None:
         with self._lock:
             if self._watcher_thread is not None:
-                return
-            self._on_batch = on_batch
+                if self._watcher_thread.is_alive():
+                    if self._stop_event.is_set():
+                        raise RuntimeError(
+                            "Previous macOS capture watcher is still stopping."
+                        )
+                    return
+                self._watcher_thread = None
+            if device_selection is not None:
+                self._device_selection = device_selection
+            gate = _BatchCallbackGate(on_batch)
+            self._batch_callback_gate = gate
+            self._on_batch = lambda batch: gate.emit(batch)
             self._on_status = on_status
             self._on_activity = on_activity
             self._stop_event.clear()
@@ -557,14 +717,51 @@ class MacOSAudioBackend:
 
     def stop(self) -> None:
         self._stop_event.set()
-        if self._watcher_thread is not None:
-            self._watcher_thread.join(timeout=2)
+        with self._lock:
+            early_workers = list(self._workers.values())
+        for worker in early_workers:
+            try:
+                request_stop = getattr(worker, "request_stop", None)
+                if callable(request_stop):
+                    request_stop()
+            except Exception as exc:
+                self._emit_status(
+                    f"Could not request stop for {worker.device.name}: {exc}"
+                )
+        watcher = self._watcher_thread
+        if watcher is not None:
+            watcher.join(timeout=2)
+        if watcher is not None and watcher.is_alive():
+            watcher.join(timeout=2)
         with self._lock:
             workers = list(self._workers.values())
             self._workers.clear()
-            self._watcher_thread = None
+            self._watcher_thread = (
+                watcher if watcher is not None and watcher.is_alive() else None
+            )
+            gate = self._batch_callback_gate
         for worker in workers:
-            worker.stop()
+            if worker in early_workers:
+                continue
+            try:
+                request_stop = getattr(worker, "request_stop", None)
+                if callable(request_stop):
+                    request_stop()
+            except Exception as exc:
+                self._emit_status(
+                    f"Could not request stop for {worker.device.name}: {exc}"
+                )
+        for worker in workers:
+            try:
+                worker.stop()
+            except Exception as exc:
+                self._emit_status(f"Could not fully stop {worker.device.name}: {exc}")
+        if gate is not None:
+            gate.close()
+        with self._lock:
+            if self._batch_callback_gate is gate:
+                self._batch_callback_gate = None
+                self._on_batch = None
         self._emit_status("Stopped")
 
     def _watch_devices(self) -> None:
@@ -573,15 +770,42 @@ class MacOSAudioBackend:
             self._reconcile_once()
 
     def _desired_devices(self) -> dict[str, CaptureDevice]:
+        available = self._available_devices()
+        if self._device_selection is None:
+            return available
+        return select_capture_devices(available, self._device_selection)
+
+    def _available_devices(self) -> dict[str, CaptureDevice]:
         microphones = self.microphone_provider.list_microphones()
-        return build_macos_capture_devices(microphones)
+        default_microphone = None
+        default_getter = getattr(
+            self.microphone_provider,
+            "default_microphone_id",
+            None,
+        )
+        if callable(default_getter):
+            try:
+                default_microphone = default_getter()
+            except Exception:
+                default_microphone = None
+        return build_macos_capture_devices(
+            microphones,
+            default_microphone_id=default_microphone,
+        )
 
     def _reconcile_once(self) -> None:
         try:
             desired = self._desired_devices()
+        except AudioDeviceSelectionError as exc:
+            self._emit_status(str(exc))
+            desired = {}
         except Exception as exc:
             self._emit_status(f"Could not list CoreAudio devices: {exc}")
-            desired = build_macos_capture_devices([], include_system_audio=True)
+            desired = (
+                build_macos_capture_devices([], include_system_audio=True)
+                if self._device_selection is None
+                else {}
+            )
 
         with self._lock:
             dead_names = [
@@ -590,7 +814,17 @@ class MacOSAudioBackend:
             dead_workers = [self._workers.pop(name) for name in dead_names]
             plan = diff_worker_sets(set(self._workers), set(desired))
             removed_workers = [self._workers.pop(name) for name in sorted(plan.stop)]
-        for worker in dead_workers + removed_workers:
+        workers_being_stopped = dead_workers + removed_workers
+        for worker in workers_being_stopped:
+            try:
+                request_stop = getattr(worker, "request_stop", None)
+                if callable(request_stop):
+                    request_stop()
+            except Exception as exc:
+                self._emit_status(
+                    f"Could not request stop for {worker.device.name}: {exc}"
+                )
+        for worker in workers_being_stopped:
             worker.stop()
         for name in sorted(plan.start):
             self._start_worker(desired[name])
@@ -610,12 +844,14 @@ class MacOSAudioBackend:
                 )
 
     def _start_worker(self, device: CaptureDevice) -> None:
-        if self._on_batch is None:
-            return
+        with self._lock:
+            on_batch = self._on_batch
+            if on_batch is None or self._stop_event.is_set():
+                return
         if device.source == "remote":
             worker = self.system_worker_factory(
                 device,
-                self._on_batch,
+                on_batch,
                 self._on_activity,
                 self._on_status,
             )
@@ -623,7 +859,7 @@ class MacOSAudioBackend:
             worker = MacMicrophoneCaptureWorker(
                 device,
                 self.microphone_provider,
-                self._on_batch,
+                on_batch,
                 self._on_activity,
                 self._on_status,
             )
@@ -634,7 +870,11 @@ class MacOSAudioBackend:
             self._emit_status(f"Could not start {device.name}: {exc}")
             return
         with self._lock:
-            self._workers[device.name] = worker
+            keep = not self._stop_event.is_set() and self._on_batch is on_batch
+            if keep:
+                self._workers[device.name] = worker
+        if not keep:
+            worker.stop()
 
     def _emit_status(self, message: str) -> None:
         if self._on_status:

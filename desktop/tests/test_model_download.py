@@ -4,9 +4,11 @@ import hashlib
 import json
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -18,10 +20,12 @@ from pretty_listener.model_download import (
     ModelDownloadRequest,
     RemoteFileInfo,
     RouteProbeResult,
+    _download_with_huggingface_xet,
     _partial_state_matches,
     _redact_url_credentials,
     _resolve_dynamic_request,
     configure_huggingface_environment,
+    download_model_request,
     resumable_http_download,
     select_network_route,
 )
@@ -232,6 +236,126 @@ class ModelDownloadTest(unittest.TestCase):
             self.assertFalse(destination.exists())
             self.assertFalse(destination.with_name("model.bin.part").exists())
             self.assertFalse(destination.with_name("model.bin.part.json").exists())
+
+    def test_truncated_managed_final_is_resumed_and_verified(self) -> None:
+        chunk_size = 128 * 1024
+        payload = bytes(range(251)) * 5000
+        completed_prefix = payload[: chunk_size * 2]
+
+        def download_with_small_chunks(*args, **kwargs):  # type: ignore[no-untyped-def]
+            kwargs["chunk_size"] = chunk_size
+            return resumable_http_download(*args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(payload) as server:
+            destination = Path(temp_dir) / "model.bin"
+            destination.write_bytes(completed_prefix)
+            request_value = ModelDownloadRequest(
+                job_id="managed",
+                model_kind="summary:test",
+                repo_id="owner/repo",
+                destination=temp_dir,
+                filenames=(destination.name,),
+                route_policy="direct",
+                expected_size_bytes=len(payload),
+                expected_sha256=server.etag,
+            )
+
+            with (
+                mock.patch(
+                    "pretty_listener.model_download.huggingface_resolve_url",
+                    return_value=server.url,
+                ),
+                mock.patch(
+                    "pretty_listener.model_download.resumable_http_download",
+                    side_effect=download_with_small_chunks,
+                ),
+            ):
+                result = download_model_request(request_value, force_http=True)
+
+            self.assertTrue(result.resumed)
+            self.assertEqual(server.etag, result.sha256)
+            self.assertEqual(payload, destination.read_bytes())
+            downloaded_ranges = {
+                (start, end) for start, end in server.ranges if end > start
+            }
+            self.assertNotIn((0, chunk_size - 1), downloaded_ranges)
+            self.assertNotIn((chunk_size, chunk_size * 2 - 1), downloaded_ranges)
+            self.assertFalse(destination.with_name("model.bin.part").exists())
+
+    def test_xet_result_must_pass_pinned_size_and_sha(self) -> None:
+        expected = b"valid-managed-model"
+        corrupt = b"x" * len(expected)
+
+        class FakeHuggingFaceHub(types.SimpleNamespace):
+            @staticmethod
+            def hf_hub_download(**kwargs):  # type: ignore[no-untyped-def]
+                if kwargs.get("dry_run"):
+                    return types.SimpleNamespace(file_size=len(expected))
+                target = Path(kwargs["local_dir"]) / kwargs["filename"]
+                target.write_bytes(corrupt)
+                return str(target)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            request_value = ModelDownloadRequest(
+                job_id="xet-integrity",
+                model_kind="summary:test",
+                repo_id="owner/repo",
+                destination=temp_dir,
+                filenames=("model.gguf",),
+                route_policy="direct",
+                expected_size_bytes=len(expected),
+                expected_sha256=hashlib.sha256(expected).hexdigest(),
+            ).normalized()
+
+            with mock.patch.dict(sys.modules, {"huggingface_hub": FakeHuggingFaceHub()}):
+                with self.assertRaisesRegex(RuntimeError, "не прошёл проверку"):
+                    _download_with_huggingface_xet(
+                        request_value,
+                        "direct",
+                        progress=None,
+                        cancel_event=None,
+                    )
+
+            destination = Path(temp_dir) / "model.gguf"
+            self.assertFalse(destination.exists())
+            quarantined = list(Path(temp_dir).glob("model.gguf.corrupt-*"))
+            self.assertEqual(1, len(quarantined))
+            self.assertEqual(corrupt, quarantined[0].read_bytes())
+
+    def test_truncated_final_skips_xet_and_enters_http_resume(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            destination = Path(temp_dir) / "model.gguf"
+            destination.write_bytes(b"valid-prefix")
+            request_value = ModelDownloadRequest(
+                job_id="resume-before-xet",
+                model_kind="summary:test",
+                repo_id="owner/repo",
+                destination=temp_dir,
+                filenames=(destination.name,),
+                route_policy="direct",
+                expected_size_bytes=100,
+            )
+            expected_result = mock.Mock()
+
+            with (
+                mock.patch(
+                    "pretty_listener.model_download._download_with_huggingface_xet"
+                ) as xet_download,
+                mock.patch(
+                    "pretty_listener.model_download._download_request_over_http",
+                    return_value=expected_result,
+                ) as http_download,
+            ):
+                result = download_model_request(request_value)
+
+            self.assertIs(expected_result, result)
+            xet_download.assert_not_called()
+            http_download.assert_called_once()
+            self.assertFalse(destination.exists())
+            self.assertEqual(
+                b"valid-prefix",
+                destination.with_name("model.gguf.part").read_bytes(),
+            )
 
     def test_request_defaults_match_fast_profile(self) -> None:
         request = ModelDownloadRequest(

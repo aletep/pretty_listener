@@ -96,6 +96,13 @@ _ENGLISH_TEXT = {
     "Интерфейс": "Interface",
     "Цвет интерфейса": "Interface color",
     "Язык интерфейса": "Interface language",
+    "Диаризация файлов": "File diarization",
+    "Community-1 (рекомендуется)": "Community-1 (recommended)",
+    "ONNX алгоритм": "ONNX algorithm",
+    "Community-1 установлен": "Community-1 is installed",
+    "Community-1 не установлен: используйте команду установки": (
+        "Community-1 is not installed: use the install command"
+    ),
     "Язык интерфейса изменится после перезапуска Pretty Listener.": (
         "The interface language will change after Pretty Listener is restarted."
     ),
@@ -136,6 +143,15 @@ _ENGLISH_TEXT = {
     "Строка экспорта: дата время / собеседник / текст": (
         "Export line: date and time / speaker / text"
     ),
+    "Скачивание саммери": "Summary export",
+    "Выберите сохранённую версию саммери": (
+        "Select a saved summary version"
+    ),
+    "Форматы саммери": "Summary formats",
+    "Скачать саммери": "Export summary",
+    "Сохранить выбранную версию саммери": (
+        "Export the selected summary version"
+    ),
     "Подготовить саммери": "Prepare summary",
     "Собрать структурное саммери текущего диалога": (
         "Create a structured summary of the current dialog"
@@ -146,6 +162,12 @@ _ENGLISH_TEXT = {
     "Здесь появится саммери выбранного диалога": (
         "The selected dialog summary will appear here"
     ),
+    "Редактировать саммери": "Edit summary",
+    "Сохранить · Ctrl+S": "Save · Ctrl+S",
+    "Сохранить саммери": "Save summary",
+    "Выйти из редактирования": "Exit edit mode",
+    "Редактировать реплику": "Edit utterance",
+    "Сохранить реплику": "Save utterance",
     "Саммери ещё не подготовлено": "No summary has been prepared yet",
     "Выберите диалог для саммери.": "Select a dialog to summarize.",
     "В выбранном диалоге пока нет фраз.": "The selected dialog has no utterances yet.",
@@ -170,8 +192,17 @@ _ENGLISH_TEXT = {
     "AI / Саммери": "AI / Summary",
     "Модели": "Models",
     "Модель AI": "AI model",
+    "Контекст модели": "Model context",
+    "Контекст": "Context",
+    " токенов": " tokens",
     "Железо AI": "AI device",
     "Оценка": "Estimate",
+    "Память": "Memory",
+    "Распределение": "Allocation",
+    "Больший контекст вмещает больше текста, но увеличивает расход RAM/VRAM на KV-кэш и может замедлить генерацию.": (
+        "A larger context fits more text, but increases RAM/VRAM use for the "
+        "KV cache and may slow generation."
+    ),
     "Локальный GGUF": "Local GGUF",
     "Не выбран": "Not selected",
     "Выбрать...": "Browse...",
@@ -263,6 +294,15 @@ _ENGLISH_TEXT = {
     "Как импортировать папку:": "How should the folder be imported?",
     "Каждый файл = отдельный диалог": "Each file = a separate dialog",
     "Вся папка = один диалог": "Entire folder = one dialog",
+    "Как импортировать аудио из контейнера:": (
+        "How should audio be imported from this container?"
+    ),
+    "Авто: основная аудиодорожка · mono mix": (
+        "Auto: default audio stream · mono mix"
+    ),
+    "Все аудиодорожки · отдельные диалоги": (
+        "All audio streams · separate dialogs"
+    ),
     "Выбранный файл не похож на поддерживаемое медиа.": (
         "The selected file is not a supported media file."
     ),
@@ -282,6 +322,33 @@ _ENGLISH_TEXT = {
         "Select at least one export format."
     ),
     "Куда сохранить чат": "Choose export folder",
+    "Выберите сохранённую версию саммери.": (
+        "Select a saved summary version."
+    ),
+    "Эта версия саммери уже была изменена. Скопируйте свои правки, выйдите из редактора и откройте версию заново.": (
+        "This summary version has already been modified. Copy your changes, "
+        "exit the editor, and reopen the version."
+    ),
+    "Саммери сохранено": "Summary saved",
+    "Эта реплика уже была изменена. Скопируйте свои правки и откройте диалог заново.": (
+        "This utterance has already been modified. Copy your changes and "
+        "reopen the dialog."
+    ),
+    "Не удалось сохранить реплику:\n": "Could not save utterance:\n",
+    "Реплика сохранена": "Utterance saved",
+    "Есть несохранённые изменения. При переходе они будут потеряны.\n\nСохраните их кнопкой с дискетой или сочетанием Ctrl+S.": (
+        "There are unsaved changes. They will be lost if you continue.\n\n"
+        "Save them with the disk button or Ctrl+S."
+    ),
+    "Сохранить": "Save",
+    "Не сохранять": "Don't save",
+    "Остановите текущую операцию перед экспортом саммери.": (
+        "Stop the current operation before exporting a summary."
+    ),
+    "Выберите хотя бы один формат для экспорта саммери.": (
+        "Select at least one format for summary export."
+    ),
+    "Куда сохранить саммери": "Choose summary export folder",
     "Готовлю саммери...": "Preparing summary...",
     "Саммери готово": "Summary ready",
     "Саммери остановлено": "Summary stopped",
@@ -290,6 +357,7 @@ _ENGLISH_TEXT = {
     "Ошибка саммери": "Summary error",
     "Не удалось подготовить саммери:\n": "Could not prepare summary:\n",
     "Не удалось сохранить саммери:\n": "Could not save summary:\n",
+    "Не удалось экспортировать саммери:\n": "Could not export summary:\n",
     "Не удалось экспортировать диалог:\n": "Could not export dialog:\n",
     "Не удалось загрузить модель:\n": "Could not load model:\n",
     "Не удалось загрузить AI-модель:\n": "Could not load AI model:\n",
@@ -304,8 +372,20 @@ _ENGLISH_TEXT = {
     ),
     "Модель найдена в локальном кэше": "Model found in the local cache",
     "Модель уже есть в локальном кэше.": "The model is already in the local cache.",
-    "Модель скачана, faster-whisper загружает её в память.": (
-        "Model downloaded; faster-whisper is loading it into memory."
+    "Модель скачана, выбранный STT backend загружает её в память.": (
+        "Model downloaded; the selected STT backend is loading it into memory."
+    ),
+    "Parakeet TDT v3 Q8 работает через CPU backend NeMo-Speech.": (
+        "Parakeet TDT v3 Q8 uses the NeMo-Speech CPU backend."
+    ),
+    "Parakeet использует один CPU-процесс: один запуск NeMo-Speech загружает модель один раз на задание распознавания.": (
+        "Parakeet uses one CPU process: each NeMo-Speech run loads the model once per recognition job."
+    ),
+    "Проверяю целостность NeMo-Speech и Parakeet. Модель будет загружаться один раз на задание распознавания.": (
+        "Verifying NeMo-Speech and Parakeet integrity. The model will be loaded once per recognition job."
+    ),
+    "Проверяю установку NeMo-Speech и Parakeet. После проверки модель будет загружаться один раз на задание распознавания.": (
+        "Checking the NeMo-Speech and Parakeet installation. After verification, the model will be loaded once per recognition job."
     ),
     "Проверка кэша": "Checking cache",
     "Переход на HTTP": "Switching to HTTP",
@@ -322,7 +402,13 @@ _ENGLISH_FRAGMENTS = tuple(
             "Диалог сохранён": "Dialog exported",
             "Диалог: ": "Dialog: ",
             "Созвон ": "Call ",
+            "Саммери сохранено.\nФайлы:\n": "Summary exported.\nFiles:\n",
+            "Не удалось сохранить саммери:\n": "Could not save summary:\n",
+            "Не удалось сохранить реплику:\n": "Could not save utterance:\n",
+            "Не удалось экспортировать саммери:\n": "Could not export summary:\n",
+            "Саммери сохранено": "Summary saved",
             "Саммери: ": "Summary: ",
+            " · версия #": " · version #",
             "Обработка: ": "Processing: ",
             "Распознавание: ": "Transcription: ",
             "Скачивание/загрузка модели: ": "Downloading/loading model: ",
@@ -364,6 +450,8 @@ _ENGLISH_FRAGMENTS = tuple(
             "Импорт идет": "Import is running",
             "Импорт ": "Import ",
             "Нет файлов для импорта.": "No files to import.",
+            "Только ": "Only ",
+            "L/R в отдельные диалоги": "L/R in separate dialogs",
             "Вы хотите удалить ": "Do you want to remove ",
             " собеседников, вы уверены?": " speakers, are you sure?",
             "Удалить диалог «": "Delete dialog “",
@@ -379,6 +467,16 @@ _ENGLISH_FRAGMENTS = tuple(
             ": ещё не загружалась": ": not loaded yet",
             "AI-модель: ": "AI model: ",
             "AI-модель готова: ": "AI model ready: ",
+            "Локальную AI-модель нельзя безопасно запустить.": (
+                "The local AI model cannot be started safely."
+            ),
+            "Локальную AI-модель нельзя безопасно загрузить.": (
+                "The local AI model cannot be loaded safely."
+            ),
+            "Недостаточно свободной RAM/VRAM.": "Not enough free RAM/VRAM.",
+            "Уменьшите контекст, выберите меньшую модель или освободите память.": (
+                "Reduce the context, choose a smaller model, or free up memory."
+            ),
             "Будет загружена AI-модель «": "The AI model “",
             " требует примерно ": " requires approximately ",
             " модель «": " model “",

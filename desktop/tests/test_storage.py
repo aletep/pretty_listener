@@ -7,12 +7,18 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from pretty_listener.models import TranscriptionResult
+from pretty_listener.models import SpeakerActivity, SpeakerTurn, TranscriptionResult
 from pretty_listener.neural_voiceprint import (
     WESPEAKER_EMBEDDING_MODEL,
     WESPEAKER_EMBEDDING_VERSION,
 )
-from pretty_listener.storage import LEGACY_DIALOG_TITLE, TranscriptRepository
+from pretty_listener.storage import (
+    LEGACY_DIALOG_TITLE,
+    MAX_DIALOG_SUMMARY_TEXT_LENGTH,
+    MAX_UTTERANCE_TEXT_LENGTH,
+    RevisionConflictError,
+    TranscriptRepository,
+)
 from pretty_listener.voiceprint import EMBEDDING_MODEL, EMBEDDING_VERSION
 
 
@@ -788,6 +794,59 @@ class TranscriptRepositoryTest(unittest.TestCase):
         self.assertEqual(frozenset({3}), plan.provisional_cluster_ids)
         self.assertEqual(1, len(speakers_after))
 
+    def test_media_plan_keeps_viable_short_neural_cluster(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Call").id
+            results = [
+                    TranscriptionResult(
+                        source="remote",
+                        started_at=0.0,
+                        ended_at=1.7,
+                        recognized_at=0.0,
+                        language=None,
+                        language_probability=None,
+                        text="",
+                        clustering_voiceprint=[1.0, 0.0, 0.0],
+                        local_cluster_id=3,
+                        voiceprint_quality={
+                            "is_confident_voiceprint": False,
+                            "voiceprint_window_count": 2,
+                            "speech_duration": 1.7,
+                        },
+                    ),
+                    TranscriptionResult(
+                        source="remote",
+                        started_at=2.0,
+                        ended_at=2.5,
+                        recognized_at=0.0,
+                        language=None,
+                        language_probability=None,
+                        text="",
+                        clustering_voiceprint=[0.0, 1.0, 0.0],
+                        local_cluster_id=4,
+                        voiceprint_quality={
+                            "is_confident_voiceprint": False,
+                            "voiceprint_window_count": 1,
+                            "speech_duration": 0.5,
+                        },
+                    ),
+                ]
+            live_plan = repository.plan_speaker_clusters(
+                results,
+                dialog_id=dialog_id,
+            )
+            plan = repository.plan_speaker_clusters(
+                results,
+                dialog_id=dialog_id,
+                allow_short_neural_clusters=True,
+            )
+            repository.close()
+
+        self.assertEqual(frozenset(), live_plan.provisional_cluster_ids)
+        self.assertEqual(frozenset({3}), plan.provisional_cluster_ids)
+        self.assertIsNone(plan.assignments[4])
+
     def test_neural_voiceprint_is_reused_across_dialogs_with_v2_bridge(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
@@ -1130,7 +1189,7 @@ class TranscriptRepositoryTest(unittest.TestCase):
         short = [row for row in rows if row.text == "short after"][0]
         self.assertEqual(speaker_id, short.speaker_id)
 
-    def test_context_assignment_does_not_promote_weak_voiceprint(self) -> None:
+    def test_context_does_not_absorb_or_promote_weak_voiceprint(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
             dialog_id = repository.create_dialog("Call").id
@@ -1180,8 +1239,159 @@ class TranscriptRepositoryTest(unittest.TestCase):
             ).fetchone()["count"]
             repository.close()
 
-        self.assertEqual(known.speaker_id, repaired.speaker_id)
+        self.assertIsNotNone(known.speaker_id)
+        self.assertIsNone(repaired.speaker_id)
         self.assertEqual(0, promoted)
+
+    def test_single_known_speaker_does_not_absorb_orthogonal_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Call").id
+            known = repository.insert_media_results(
+                [
+                    TranscriptionResult(
+                        source="remote",
+                        started_at=float(index),
+                        ended_at=float(index) + 1.0,
+                        recognized_at=5.0 + index,
+                        language="en",
+                        language_probability=0.9,
+                        text=f"known {index}",
+                        speaker_voiceprint=[1.0, 0.0],
+                        local_cluster_id=1,
+                    )
+                    for index in range(3)
+                ],
+                dialog_id,
+            )[0]
+            unknown = repository.insert_assigned_result(
+                TranscriptionResult(
+                    source="remote",
+                    started_at=3.1,
+                    ended_at=4.1,
+                    recognized_at=5.0,
+                    language="en",
+                    language_probability=0.9,
+                    text="different voice",
+                    speaker_voiceprint=[0.0, 1.0],
+                    voiceprint_quality={"is_confident_voiceprint": False},
+                ),
+                dialog_id,
+                speaker_id=None,
+                run_repairs=False,
+            )
+            repository.finalize_dialog_speakers(dialog_id)
+            repaired = next(
+                row
+                for row in repository.list_utterances(dialog_id)
+                if row.id == unknown.id
+            )
+            repository.close()
+
+        self.assertIsNotNone(known.speaker_id)
+        self.assertIsNone(repaired.speaker_id)
+
+    def test_context_does_not_absorb_neural_only_unknown(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Call").id
+            known = repository.insert_media_results(
+                [
+                    TranscriptionResult(
+                        source="remote",
+                        started_at=float(index),
+                        ended_at=float(index) + 1.0,
+                        recognized_at=5.0 + index,
+                        language="en",
+                        language_probability=0.9,
+                        text=f"known {index}",
+                        clustering_voiceprint=[1.0, 0.0, 0.0],
+                        local_cluster_id=1,
+                        voiceprint_quality={"is_confident_voiceprint": True},
+                    )
+                    for index in range(3)
+                ],
+                dialog_id,
+            )[0]
+            unknown = repository.insert_assigned_result(
+                TranscriptionResult(
+                    source="remote",
+                    started_at=3.1,
+                    ended_at=4.1,
+                    recognized_at=5.0,
+                    language="en",
+                    language_probability=0.9,
+                    text="different neural voice",
+                    clustering_voiceprint=[0.0, 1.0, 0.0],
+                    voiceprint_quality={"is_confident_voiceprint": False},
+                ),
+                dialog_id,
+                speaker_id=None,
+                run_repairs=False,
+            )
+            repository.finalize_dialog_speakers(dialog_id)
+            repaired = next(
+                row
+                for row in repository.list_utterances(dialog_id)
+                if row.id == unknown.id
+            )
+            repository.close()
+
+        self.assertIsNotNone(known.speaker_id)
+        self.assertIsNone(repaired.speaker_id)
+
+    def test_context_assignment_block_survives_insert_and_finalize(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Call").id
+            known = repository.insert_media_results(
+                [
+                    TranscriptionResult(
+                        source="remote",
+                        started_at=float(index),
+                        ended_at=float(index) + 1.0,
+                        recognized_at=5.0 + index,
+                        language="en",
+                        language_probability=0.9,
+                        text=f"known {index}",
+                        clustering_voiceprint=[1.0, 0.0, 0.0],
+                        local_cluster_id=1,
+                        voiceprint_quality={"is_confident_voiceprint": True},
+                    )
+                    for index in range(3)
+                ],
+                dialog_id,
+            )[0]
+            unknown = repository.insert_assigned_result(
+                TranscriptionResult(
+                    source="remote",
+                    started_at=3.1,
+                    ended_at=3.8,
+                    recognized_at=6.0,
+                    language="en",
+                    language_probability=0.9,
+                    text="unattributed whisper word",
+                    allow_context_speaker_assignment=False,
+                ),
+                dialog_id,
+                speaker_id=None,
+                run_repairs=False,
+            )
+            persisted_flag = repository._conn.execute(
+                "SELECT allow_context_speaker_assignment FROM utterances WHERE id = ?",
+                (unknown.id,),
+            ).fetchone()["allow_context_speaker_assignment"]
+            repository.finalize_dialog_speakers(dialog_id)
+            repaired = next(
+                row
+                for row in repository.list_utterances(dialog_id)
+                if row.id == unknown.id
+            )
+            repository.close()
+
+        self.assertIsNotNone(known.speaker_id)
+        self.assertEqual(0, persisted_flag)
+        self.assertIsNone(repaired.speaker_id)
 
     def test_short_unknown_with_strong_other_voiceprint_stays_unknown(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1559,6 +1769,1077 @@ class TranscriptRepositoryTest(unittest.TestCase):
         self.assertEqual(2, len(speaker_ids))
         self.assertEqual(2, len(speakers))
 
+    def test_rebuild_prefers_current_neural_voiceprint_and_preserves_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Imported").id
+            neural = [1.0] + ([0.0] * 255)
+            legacy_vectors = [
+                [1.0] + ([0.0] * 63),
+                [-1.0] + ([0.0] * 63),
+            ]
+            utterance_ids: list[int] = []
+            with repository._lock, repository._conn:
+                for index, legacy in enumerate(legacy_vectors):
+                    speaker_id = repository._create_speaker_locked()
+                    utterance = repository._insert_result_locked(
+                        TranscriptionResult(
+                            source="remote",
+                            started_at=float(index * 4),
+                            ended_at=float(index * 4 + 4),
+                            recognized_at=10.0 + index,
+                            language="en",
+                            language_probability=0.9,
+                            text=f"phrase {index}",
+                            device_name="media:call.wav",
+                            speaker_voiceprint=legacy,
+                            clustering_voiceprint=neural,
+                            voiceprint_quality={
+                                "is_confident_voiceprint": False,
+                                "voiceprint_window_count": 1,
+                                "speech_duration": 4.0,
+                            },
+                            allow_context_speaker_assignment=index == 0,
+                        ),
+                        dialog_id,
+                        speaker_id=speaker_id,
+                    )
+                    utterance_ids.append(utterance.id)
+
+            rebuilt_rows = repository.rebuild_dialog_speakers(dialog_id)
+            promoted_voiceprints = repository._conn.execute(
+                "SELECT COUNT(*) AS count FROM speaker_voiceprint"
+            ).fetchone()["count"]
+            context_flags = [
+                int(row["allow_context_speaker_assignment"])
+                for row in repository._conn.execute(
+                    """
+                    SELECT allow_context_speaker_assignment
+                    FROM utterances
+                    WHERE id IN (?, ?)
+                    ORDER BY started_at ASC
+                    """,
+                    tuple(utterance_ids),
+                ).fetchall()
+            ]
+            repository.close()
+
+        speaker_ids = [row.speaker_id for row in rebuilt_rows]
+        self.assertIsNotNone(speaker_ids[0])
+        self.assertEqual(speaker_ids[0], speaker_ids[1])
+        self.assertEqual(0, promoted_voiceprints)
+        self.assertEqual([1, 0], context_flags)
+
+    def test_rebuild_keeps_four_recording_wide_neural_clusters(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("AMI-shaped import").id
+            vectors: list[tuple[list[float], list[float]]] = []
+            for speaker_index in range(4):
+                first = [0.0] * 256
+                second = [0.0] * 256
+                first[speaker_index * 2] = 1.0
+                second[speaker_index * 2] = 0.35
+                second[(speaker_index * 2) + 1] = 0.93675
+                vectors.append((first, second))
+
+            with repository._lock, repository._conn:
+                ordered_vectors = [pair[0] for pair in vectors] + [
+                    pair[1] for pair in vectors
+                ]
+                for index, vector in enumerate(ordered_vectors):
+                    speaker_id = repository._create_speaker_locked()
+                    repository._insert_result_locked(
+                        TranscriptionResult(
+                            source="remote",
+                            started_at=float(index * 2),
+                            ended_at=float(index * 2 + 1),
+                            recognized_at=20.0 + index,
+                            language="en",
+                            language_probability=0.9,
+                            text=f"turn {index}",
+                            device_name="media:ami.wav",
+                            clustering_voiceprint=vector,
+                            voiceprint_quality={
+                                "is_confident_voiceprint": False,
+                                "voiceprint_window_count": 1,
+                                "speech_duration": 1.0,
+                            },
+                        ),
+                        dialog_id,
+                        speaker_id=speaker_id,
+                    )
+
+            rebuilt_rows = repository.rebuild_dialog_speakers(dialog_id)
+            repository.close()
+
+        speaker_ids = [row.speaker_id for row in rebuilt_rows]
+        self.assertNotIn(None, speaker_ids)
+        self.assertEqual(4, len(set(speaker_ids)))
+        self.assertEqual(speaker_ids[:4], speaker_ids[4:])
+
+    def test_authoritative_plan_is_injective_within_one_recording(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            seed_dialog_id = repository.create_dialog("Known speaker").id
+            known_speaker_id = _seed_confirmed_speaker(
+                repository,
+                seed_dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            target_dialog_id = repository.create_dialog("Community recording").id
+
+            plan = repository.plan_speaker_clusters(
+                [
+                    _authoritative_cluster_result(1),
+                    _authoritative_cluster_result(2),
+                ],
+                dialog_id=target_dialog_id,
+                allow_short_neural_clusters=True,
+            )
+            repository.close()
+
+        assigned_known = {
+            cluster_id
+            for cluster_id, speaker_id in plan.assignments.items()
+            if speaker_id == known_speaker_id
+        }
+        unassigned = {
+            cluster_id
+            for cluster_id, speaker_id in plan.assignments.items()
+            if speaker_id is None
+        }
+        self.assertEqual(1, len(assigned_known))
+        self.assertEqual(1, len(unassigned))
+        self.assertEqual(unassigned, set(plan.provisional_cluster_ids))
+
+    def test_authoritative_plan_reuses_identity_across_recordings(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            seed_dialog_id = repository.create_dialog("Known speaker").id
+            known_speaker_id = _seed_confirmed_speaker(
+                repository,
+                seed_dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            target_dialog_id = repository.create_dialog("Separate recordings").id
+
+            first_plan = repository.plan_speaker_clusters(
+                [_authoritative_cluster_result(1)],
+                dialog_id=target_dialog_id,
+                allow_short_neural_clusters=True,
+            )
+            second_plan = repository.plan_speaker_clusters(
+                [_authoritative_cluster_result(2)],
+                dialog_id=target_dialog_id,
+                allow_short_neural_clusters=True,
+            )
+            repository.close()
+
+        self.assertEqual({1: known_speaker_id}, first_plan.assignments)
+        self.assertEqual({2: known_speaker_id}, second_plan.assignments)
+        self.assertEqual(frozenset(), first_plan.provisional_cluster_ids)
+        self.assertEqual(frozenset(), second_plan.provisional_cluster_ids)
+
+    def test_duplicate_repair_respects_community_recording_cannot_link(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Community recording").id
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            second_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[0.999, 0.001],
+                neural=[0.999, 0.001, 0.0],
+                started_at=10.0,
+            )
+            _record_speaker_assignments(
+                repository,
+                dialog_id,
+                "community-same-recording",
+                {1: first_id, 2: second_id},
+            )
+
+            merged = repository.repair_speaker_duplicates()
+            first_canonical = repository.resolve_canonical_speaker_id(first_id)
+            second_canonical = repository.resolve_canonical_speaker_id(second_id)
+            repository.close()
+
+        self.assertEqual(0, merged)
+        self.assertNotEqual(first_canonical, second_canonical)
+
+    def test_duplicate_repair_allows_match_across_community_recordings(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            first_dialog_id = repository.create_dialog("First recording").id
+            second_dialog_id = repository.create_dialog("Second recording").id
+            first_id = _seed_confirmed_speaker(
+                repository,
+                first_dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            second_id = _seed_confirmed_speaker(
+                repository,
+                second_dialog_id,
+                legacy=[0.999, 0.001],
+                neural=[0.999, 0.001, 0.0],
+                started_at=10.0,
+            )
+            _record_speaker_assignments(
+                repository,
+                first_dialog_id,
+                "community-first-recording",
+                {1: first_id},
+            )
+            _record_speaker_assignments(
+                repository,
+                second_dialog_id,
+                "community-second-recording",
+                {1: second_id},
+            )
+
+            merged = repository.repair_speaker_duplicates()
+            first_canonical = repository.resolve_canonical_speaker_id(first_id)
+            second_canonical = repository.resolve_canonical_speaker_id(second_id)
+            repository.close()
+
+        self.assertEqual(1, merged)
+        self.assertEqual(first_canonical, second_canonical)
+
+    def test_manual_merge_overrides_community_recording_cannot_link(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Community recording").id
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            second_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[0.999, 0.001],
+                neural=[0.999, 0.001, 0.0],
+                started_at=10.0,
+            )
+            _record_speaker_assignments(
+                repository,
+                dialog_id,
+                "community-manual-merge",
+                {1: first_id, 2: second_id},
+            )
+
+            repository.merge_speakers([second_id], first_id)
+            first_canonical = repository.resolve_canonical_speaker_id(first_id)
+            second_canonical = repository.resolve_canonical_speaker_id(second_id)
+            repository.close()
+
+        self.assertEqual(first_canonical, second_canonical)
+
+    def test_duplicate_repair_resolves_canonical_alias_in_cannot_link(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Community recording").id
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            second_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[0.999, 0.001],
+                neural=[0.999, 0.001, 0.0],
+                started_at=10.0,
+            )
+            third_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+                count=5,
+                started_at=20.0,
+            )
+            _record_speaker_assignments(
+                repository,
+                dialog_id,
+                "community-alias-source",
+                {1: first_id, 2: second_id},
+            )
+            _record_speaker_assignments(
+                repository,
+                dialog_id,
+                "community-alias-target",
+                {1: third_id},
+            )
+            repository.merge_speakers([first_id], third_id)
+
+            merged = repository.repair_speaker_duplicates()
+            first_canonical = repository.resolve_canonical_speaker_id(first_id)
+            second_canonical = repository.resolve_canonical_speaker_id(second_id)
+            third_canonical = repository.resolve_canonical_speaker_id(third_id)
+            repository.close()
+
+        self.assertEqual(0, merged)
+        self.assertEqual(first_canonical, third_canonical)
+        self.assertNotEqual(second_canonical, third_canonical)
+
+    def test_duplicate_repair_cannot_bypass_community_link_transitively(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Community recording").id
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            second_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[0.999, 0.001],
+                neural=[0.999, 0.001, 0.0],
+                started_at=10.0,
+            )
+            third_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+                count=5,
+                started_at=20.0,
+            )
+            _record_speaker_assignments(
+                repository,
+                dialog_id,
+                "community-transitive-source",
+                {1: first_id, 2: second_id},
+            )
+            _record_speaker_assignments(
+                repository,
+                dialog_id,
+                "community-transitive-target",
+                {1: third_id},
+            )
+
+            merged = repository.repair_speaker_duplicates()
+            canonical_ids = {
+                speaker_id: repository.resolve_canonical_speaker_id(speaker_id)
+                for speaker_id in (first_id, second_id, third_id)
+            }
+            repository.close()
+
+        self.assertEqual(1, merged)
+        self.assertEqual(2, len(set(canonical_ids.values())))
+        self.assertNotEqual(canonical_ids[first_id], canonical_ids[second_id])
+        self.assertEqual(canonical_ids[first_id], canonical_ids[third_id])
+
+    def test_duplicate_repair_keeps_legacy_recording_merge_behavior(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Legacy recording").id
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            second_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[0.999, 0.001],
+                neural=[0.999, 0.001, 0.0],
+                started_at=10.0,
+            )
+            _record_speaker_assignments(
+                repository,
+                dialog_id,
+                "legacy-same-recording",
+                {1: first_id, 2: second_id},
+                backend="legacy",
+            )
+
+            merged = repository.repair_speaker_duplicates()
+            first_canonical = repository.resolve_canonical_speaker_id(first_id)
+            second_canonical = repository.resolve_canonical_speaker_id(second_id)
+            repository.close()
+
+        self.assertEqual(1, merged)
+        self.assertEqual(first_canonical, second_canonical)
+
+    def test_duplicate_repair_complete_link_blocks_legacy_similarity_chain(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database = Path(temp_dir) / "test.sqlite3"
+            repository = TranscriptRepository(database)
+            dialog_id = repository.create_dialog("Similarity chain").id
+
+            def vector(degrees: float) -> list[float]:
+                radians = math.radians(degrees)
+                return [math.cos(radians), math.sin(radians)]
+
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=vector(0.0),
+                neural=[1.0, 0.0, 0.0],
+            )
+            middle_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=vector(7.0),
+                neural=[1.0, 0.0, 0.0],
+                started_at=10.0,
+            )
+            last_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=vector(14.0),
+                neural=[1.0, 0.0, 0.0],
+                started_at=20.0,
+            )
+
+            first_pass = repository.repair_speaker_duplicates()
+            repository.close()
+
+            # initialize() runs duplicate repair too.  Reopening therefore
+            # proves that the endpoint constraint survives a later pass.
+            repository = TranscriptRepository(database)
+            second_pass = repository.repair_speaker_duplicates()
+            canonical_ids = {
+                speaker_id: repository.resolve_canonical_speaker_id(speaker_id)
+                for speaker_id in (first_id, middle_id, last_id)
+            }
+            repository.close()
+
+        self.assertEqual(1, first_pass)
+        self.assertEqual(0, second_pass)
+        self.assertEqual(2, len(set(canonical_ids.values())))
+        self.assertNotEqual(canonical_ids[first_id], canonical_ids[last_id])
+
+    def test_duplicate_repair_complete_link_blocks_chain_with_middle_as_target(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Weighted similarity chain").id
+
+            def vector(degrees: float) -> list[float]:
+                radians = math.radians(degrees)
+                return [math.cos(radians), math.sin(radians)]
+
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=vector(0.0),
+                neural=[1.0, 0.0, 0.0],
+            )
+            middle_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=vector(7.0),
+                neural=[1.0, 0.0, 0.0],
+                count=7,
+                started_at=10.0,
+            )
+            last_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=vector(14.0),
+                neural=[1.0, 0.0, 0.0],
+                started_at=30.0,
+            )
+
+            first_pass = repository.repair_speaker_duplicates()
+            second_pass = repository.repair_speaker_duplicates()
+            canonical_ids = {
+                speaker_id: repository.resolve_canonical_speaker_id(speaker_id)
+                for speaker_id in (first_id, middle_id, last_id)
+            }
+            repository.close()
+
+        self.assertEqual(1, first_pass)
+        self.assertEqual(0, second_pass)
+        self.assertEqual(middle_id, canonical_ids[middle_id])
+        self.assertNotEqual(canonical_ids[first_id], canonical_ids[last_id])
+
+    def test_duplicate_repair_complete_link_checks_neural_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Neural similarity chain").id
+
+            def neural_vector(degrees: float) -> list[float]:
+                radians = math.radians(degrees)
+                return [math.cos(radians), math.sin(radians), 0.0]
+
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=neural_vector(0.0),
+            )
+            middle_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=neural_vector(20.0),
+                started_at=10.0,
+            )
+            last_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=neural_vector(40.0),
+                started_at=20.0,
+            )
+
+            first_pass = repository.repair_speaker_duplicates()
+            second_pass = repository.repair_speaker_duplicates()
+            canonical_ids = {
+                speaker_id: repository.resolve_canonical_speaker_id(speaker_id)
+                for speaker_id in (first_id, middle_id, last_id)
+            }
+            repository.close()
+
+        self.assertEqual(1, first_pass)
+        self.assertEqual(0, second_pass)
+        self.assertEqual(2, len(set(canonical_ids.values())))
+        self.assertNotEqual(canonical_ids[first_id], canonical_ids[last_id])
+
+    def test_rebuild_preserves_authoritative_community_speakers_and_mapping(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Community rebuild").id
+            first_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[1.0, 0.0],
+                neural=[1.0, 0.0, 0.0],
+            )
+            second_id = _seed_confirmed_speaker(
+                repository,
+                dialog_id,
+                legacy=[0.9999, 0.0001],
+                neural=[0.9999, 0.0001, 0.0],
+                started_at=10.0,
+            )
+            _record_speaker_assignments(
+                repository,
+                dialog_id,
+                "community-rebuild",
+                {1: first_id, 2: second_id},
+            )
+            before = repository.list_utterances(dialog_id)
+
+            rebuilt = repository.rebuild_dialog_speakers(dialog_id)
+            repair_count = repository.repair_speaker_duplicates()
+            mapping_rows = repository._conn.execute(
+                """
+                SELECT local_cluster_id, speaker_id
+                FROM recording_speaker
+                ORDER BY local_cluster_id
+                """
+            ).fetchall()
+            repository.close()
+
+        self.assertEqual([row.id for row in before], [row.id for row in rebuilt])
+        self.assertEqual(
+            {first_id, second_id},
+            {row.speaker_id for row in rebuilt},
+        )
+        self.assertEqual(0, repair_count)
+        self.assertEqual(
+            [(1, first_id), (2, second_id)],
+            [
+                (int(row["local_cluster_id"]), int(row["speaker_id"]))
+                for row in mapping_rows
+            ],
+        )
+
+    def test_authoritative_vectorless_cluster_gets_a_provisional_assignment(
+        self,
+    ) -> None:
+        from pretty_listener.transcription import turns_to_assignment_results
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Community import").id
+            turn = SpeakerTurn(
+                source="remote",
+                started_at=1.0,
+                ended_at=1.4,
+                sample_rate=16_000,
+                pcm_bytes=b"",
+                device_name="media:call.wav",
+                local_cluster_id=17,
+                diarization_backend="pyannote-community-1",
+            )
+            cluster_results = turns_to_assignment_results([turn])
+
+            plan = repository.plan_speaker_clusters(
+                cluster_results,
+                dialog_id=dialog_id,
+            )
+            repository.close()
+
+        self.assertEqual(1, len(cluster_results))
+        self.assertTrue(
+            cluster_results[0].voiceprint_quality["authoritative_local_cluster"]
+        )
+        self.assertEqual({17: None}, plan.assignments)
+        self.assertEqual(frozenset({17}), plan.provisional_cluster_ids)
+
+    def test_speaker_activity_roundtrip_reassignment_and_dialog_cascade(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog_id = repository.create_dialog("Community import").id
+            first_speaker_id = repository.create_speaker()
+            second_speaker_id = repository.create_speaker()
+            activities = [
+                SpeakerActivity(
+                    started_at=10.0,
+                    ended_at=12.0,
+                    local_cluster_id=1,
+                    is_exclusive=False,
+                    backend="pyannote-community-1",
+                    model_revision="revision-1",
+                ),
+                SpeakerActivity(
+                    started_at=11.0,
+                    ended_at=13.0,
+                    local_cluster_id=2,
+                    is_exclusive=False,
+                    backend="pyannote-community-1",
+                    model_revision="revision-1",
+                ),
+                SpeakerActivity(
+                    started_at=10.0,
+                    ended_at=11.5,
+                    local_cluster_id=1,
+                    is_exclusive=True,
+                    backend="pyannote-community-1",
+                    model_revision="revision-1",
+                ),
+                SpeakerActivity(
+                    started_at=11.5,
+                    ended_at=13.0,
+                    local_cluster_id=2,
+                    is_exclusive=True,
+                    backend="pyannote-community-1",
+                    model_revision="revision-1",
+                ),
+            ]
+            recording_id = repository.record_media_diarization(
+                dialog_id=dialog_id,
+                job_id="job-1",
+                media_path="/calls/call.wav",
+                relative_path="calls/call.wav",
+                duration_seconds=3.0,
+                backend="pyannote-community-1",
+                model_revision="revision-1",
+                activities=activities,
+                assignments={1: first_speaker_id, 2: None},
+            )
+
+            roundtrip = repository.list_speaker_activities(dialog_id)
+            regular = repository.list_speaker_activities(
+                dialog_id,
+                is_exclusive=False,
+            )
+            exclusive = repository.list_speaker_activities(
+                dialog_id,
+                is_exclusive=True,
+            )
+            repository.assign_recording_speaker(
+                "job-1",
+                2,
+                second_speaker_id,
+            )
+            repository.assign_recording_speaker("job-1", 1, None)
+            assignment_rows = repository._conn.execute(
+                """
+                SELECT local_cluster_id, speaker_id
+                FROM recording_speaker
+                WHERE recording_id = ?
+                ORDER BY local_cluster_id
+                """,
+                (recording_id,),
+            ).fetchall()
+            recording_row = repository._conn.execute(
+                """
+                SELECT diarization_backend, diarization_model_revision
+                FROM media_recording
+                WHERE id = ?
+                """,
+                (recording_id,),
+            ).fetchone()
+
+            repository.delete_dialog(dialog_id)
+            remaining = {
+                table: int(
+                    repository._conn.execute(
+                        f"SELECT COUNT(*) AS count FROM {table}"
+                    ).fetchone()["count"]
+                )
+                for table in (
+                    "media_recording",
+                    "speaker_activity",
+                    "recording_speaker",
+                )
+            }
+            repository.close()
+
+        self.assertEqual(
+            sorted(
+                activities,
+                key=lambda row: (row.started_at, row.ended_at),
+            ),
+            roundtrip,
+        )
+        self.assertEqual(activities[:2], regular)
+        self.assertEqual(activities[2:], exclusive)
+        self.assertEqual(
+            [(1, None), (2, second_speaker_id)],
+            [
+                (int(row["local_cluster_id"]), row["speaker_id"])
+                for row in assignment_rows
+            ],
+        )
+        self.assertEqual("pyannote-community-1", recording_row["diarization_backend"])
+        self.assertEqual("revision-1", recording_row["diarization_model_revision"])
+        self.assertEqual(
+            {
+                "media_recording": 0,
+                "speaker_activity": 0,
+                "recording_speaker": 0,
+            },
+            remaining,
+        )
+
+    def test_update_dialog_summary_text_preserves_generation_provenance(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog = repository.create_dialog("Call")
+            original = repository.insert_dialog_summary(
+                dialog.id,
+                "model-id",
+                "Model label",
+                "summary-v3",
+                "Original summary",
+                7,
+                created_at=10.0,
+                completed_at=20.0,
+            )
+
+            edited = repository.update_dialog_summary_text(
+                original.id,
+                "  Corrected summary\nwith details.  ",
+                expected_revision=original.revision,
+            )
+            persisted = repository.list_dialog_summaries(dialog.id)[0]
+            updated_dialog = next(
+                item for item in repository.list_dialogs() if item.id == dialog.id
+            )
+            repository.close()
+
+        self.assertEqual("Corrected summary\nwith details.", edited.summary_text)
+        self.assertEqual(2, edited.revision)
+        self.assertGreater(edited.updated_at, original.updated_at)  # type: ignore[operator]
+        self.assertEqual(original.created_at, edited.created_at)
+        self.assertEqual(original.completed_at, edited.completed_at)
+        self.assertEqual(original.model_name, edited.model_name)
+        self.assertEqual(original.model_label, edited.model_label)
+        self.assertEqual(original.prompt_version, edited.prompt_version)
+        self.assertEqual(original.source_utterance_count, edited.source_utterance_count)
+        self.assertEqual(edited, persisted)
+        self.assertGreaterEqual(updated_dialog.updated_at, edited.updated_at or 0.0)
+
+    def test_update_utterance_text_only_changes_editable_columns(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog = repository.create_dialog("Call")
+            original = repository.insert(
+                TranscriptionResult(
+                    source="remote",
+                    started_at=1.0,
+                    ended_at=2.5,
+                    recognized_at=3.0,
+                    language="ru",
+                    language_probability=0.87,
+                    text="Ошибочная фраза",
+                    device_name="monitor",
+                    speaker_voiceprint=[1.0, 0.0],
+                ),
+                dialog.id,
+            )
+            before = dict(
+                repository._conn.execute(
+                    "SELECT * FROM utterances WHERE id = ?",
+                    (original.id,),
+                ).fetchone()
+            )
+            voiceprints_before = [
+                tuple(row)
+                for row in repository._conn.execute(
+                    """
+                    SELECT embedding_model, embedding_version, vector_json, quality_json
+                    FROM utterance_voiceprint
+                    WHERE utterance_id = ?
+                    ORDER BY id
+                    """,
+                    (original.id,),
+                ).fetchall()
+            ]
+
+            edited = repository.update_utterance_text(
+                original.id,
+                "  Исправленная фраза  ",
+                expected_revision=original.revision,
+            )
+            after = dict(
+                repository._conn.execute(
+                    "SELECT * FROM utterances WHERE id = ?",
+                    (original.id,),
+                ).fetchone()
+            )
+            voiceprints_after = [
+                tuple(row)
+                for row in repository._conn.execute(
+                    """
+                    SELECT embedding_model, embedding_version, vector_json, quality_json
+                    FROM utterance_voiceprint
+                    WHERE utterance_id = ?
+                    ORDER BY id
+                    """,
+                    (original.id,),
+                ).fetchall()
+            ]
+            repository.close()
+
+        self.assertEqual("Исправленная фраза", edited.text)
+        self.assertEqual(2, edited.revision)
+        self.assertGreater(edited.updated_at, original.updated_at)  # type: ignore[operator]
+        for column, value in before.items():
+            if column not in {"text", "revision", "updated_at"}:
+                self.assertEqual(value, after[column], column)
+        self.assertEqual(voiceprints_before, voiceprints_after)
+
+    def test_stale_edit_is_rejected_across_repository_connections(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "test.sqlite3"
+            first_repository = TranscriptRepository(path)
+            dialog = first_repository.create_dialog("Call")
+            summary = first_repository.insert_dialog_summary(
+                dialog.id, "model", "Model", "v1", "First", 1
+            )
+            utterance = first_repository.insert(
+                _result("self", 1.0, 2.0, 3.0, "Original", "mic"),
+                dialog.id,
+            )
+            second_repository = TranscriptRepository(path)
+
+            first_repository.update_dialog_summary_text(
+                summary.id,
+                "Fresh summary",
+                expected_revision=summary.revision,
+            )
+            first_repository.update_utterance_text(
+                utterance.id,
+                "Fresh utterance",
+                expected_revision=utterance.revision,
+            )
+            with self.assertRaises(RevisionConflictError) as summary_conflict:
+                second_repository.update_dialog_summary_text(
+                    summary.id,
+                    "Stale summary",
+                    expected_revision=summary.revision,
+                )
+            with self.assertRaises(RevisionConflictError) as utterance_conflict:
+                second_repository.update_utterance_text(
+                    utterance.id,
+                    "Stale utterance",
+                    expected_revision=utterance.revision,
+                )
+            summaries = second_repository.list_dialog_summaries(dialog.id)
+            utterances = second_repository.list_utterances(dialog.id)
+            second_repository.close()
+            first_repository.close()
+
+        self.assertEqual(1, summary_conflict.exception.expected_revision)
+        self.assertEqual(2, summary_conflict.exception.actual_revision)
+        self.assertEqual(1, utterance_conflict.exception.expected_revision)
+        self.assertEqual(2, utterance_conflict.exception.actual_revision)
+        self.assertEqual("Fresh summary", summaries[0].summary_text)
+        self.assertEqual("Fresh utterance", utterances[0].text)
+
+    def test_edit_text_validation_does_not_mutate_records(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog = repository.create_dialog("Call")
+            summary = repository.insert_dialog_summary(
+                dialog.id, "model", "Model", "v1", "Summary", 1
+            )
+            utterance = repository.insert(
+                _result("self", 1.0, 2.0, 3.0, "Utterance", "mic"),
+                dialog.id,
+            )
+
+            invalid_updates = (
+                (repository.update_dialog_summary_text, summary.id, "  "),
+                (repository.update_dialog_summary_text, summary.id, "bad\x00text"),
+                (
+                    repository.update_dialog_summary_text,
+                    summary.id,
+                    "s" * (MAX_DIALOG_SUMMARY_TEXT_LENGTH + 1),
+                ),
+                (repository.update_utterance_text, utterance.id, "\n\t"),
+                (repository.update_utterance_text, utterance.id, "bad\x00text"),
+                (
+                    repository.update_utterance_text,
+                    utterance.id,
+                    "u" * (MAX_UTTERANCE_TEXT_LENGTH + 1),
+                ),
+            )
+            for update, record_id, value in invalid_updates:
+                with self.subTest(update=update.__name__, length=len(value)):
+                    with self.assertRaises(ValueError):
+                        update(record_id, value, expected_revision=1)
+            with self.assertRaises(TypeError):
+                repository.update_utterance_text(
+                    utterance.id, "text", expected_revision=True
+                )
+            with self.assertRaises(ValueError):
+                repository.update_dialog_summary_text(
+                    summary.id, "text", expected_revision=0
+                )
+            stored_summary = repository.list_dialog_summaries(dialog.id)[0]
+            stored_utterance = repository.list_utterances(dialog.id)[0]
+            repository.close()
+
+        self.assertEqual(("Summary", 1), (stored_summary.summary_text, stored_summary.revision))
+        self.assertEqual(("Utterance", 1), (stored_utterance.text, stored_utterance.revision))
+
+    def test_edit_rolls_back_when_dialog_activity_update_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            repository = TranscriptRepository(Path(temp_dir) / "test.sqlite3")
+            dialog = repository.create_dialog("Call")
+            summary = repository.insert_dialog_summary(
+                dialog.id, "model", "Model", "v1", "Summary", 1
+            )
+            utterance = repository.insert(
+                _result("self", 1.0, 2.0, 3.0, "Utterance", "mic"),
+                dialog.id,
+            )
+            repository._conn.execute(
+                """
+                CREATE TRIGGER reject_dialog_activity_update
+                BEFORE UPDATE ON dialog
+                BEGIN
+                    SELECT RAISE(ABORT, 'activity update rejected');
+                END
+                """
+            )
+            repository._conn.commit()
+
+            with self.assertRaises(sqlite3.IntegrityError):
+                repository.update_dialog_summary_text(
+                    summary.id, "Changed summary", expected_revision=1
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                repository.update_utterance_text(
+                    utterance.id, "Changed utterance", expected_revision=1
+                )
+            summary_row = repository._conn.execute(
+                "SELECT summary_text, revision FROM dialog_summary WHERE id = ?",
+                (summary.id,),
+            ).fetchone()
+            utterance_row = repository._conn.execute(
+                "SELECT text, revision FROM utterances WHERE id = ?",
+                (utterance.id,),
+            ).fetchone()
+            repository.close()
+
+        self.assertEqual(("Summary", 1), tuple(summary_row))
+        self.assertEqual(("Utterance", 1), tuple(utterance_row))
+
+    def test_edit_columns_are_backfilled_for_existing_database(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "old.sqlite3"
+            connection = sqlite3.connect(path)
+            connection.executescript(
+                """
+                CREATE TABLE dialog (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL,
+                    created_at REAL NOT NULL,
+                    updated_at REAL NOT NULL
+                );
+                CREATE TABLE dialog_summary (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    dialog_id INTEGER NOT NULL REFERENCES dialog(id) ON DELETE CASCADE,
+                    model_name TEXT NOT NULL,
+                    model_label TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    summary_text TEXT NOT NULL,
+                    source_utterance_count INTEGER NOT NULL,
+                    created_at REAL NOT NULL,
+                    completed_at REAL NOT NULL
+                );
+                INSERT INTO dialog (id, title, created_at, updated_at)
+                VALUES (1, 'Old', 1.0, 2.0);
+                INSERT INTO dialog_summary (
+                    id, dialog_id, model_name, model_label, prompt_version,
+                    summary_text, source_utterance_count, created_at, completed_at
+                )
+                VALUES (1, 1, 'model', 'Model', 'v1', 'Old summary', 1, 1.0, 2.0);
+                """
+            )
+            connection.commit()
+            connection.close()
+
+            repository = TranscriptRepository(path)
+            migrated = repository.list_dialog_summaries(1)[0]
+            edited = repository.update_dialog_summary_text(
+                migrated.id,
+                "Edited summary",
+                expected_revision=migrated.revision,
+            )
+            columns = {
+                row["name"]
+                for row in repository._conn.execute(
+                    "PRAGMA table_info(dialog_summary)"
+                ).fetchall()
+            }
+            repository.close()
+
+        self.assertEqual(1, migrated.revision)
+        self.assertEqual(migrated.completed_at, migrated.updated_at)
+        self.assertEqual(("Edited summary", 2), (edited.summary_text, edited.revision))
+        self.assertTrue({"revision", "updated_at"}.issubset(columns))
+
 
 def _result(
     source: str,
@@ -1577,6 +2858,99 @@ def _result(
         language_probability=0.9,
         text=text,
         device_name=device_name,
+    )
+
+
+def _seed_confirmed_speaker(
+    repository: TranscriptRepository,
+    dialog_id: int,
+    *,
+    legacy: list[float],
+    neural: list[float],
+    count: int = 3,
+    started_at: float = 0.0,
+) -> int:
+    speaker_id = repository.create_speaker()
+    for index in range(count):
+        start = started_at + index
+        repository.insert_assigned_result(
+            TranscriptionResult(
+                source="remote",
+                started_at=start,
+                ended_at=start + 0.8,
+                recognized_at=start + 1.0,
+                language="en",
+                language_probability=0.9,
+                text=f"speaker {speaker_id} sample {index}",
+                speaker_voiceprint=legacy,
+                clustering_voiceprint=neural,
+                voiceprint_quality={"is_confident_voiceprint": True},
+            ),
+            dialog_id,
+            speaker_id,
+            run_repairs=False,
+        )
+    return speaker_id
+
+
+def _record_speaker_assignments(
+    repository: TranscriptRepository,
+    dialog_id: int,
+    job_id: str,
+    assignments: dict[int, int],
+    *,
+    backend: str = "pyannote-community-1",
+) -> None:
+    model_revision = (
+        "community-revision"
+        if backend == "pyannote-community-1"
+        else "legacy-v1"
+    )
+    activities = [
+        SpeakerActivity(
+            started_at=float(index),
+            ended_at=float(index + 1),
+            local_cluster_id=cluster_id,
+            is_exclusive=True,
+            backend=backend,
+            model_revision=model_revision,
+        )
+        for index, cluster_id in enumerate(sorted(assignments))
+    ]
+    repository.record_media_diarization(
+        dialog_id=dialog_id,
+        job_id=job_id,
+        media_path=f"/{job_id}.wav",
+        relative_path=f"{job_id}.wav",
+        duration_seconds=float(len(activities)),
+        backend=backend,
+        model_revision=model_revision,
+        activities=activities,
+        assignments=assignments,
+    )
+
+
+def _authoritative_cluster_result(
+    cluster_id: int,
+    *,
+    assigned_speaker_id: int | None = None,
+) -> TranscriptionResult:
+    return TranscriptionResult(
+        source="remote",
+        started_at=float(cluster_id),
+        ended_at=float(cluster_id) + 2.0,
+        recognized_at=0.0,
+        language=None,
+        language_probability=None,
+        text="",
+        speaker_voiceprint=[1.0, 0.0],
+        clustering_voiceprint=[1.0, 0.0, 0.0],
+        local_cluster_id=cluster_id,
+        assigned_speaker_id=assigned_speaker_id,
+        voiceprint_quality={
+            "authoritative_local_cluster": True,
+            "is_confident_voiceprint": True,
+        },
     )
 
 

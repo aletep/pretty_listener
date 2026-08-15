@@ -7,13 +7,21 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
-from .config import DEFAULT_MODEL_SIZE, MODEL_CHOICES, data_dir
+from .config import (
+    DEFAULT_LIVE_MODEL_SIZE,
+    DEFAULT_MODEL_SIZE,
+    LIVE_MODEL_CHOICES,
+    MODEL_CHOICES,
+    data_dir,
+)
 from .summary import (
     SUMMARY_BACKEND_AUTO,
     SUMMARY_BACKENDS,
     DEFAULT_SUMMARY_API_PROVIDER,
     SUMMARY_MODEL_AUTO,
+    SUMMARY_CONTEXT_TOKENS,
     SummaryApiProfile,
+    normalize_summary_context_tokens,
     summary_api_default_profiles,
     summary_api_profile_from_mapping,
     summary_api_provider_by_id,
@@ -30,6 +38,8 @@ EXPORT_TIME_FORMATS = ("iso", "ru", "unix", "none")
 EXPORT_SPEAKER_MODES = ("name", "source", "name_source", "none")
 DEFAULT_EXPORT_FORMAT = "txt"
 DEFAULT_EXPORT_FORMATS = (DEFAULT_EXPORT_FORMAT,)
+DEFAULT_SUMMARY_EXPORT_FORMAT = "txt"
+DEFAULT_SUMMARY_EXPORT_FORMATS = (DEFAULT_SUMMARY_EXPORT_FORMAT,)
 DEFAULT_EXPORT_TIME_FORMAT = "iso"
 DEFAULT_EXPORT_SPEAKER_MODE = "name"
 HF_ROUTE_MODES = ("auto", "proxy", "direct")
@@ -62,28 +72,48 @@ LANGUAGE_MODES = (
     LANGUAGE_SPANISH,
     LANGUAGE_PORTUGUESE,
 )
+DIARIZATION_COMMUNITY = "community"
+DIARIZATION_LEGACY = "legacy"
+DIARIZATION_BACKENDS = (DIARIZATION_COMMUNITY, DIARIZATION_LEGACY)
+PROCESSING_LOCAL = "local"
+PROCESSING_CLOUD = "cloud"
+PROCESSING_LOCATIONS = (PROCESSING_LOCAL, PROCESSING_CLOUD)
 
 
 @dataclass(frozen=True)
 class TranscriptionSettings:
     model_size: str = DEFAULT_MODEL_SIZE
+    live_model_size: str = DEFAULT_LIVE_MODEL_SIZE
     device_mode: str = DEVICE_AUTO
     device_index: int | None = None
     worker_limit: int | None = None
+    diarization_backend: str = DIARIZATION_COMMUNITY
 
     def normalized(self) -> "TranscriptionSettings":
         model = self.model_size if self.model_size in MODEL_CHOICES else DEFAULT_MODEL_SIZE
+        live_model = (
+            self.live_model_size
+            if self.live_model_size in LIVE_MODEL_CHOICES
+            else DEFAULT_LIVE_MODEL_SIZE
+        )
         device_mode = self.device_mode if self.device_mode in DEVICE_MODES else DEVICE_AUTO
         device_index = _positive_int_or_none(self.device_index)
         worker_limit = _worker_limit_or_none(self.worker_limit)
+        diarization_backend = (
+            self.diarization_backend
+            if self.diarization_backend in DIARIZATION_BACKENDS
+            else DIARIZATION_COMMUNITY
+        )
         if device_mode != DEVICE_CUDA:
             device_index = None
         return replace(
             self,
             model_size=model,
+            live_model_size=live_model,
             device_mode=device_mode,
             device_index=device_index,
             worker_limit=worker_limit,
+            diarization_backend=diarization_backend,
         )
 
 
@@ -126,6 +156,19 @@ class UiSettings:
 
 
 @dataclass(frozen=True)
+class ProcessingSettings:
+    location: str = PROCESSING_LOCAL
+
+    def normalized(self) -> "ProcessingSettings":
+        location = (
+            self.location
+            if self.location in PROCESSING_LOCATIONS
+            else PROCESSING_LOCAL
+        )
+        return replace(self, location=location)
+
+
+@dataclass(frozen=True)
 class ChatExportSettings:
     export_format: str = DEFAULT_EXPORT_FORMAT
     time_format: str = DEFAULT_EXPORT_TIME_FORMAT
@@ -157,6 +200,28 @@ class ChatExportSettings:
 
 
 @dataclass(frozen=True)
+class SummaryExportSettings:
+    export_format: str = DEFAULT_SUMMARY_EXPORT_FORMAT
+    export_formats: tuple[str, ...] | None = None
+
+    def normalized(self) -> "SummaryExportSettings":
+        export_format = (
+            self.export_format
+            if self.export_format in EXPORT_FORMATS
+            else DEFAULT_SUMMARY_EXPORT_FORMAT
+        )
+        export_formats = _export_formats_or_default(
+            self.export_formats,
+            export_format,
+        )
+        return replace(
+            self,
+            export_format=export_formats[0],
+            export_formats=export_formats,
+        )
+
+
+@dataclass(frozen=True)
 class SummarySettings:
     backend: str = SUMMARY_BACKEND_AUTO
     model_name: str = SUMMARY_MODEL_AUTO
@@ -165,6 +230,7 @@ class SummarySettings:
     local_gguf_path: str | None = None
     api_provider: str = DEFAULT_SUMMARY_API_PROVIDER
     api_profiles: dict[str, SummaryApiProfile] | None = None
+    context_tokens: int = SUMMARY_CONTEXT_TOKENS
 
     def normalized(self) -> "SummarySettings":
         backend = self.backend if self.backend in SUMMARY_BACKENDS else SUMMARY_BACKEND_AUTO
@@ -181,6 +247,7 @@ class SummarySettings:
         local_gguf_path = _gguf_path_or_none(self.local_gguf_path)
         api_provider = summary_api_provider_by_id(self.api_provider).provider_id
         api_profiles = _summary_api_profiles_or_default(self.api_profiles)
+        context_tokens = normalize_summary_context_tokens(self.context_tokens)
         return replace(
             self,
             backend=backend,
@@ -190,6 +257,7 @@ class SummarySettings:
             local_gguf_path=local_gguf_path,
             api_provider=api_provider,
             api_profiles=api_profiles,
+            context_tokens=context_tokens,
         )
 
     def active_api_profile(self) -> SummaryApiProfile:
@@ -210,9 +278,15 @@ def load_transcription_settings(path: Path | None = None) -> TranscriptionSettin
     raw = _read_settings_payload(target)
     return TranscriptionSettings(
         model_size=str(raw.get("model_size") or DEFAULT_MODEL_SIZE),
+        live_model_size=str(
+            raw.get("live_model_size") or DEFAULT_LIVE_MODEL_SIZE
+        ),
         device_mode=str(raw.get("device_mode") or DEVICE_AUTO),
         device_index=_positive_int_or_none(raw.get("device_index")),
         worker_limit=_worker_limit_or_none(raw.get("worker_limit")),
+        diarization_backend=str(
+            raw.get("diarization_backend") or DIARIZATION_COMMUNITY
+        ),
     ).normalized()
 
 
@@ -230,6 +304,23 @@ def load_chat_export_settings(path: Path | None = None) -> ChatExportSettings:
         export_formats=export_formats,
         time_format=str(raw.get("export_time_format") or DEFAULT_EXPORT_TIME_FORMAT),
         speaker_mode=str(raw.get("export_speaker_mode") or DEFAULT_EXPORT_SPEAKER_MODE),
+    ).normalized()
+
+
+def load_summary_export_settings(path: Path | None = None) -> SummaryExportSettings:
+    target = path or settings_path()
+    raw = _read_settings_payload(target)
+    raw_formats = raw.get("summary_export_formats")
+    export_formats = (
+        tuple(str(item) for item in raw_formats)
+        if isinstance(raw_formats, list | tuple)
+        else None
+    )
+    return SummaryExportSettings(
+        export_format=str(
+            raw.get("summary_export_format") or DEFAULT_SUMMARY_EXPORT_FORMAT
+        ),
+        export_formats=export_formats,
     ).normalized()
 
 
@@ -259,6 +350,9 @@ def load_summary_settings(path: Path | None = None) -> SummarySettings:
         local_gguf_path=_gguf_path_or_none(raw.get("summary_local_gguf_path")),
         api_provider=str(raw.get("summary_api_provider") or DEFAULT_SUMMARY_API_PROVIDER),
         api_profiles=api_profiles,
+        context_tokens=normalize_summary_context_tokens(
+            raw.get("summary_context_tokens", SUMMARY_CONTEXT_TOKENS)
+        ),
     ).normalized()
 
 
@@ -274,6 +368,14 @@ def load_ui_settings(path: Path | None = None) -> UiSettings:
     ).normalized()
 
 
+def load_processing_settings(path: Path | None = None) -> ProcessingSettings:
+    target = path or settings_path()
+    raw = _read_settings_payload(target)
+    return ProcessingSettings(
+        location=str(raw.get("processing_location") or PROCESSING_LOCAL),
+    ).normalized()
+
+
 def save_transcription_settings(
     settings: TranscriptionSettings,
     path: Path | None = None,
@@ -284,9 +386,11 @@ def save_transcription_settings(
     payload.update(
         {
             "model_size": normalized.model_size,
+            "live_model_size": normalized.live_model_size,
             "device_mode": normalized.device_mode,
             "device_index": normalized.device_index,
             "worker_limit": normalized.worker_limit,
+            "diarization_backend": normalized.diarization_backend,
         }
     )
     _write_settings_payload(target, payload)
@@ -307,6 +411,24 @@ def save_chat_export_settings(
             ),
             "export_time_format": normalized.time_format,
             "export_speaker_mode": normalized.speaker_mode,
+        }
+    )
+    _write_settings_payload(target, payload)
+
+
+def save_summary_export_settings(
+    settings: SummaryExportSettings,
+    path: Path | None = None,
+) -> None:
+    normalized = settings.normalized()
+    target = path or settings_path()
+    payload = _read_settings_payload(target)
+    payload.update(
+        {
+            "summary_export_format": normalized.export_format,
+            "summary_export_formats": list(
+                normalized.export_formats or DEFAULT_SUMMARY_EXPORT_FORMATS
+            ),
         }
     )
     _write_settings_payload(target, payload)
@@ -343,6 +465,7 @@ def save_summary_settings(
             "summary_device_index": normalized.device_index,
             "summary_local_gguf_path": normalized.local_gguf_path,
             "summary_api_provider": normalized.api_provider,
+            "summary_context_tokens": normalized.context_tokens,
             "summary_api_profiles": {
                 provider: profile.to_json()
                 for provider, profile in (
@@ -364,6 +487,17 @@ def save_ui_settings(
     payload["dialog_sidebar_width"] = normalized.dialog_sidebar_width
     payload["theme_mode"] = normalized.theme_mode
     payload["language_mode"] = normalized.language_mode
+    _write_settings_payload(target, payload)
+
+
+def save_processing_settings(
+    settings: ProcessingSettings,
+    path: Path | None = None,
+) -> None:
+    normalized = settings.normalized()
+    target = path or settings_path()
+    payload = _read_settings_payload(target)
+    payload["processing_location"] = normalized.location
     _write_settings_payload(target, payload)
 
 
