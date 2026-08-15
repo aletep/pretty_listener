@@ -14,9 +14,19 @@ desktop/build/
 desktop/dist/
 desktop/packaging/vendor/ffmpeg/
 desktop/packaging/vendor/tools/
+desktop/packaging/vendor/parakeet-runtime/
+desktop/packaging/vendor/llama-cpp-cuda/
 !desktop/packaging/vendor/README.md
 frontend/node_modules/
 frontend/dist/
+
+# Local production recovery material. These files contain deployment access
+# or the passphrase needed to decrypt it and must never enter source control.
+/INDEX.md
+/WEBSITE_AGENT_PROMPT.md
+/recovery.passphrase
+/website-agent-handoff-*.tar.gz.gpg
+/release-signing-backup-*.tar.gz.gpg
 mobile/build/
 .env
 .env.*

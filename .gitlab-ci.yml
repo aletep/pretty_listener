@@ -1,0 +1,99 @@
+workflow:
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH'
+    - if: '$CI_COMMIT_TAG'
+
+stages:
+  - verify
+
+source-release-preflight:
+  stage: verify
+  tags:
+    - pretty-listener-release
+  interruptible: true
+  timeout: 45m
+  variables:
+    GIT_DEPTH: "0"
+    QT_QPA_PLATFORM: offscreen
+  script:
+    - scripts/release-preflight.sh code
+
+publication-release-preflight:
+  stage: verify
+  tags:
+    - pretty-listener-release
+  rules:
+    - if: '$CI_COMMIT_TAG'
+  needs:
+    - source-release-preflight
+  interruptible: false
+  timeout: 60m
+  variables:
+    GIT_DEPTH: "0"
+    QT_QPA_PLATFORM: offscreen
+  script:
+    - |
+      require_release_variable() {
+        if [[ -z "${!1:-}" ]]; then
+          printf 'publication-release-preflight: protected variable %s is required\n' "$1" >&2
+          exit 2
+        fi
+      }
+      [[ "${CI_COMMIT_REF_PROTECTED:-false}" == "true" ]] || {
+        printf 'publication-release-preflight: release tags must be protected\n' >&2
+        exit 2
+      }
+      require_release_variable PRETTY_LISTENER_RELEASE_BUNDLE_URL
+      require_release_variable PRETTY_LISTENER_RELEASE_BUNDLE_SHA256
+      require_release_variable PRETTY_LISTENER_RELEASE_API_BASE_URL
+      require_release_variable PRETTY_LISTENER_RELEASE_OIDC_ISSUER
+      require_release_variable PRETTY_LISTENER_ANDROID_RELEASE_CERT_SHA256
+      require_release_variable PRETTY_LISTENER_APKSIGNER
+      require_release_variable PRETTY_LISTENER_AAPT
+      RELEASE_NPM_BIN="${PRETTY_LISTENER_NPM_BIN:-$(command -v npm || true)}"
+      [[ -n "$RELEASE_NPM_BIN" && -x "$RELEASE_NPM_BIN" ]] || {
+        printf 'publication-release-preflight: npm executable is required\n' >&2
+        exit 2
+      }
+      RELEASE_UV_BIN="${PRETTY_LISTENER_UV_BIN:-$(command -v uv || true)}"
+      [[ -n "$RELEASE_UV_BIN" && -x "$RELEASE_UV_BIN" ]] || {
+        printf 'publication-release-preflight: uv executable is required\n' >&2
+        exit 2
+      }
+      export PATH="$(dirname "$RELEASE_NPM_BIN"):$PATH"
+    - RELEASE_BUNDLE_WORK="$(mktemp -d /tmp/pretty-listener-release-bundle.XXXXXX)"
+    - |
+      cleanup_release_bundle() {
+        case "${RELEASE_BUNDLE_WORK:-}" in
+          /tmp/pretty-listener-release-bundle.*)
+            rm -rf -- "$RELEASE_BUNDLE_WORK"
+            ;;
+        esac
+      }
+      trap cleanup_release_bundle EXIT INT TERM
+    - RELEASE_BUNDLE_DIR="$RELEASE_BUNDLE_WORK/verified"
+    - >-
+      "$RELEASE_UV_BIN" run --project backend --locked python scripts/fetch_release_bundle.py
+      --url "$PRETTY_LISTENER_RELEASE_BUNDLE_URL"
+      --sha256 "$PRETTY_LISTENER_RELEASE_BUNDLE_SHA256"
+      --output "$RELEASE_BUNDLE_DIR"
+    - export RELEASE_SOURCE_REVISION="$CI_COMMIT_SHA"
+    - export SOURCE_DATE_EPOCH="$(git show -s --format=%ct "$CI_COMMIT_SHA")"
+    - export RELEASE_API_BASE_URL="$PRETTY_LISTENER_RELEASE_API_BASE_URL"
+    - export RELEASE_OIDC_ISSUER="$PRETTY_LISTENER_RELEASE_OIDC_ISSUER"
+    - export RELEASE_MOBILE_CLIENT_ID="pretty-listener-mobile"
+    - export ANDROID_RELEASE_CERT_SHA256="$PRETTY_LISTENER_ANDROID_RELEASE_CERT_SHA256"
+    - export APKSIGNER="$PRETTY_LISTENER_APKSIGNER"
+    - export AAPT="$PRETTY_LISTENER_AAPT"
+    - export APK_PATH="$RELEASE_BUNDLE_DIR/android/app-release.apk"
+    - export APK_METADATA_PATH="$RELEASE_BUNDLE_DIR/android/output-metadata.json"
+    - export DESKTOP_RELEASE_DIR="$RELEASE_BUNDLE_DIR/desktop"
+    - export DESKTOP_RELEASE_MANIFEST_PATH="$RELEASE_BUNDLE_DIR/desktop/release-manifest.json"
+    - export DESKTOP_RELEASE_MANIFEST_SIGNATURE_PATH="$RELEASE_BUNDLE_DIR/desktop/desktop-release-manifest.json.sig"
+    - export DESKTOP_RELEASE_PUBLIC_KEY_PATH="$RELEASE_BUNDLE_DIR/desktop/desktop-release-public-key.pem"
+    - cd frontend/landing
+    - '"$RELEASE_NPM_BIN" ci --ignore-scripts'
+    - '"$RELEASE_NPM_BIN" run stage:downloads'
+    - cd ../..
+    - scripts/release-preflight.sh publish
