@@ -34,7 +34,32 @@
       "publicClient": true,
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
-      "redirectUris": ["pretty-listener://auth/callback", "http://127.0.0.1/*"],
+      "redirectUris": ["http://127.0.0.1:*"],
+      "attributes": {"pkce.code.challenge.method": "S256"},
+      "protocolMappers": [
+        {
+          "name": "pretty-listener-api-audience",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-audience-mapper",
+          "consentRequired": false,
+          "config": {
+            "included.client.audience": "pretty-listener-api",
+            "id.token.claim": "false",
+            "access.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
+    },
+    {
+      "clientId": "pretty-listener-mobile",
+      "name": "Pretty Listener Mobile",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://127.0.0.1:43871/"],
       "attributes": {"pkce.code.challenge.method": "S256"},
       "protocolMappers": [
         {
@@ -61,11 +86,11 @@
       "directAccessGrantsEnabled": false,
       "redirectUris": [
         "http://localhost:3000/*",
-        "http://pretty-listener.192.168.0.237.nip.io:8080/*"
+        "http://pretty-listener.local.invalid:8080/*"
       ],
       "webOrigins": [
         "http://localhost:3000",
-        "http://pretty-listener.192.168.0.237.nip.io:8080"
+        "http://pretty-listener.local.invalid:8080"
       ],
       "attributes": {"pkce.code.challenge.method": "S256"},
       "protocolMappers": [

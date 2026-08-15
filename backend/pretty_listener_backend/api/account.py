@@ -13,24 +13,47 @@ from pretty_listener_backend.db.models import Device, UserProfile
 from pretty_listener_backend.domain.schemas import (
     DeviceCreate,
     DeviceRead,
+    MeRead,
+    UsageRead,
+    UserClaimsRead,
     UserProfileRead,
     UserSettingsPatch,
 )
 from pretty_listener_backend.errors import AppError, not_found
 from pretty_listener_backend.events.outbox import add_domain_change
 from pretty_listener_backend.ids import new_uuid7
+from pretty_listener_backend.usage import UsageService
 
 router = APIRouter(prefix="/v1", tags=["account"])
 
 
-@router.get("/me", response_model=UserProfileRead)
-async def me(session: SessionDep, user: CurrentUserDep) -> UserProfile:
+@router.get("/me", response_model=MeRead)
+async def me(
+    session: SessionDep,
+    settings: SettingsDep,
+    user: CurrentUserDep,
+) -> MeRead:
     profile = await session.scalar(
         select(UserProfile).where(UserProfile.id == user.id, UserProfile.deleted_at.is_(None))
     )
     if profile is None:
         raise not_found("User profile")
-    return profile
+    profile_data = UserProfileRead.model_validate(profile).model_dump()
+    usage = await UsageService(session, settings, user.id).read(entitlement=profile.entitlement)
+    return MeRead(
+        **profile_data,
+        claims=UserClaimsRead.model_validate(dict(user.claims)),
+        usage=usage,
+    )
+
+
+@router.get("/me/usage", response_model=UsageRead)
+async def me_usage(
+    session: SessionDep,
+    settings: SettingsDep,
+    user: CurrentUserDep,
+) -> UsageRead:
+    return await UsageService(session, settings, user.id).read()
 
 
 @router.patch("/me/settings", response_model=UserProfileRead)

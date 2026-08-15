@@ -26,6 +26,7 @@ from pretty_listener_backend.logging import configure_logging
 from pretty_listener_backend.middleware import CorrelationIdMiddleware, RateLimitMiddleware
 from pretty_listener_backend.settings import AppSettings, get_settings
 from pretty_listener_backend.storage import build_object_storage
+from pretty_listener_backend.summary import build_summary_provider
 
 
 def create_app(settings: AppSettings | None = None) -> FastAPI:
@@ -38,6 +39,7 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
         app.state.database = database
         app.state.authenticator = Authenticator(resolved_settings)
         app.state.object_storage = build_object_storage(resolved_settings)
+        app.state.summary_provider = build_summary_provider(resolved_settings)
         app.state.event_bus = build_event_bus(resolved_settings)
         app.state.redis = (
             Redis.from_url(resolved_settings.redis_url, decode_responses=True)
@@ -72,8 +74,13 @@ def create_app(settings: AppSettings | None = None) -> FastAPI:
             allow_origins=resolved_settings.cors_allowed_origins,
             allow_credentials=True,
             allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-            allow_headers=["Authorization", "Content-Type", "X-Correlation-ID"],
-            expose_headers=["X-Correlation-ID"],
+            allow_headers=[
+                "Authorization",
+                "Content-Type",
+                "Idempotency-Key",
+                "X-Correlation-ID",
+            ],
+            expose_headers=["Idempotent-Replayed", "X-Correlation-ID"],
         )
     app.add_exception_handler(AppError, app_error_handler)  # type: ignore[arg-type]
     app.include_router(health_router)

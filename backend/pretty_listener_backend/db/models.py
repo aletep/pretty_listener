@@ -193,6 +193,11 @@ class DialogSummary(UUIDPrimaryKeyMixin, OwnedMixin, VersionedMixin, Base):
     __tablename__ = "dialog_summary"
     __table_args__ = (
         Index("ix_dialog_summary_owner_dialog", "owner_id", "dialog_id", "created_at"),
+        UniqueConstraint(
+            "owner_id",
+            "idempotency_key",
+            name="uq_dialog_summary_owner_idempotency_key",
+        ),
     )
 
     dialog_id: Mapped[UUID] = mapped_column(
@@ -204,14 +209,13 @@ class DialogSummary(UUIDPrimaryKeyMixin, OwnedMixin, VersionedMixin, Base):
     text: Mapped[str] = mapped_column(Text, nullable=False)
     source_utterance_count: Mapped[int] = mapped_column(Integer, nullable=False)
     completed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    idempotency_key: Mapped[str | None] = mapped_column(String(255))
+    request_sha256: Mapped[str | None] = mapped_column(String(64))
 
 
 class SyncChange(UUIDPrimaryKeyMixin, OwnedMixin, TimestampMixin, Base):
     __tablename__ = "sync_change"
-    __table_args__ = (
-        UniqueConstraint("cursor"),
-        Index("ix_sync_change_owner_cursor", "owner_id", "cursor"),
-    )
+    __table_args__ = (Index("ix_sync_change_owner_cursor", "owner_id", "cursor"),)
 
     cursor: Mapped[int] = mapped_column(CURSOR_TYPE, primary_key=True, autoincrement=True)
     id: Mapped[UUID] = mapped_column(
@@ -425,10 +429,7 @@ class ProcessedEvent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
 
 class RealtimeEvent(UUIDPrimaryKeyMixin, OwnedMixin, TimestampMixin, Base):
     __tablename__ = "realtime_event"
-    __table_args__ = (
-        UniqueConstraint("cursor"),
-        Index("ix_realtime_event_owner_cursor", "owner_id", "cursor"),
-    )
+    __table_args__ = (Index("ix_realtime_event_owner_cursor", "owner_id", "cursor"),)
 
     cursor: Mapped[int] = mapped_column(CURSOR_TYPE, primary_key=True, autoincrement=True)
     id: Mapped[UUID] = mapped_column(
@@ -446,11 +447,17 @@ class UsageLedger(UUIDPrimaryKeyMixin, OwnedMixin, TimestampMixin, Base):
     transcription_session_id: Mapped[UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey("transcription_session.id", ondelete="SET NULL")
     )
+    dialog_summary_id: Mapped[UUID | None] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("dialog_summary.id", ondelete="SET NULL")
+    )
+    operation: Mapped[str] = mapped_column(String(32), default="transcription", nullable=False)
     provider_name: Mapped[str] = mapped_column(String(255), nullable=False)
     model: Mapped[str | None] = mapped_column(String(255))
     seconds: Mapped[float] = mapped_column(Float, default=0, nullable=False)
     requests: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
     input_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    input_tokens: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    output_tokens: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     estimated_cost: Mapped[Decimal | None] = mapped_column(Numeric(16, 6))
 
 

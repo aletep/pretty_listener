@@ -8,6 +8,7 @@ from datetime import timedelta
 from typing import Any, cast
 from uuid import UUID
 
+from pydantic import ValidationError
 from sqlalchemy import func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -120,27 +121,55 @@ class TranscriptionWorker:
                     async with asyncio.timeout(candidate.timeout_seconds):
                         result = await candidate.provider.transcribe(request)
                 except Exception as exc:
-                    last_error = exc
+                    invalid_result = isinstance(exc, ValidationError)
+                    public_message = (
+                        "The provider result does not satisfy the transcription contract"
+                        if invalid_result
+                        else str(exc)
+                    )
+                    last_error = RuntimeError(public_message) if invalid_result else exc
                     still_owned = await self._fail_attempt(
                         envelope,
                         token,
                         attempt_id,
                         type(exc).__name__,
-                        str(exc),
+                        public_message,
                         round((time.perf_counter() - started) * 1000),
                     )
                     if not still_owned:
                         return await self._await_terminal(envelope)
                     continue
-                return await self._persist_result(
-                    envelope,
-                    token,
-                    attempt_id,
-                    candidate.name,
-                    candidate.model,
-                    result,
-                    round((time.perf_counter() - started) * 1000),
-                )
+                latency_ms = round((time.perf_counter() - started) * 1000)
+                try:
+                    return await self._persist_result(
+                        envelope,
+                        token,
+                        attempt_id,
+                        candidate.name,
+                        candidate.model,
+                        result,
+                        latency_ms,
+                    )
+                except ValidationError as exc:
+                    # Provider output is untrusted. A response which cannot fit
+                    # the persisted domain contract is a terminal provider
+                    # failure, not a malformed Kafka event. Mark it explicitly so
+                    # the chunk and retained audio are not stranded after a DLQ
+                    # commit by the outer consumer.
+                    last_error = RuntimeError(
+                        "The provider result does not satisfy the transcription contract"
+                    )
+                    still_owned = await self._fail_attempt(
+                        envelope,
+                        token,
+                        attempt_id,
+                        type(exc).__name__,
+                        "The provider result does not satisfy the transcription contract",
+                        latency_ms,
+                    )
+                    if not still_owned:
+                        return await self._await_terminal(envelope)
+                    continue
 
         return await self._mark_final_failure(
             envelope,

@@ -10,10 +10,18 @@ from .base import ProviderCapabilities, ProviderHealth, ProviderRequest, Provide
 class OpenAICompatibleProvider:
     """Adapter skeleton for OpenAI-compatible audio transcription endpoints."""
 
-    def __init__(self, endpoint: str, model: str, api_key: str) -> None:
+    def __init__(
+        self,
+        endpoint: str,
+        model: str,
+        api_key: str,
+        *,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
         self.endpoint = endpoint.rstrip("/")
         self.model = model
         self._api_key = api_key
+        self._transport = transport
 
     def capabilities(self) -> ProviderCapabilities:
         return ProviderCapabilities(
@@ -27,13 +35,19 @@ class OpenAICompatibleProvider:
     async def healthcheck(self) -> ProviderHealth:
         started = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=5.0) as client:
+            async with httpx.AsyncClient(timeout=5.0, transport=self._transport) as client:
                 response = await client.get(
                     f"{self.endpoint}/models",
                     headers={"Authorization": f"Bearer {self._api_key}"},
                 )
                 response.raise_for_status()
-        except httpx.HTTPError as exc:
+                body = response.json()
+                models = body.get("data") if isinstance(body, dict) else None
+                if not isinstance(models, list) or not any(
+                    isinstance(item, dict) and item.get("id") == self.model for item in models
+                ):
+                    raise ValueError("Configured model is absent from provider catalog")
+        except (httpx.HTTPError, ValueError) as exc:
             return ProviderHealth(healthy=False, detail=type(exc).__name__)
         return ProviderHealth(
             healthy=True,

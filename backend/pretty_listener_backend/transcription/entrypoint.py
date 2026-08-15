@@ -4,11 +4,13 @@ import asyncio
 import json
 import signal
 from datetime import UTC, datetime
+from typing import Any
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from pydantic import ValidationError
 
 from pretty_listener_backend.db import Database
+from pretty_listener_backend.events.contracts import ChunkQueuedPayload, EventEnvelope
 from pretty_listener_backend.events.kafka import kafka_client_kwargs
 from pretty_listener_backend.logging import configure_logging, get_logger
 from pretty_listener_backend.providers import ProviderRouter
@@ -58,8 +60,13 @@ async def worker_main(settings: AppSettings | None = None) -> None:
             for partition, messages in batch.items():
                 for message in messages:
                     try:
-                        raw_event = json.loads(message.value.decode("utf-8"))
-                        await worker.process(raw_event)
+                        raw_event: dict[str, Any] = json.loads(message.value.decode("utf-8"))
+                        # Validate the wire envelope before handing it to the worker.
+                        # Only malformed Kafka input belongs in the DLQ; a
+                        # ValidationError raised later while persisting a provider
+                        # result must remain retryable instead of committing and
+                        # stranding the claimed chunk forever.
+                        EventEnvelope[ChunkQueuedPayload].model_validate(raw_event)
                     except (json.JSONDecodeError, UnicodeDecodeError, ValidationError) as exc:
                         await producer.send_and_wait(
                             resolved.kafka_deadletter_topic,
@@ -77,6 +84,9 @@ async def worker_main(settings: AppSettings | None = None) -> None:
                             key=message.key,
                         )
                         await consumer.commit()
+                        continue
+                    try:
+                        await worker.process(raw_event)
                     except Exception as exc:
                         get_logger().exception(
                             "transcription_event_retry_scheduled",

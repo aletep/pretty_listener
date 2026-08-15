@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import Annotated
 from uuid import UUID
 
-from fastapi import APIRouter, Query, Request, Response, status
+from fastapi import APIRouter, Header, Query, Request, Response, status
 
 from pretty_listener_backend.api.dependencies import SessionDep, SettingsDep
 from pretty_listener_backend.auth.dependencies import CurrentUserDep
@@ -18,11 +18,13 @@ from pretty_listener_backend.domain.schemas import (
     SpeakerPatch,
     SpeakerRead,
     SummaryCreate,
+    SummaryJobCreate,
     SummaryRead,
     UtteranceCreate,
     UtteranceRead,
 )
 from pretty_listener_backend.domain.service import DomainService
+from pretty_listener_backend.summary import SummaryJobService
 
 router = APIRouter(prefix="/v1", tags=["domain"])
 
@@ -220,3 +222,31 @@ async def create_summary(
     user: CurrentUserDep,
 ) -> DialogSummary:
     return await service(request, session, settings, user).create_summary(dialog_id, data)
+
+
+@router.post(
+    "/dialogs/{dialog_id}/summary-jobs",
+    response_model=SummaryRead,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_summary_job(
+    dialog_id: UUID,
+    data: SummaryJobCreate,
+    request: Request,
+    response: Response,
+    session: SessionDep,
+    settings: SettingsDep,
+    user: CurrentUserDep,
+    idempotency_key: Annotated[str | None, Header(alias="Idempotency-Key")] = None,
+) -> DialogSummary:
+    summary, replayed = await SummaryJobService(
+        session,
+        settings,
+        request.app.state.summary_provider,
+        user.id,
+        request.state.correlation_id,
+    ).generate(dialog_id, data, idempotency_key=idempotency_key)
+    if replayed:
+        response.status_code = status.HTTP_200_OK
+        response.headers["Idempotent-Replayed"] = "true"
+    return summary

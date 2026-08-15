@@ -41,7 +41,7 @@ spec:
     spec:
       containers:
         - name: postgres
-          image: postgres:16-alpine
+          image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
           env:
             - name: POSTGRES_DB
               value: pretty_listener
@@ -112,7 +112,7 @@ spec:
     spec:
       containers:
         - name: kafka
-          image: apache/kafka:3.9.0
+          image: apache/kafka:3.9.0@sha256:fbc7d7c428e3755cf36518d4976596002477e4c052d1f80b5b9eafd06d0fff2f
           env:
             - name: KAFKA_NODE_ID
               value: "1"
@@ -202,7 +202,7 @@ spec:
     spec:
       containers:
         - name: minio
-          image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+          image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z@sha256:a1ea29fa28355559ef137d71fc570e508a214ec84ff8083e39bc5428980b015e
           args: ["server", "/data", "--console-address", ":9001"]
           env:
             - name: MINIO_ROOT_USER
@@ -256,7 +256,7 @@ spec:
       restartPolicy: OnFailure
       containers:
         - name: configure
-          image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z
+          image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z@sha256:aead63c77f9db9107f1696fb08ecb0faeda23729cde94b0f663edf4fe09728e3
           command: ["/bin/sh", "-c"]
           args:
             - >-
@@ -295,7 +295,7 @@ spec:
     spec:
       containers:
         - name: redis
-          image: redis:7.4-alpine
+          image: redis:7.4-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
           args: ["redis-server", "--appendonly", "yes"]
           ports:
             - name: redis
@@ -324,7 +324,7 @@ metadata:
   namespace: pretty-listener-system
 data:
   pretty-listener-realm.json: |
-    {"realm":"pretty-listener","enabled":true,"displayName":"Pretty Listener","registrationAllowed":true,"loginWithEmailAllowed":true,"duplicateEmailsAllowed":false,"resetPasswordAllowed":true,"roles":{"realm":[{"name":"user","description":"Pretty Listener user"},{"name":"support","description":"Support operator"},{"name":"platform_admin","description":"Platform administrator"}]},"defaultRole":{"name":"default-roles-pretty-listener","composite":true,"composites":{"realm":["user"]}},"clients":[{"clientId":"pretty-listener-api","name":"Pretty Listener API","enabled":true,"protocol":"openid-connect","bearerOnly":true},{"clientId":"pretty-listener-desktop","name":"Pretty Listener Desktop","enabled":true,"protocol":"openid-connect","publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["pretty-listener://auth/callback","http://127.0.0.1/*"],"attributes":{"pkce.code.challenge.method":"S256"},"protocolMappers":[{"name":"pretty-listener-api-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","consentRequired":false,"config":{"included.client.audience":"pretty-listener-api","id.token.claim":"false","access.token.claim":"true","introspection.token.claim":"true"}}]},{"clientId":"pretty-listener-web","name":"Pretty Listener Web","enabled":true,"protocol":"openid-connect","publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://localhost:3000/*","http://pretty-listener.192.168.0.237.nip.io:8080/*"],"webOrigins":["http://localhost:3000","http://pretty-listener.192.168.0.237.nip.io:8080"],"attributes":{"pkce.code.challenge.method":"S256"},"protocolMappers":[{"name":"pretty-listener-api-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","consentRequired":false,"config":{"included.client.audience":"pretty-listener-api","id.token.claim":"false","access.token.claim":"true","introspection.token.claim":"true"}}]}]}
+    {"realm":"pretty-listener","enabled":true,"displayName":"Pretty Listener","registrationAllowed":true,"loginWithEmailAllowed":true,"duplicateEmailsAllowed":false,"resetPasswordAllowed":true,"roles":{"realm":[{"name":"user","description":"Pretty Listener user"},{"name":"support","description":"Support operator"},{"name":"platform_admin","description":"Platform administrator"}]},"defaultRole":{"name":"default-roles-pretty-listener","composite":true,"composites":{"realm":["user"]}},"clients":[{"clientId":"pretty-listener-api","name":"Pretty Listener API","enabled":true,"protocol":"openid-connect","bearerOnly":true},{"clientId":"pretty-listener-desktop","name":"Pretty Listener Desktop","enabled":true,"protocol":"openid-connect","publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://127.0.0.1:*"],"attributes":{"pkce.code.challenge.method":"S256"},"protocolMappers":[{"name":"pretty-listener-api-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","consentRequired":false,"config":{"included.client.audience":"pretty-listener-api","id.token.claim":"false","access.token.claim":"true","introspection.token.claim":"true"}}]},{"clientId":"pretty-listener-mobile","name":"Pretty Listener Mobile","enabled":true,"protocol":"openid-connect","publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://127.0.0.1:43871/"],"attributes":{"pkce.code.challenge.method":"S256"},"protocolMappers":[{"name":"pretty-listener-api-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","consentRequired":false,"config":{"included.client.audience":"pretty-listener-api","id.token.claim":"false","access.token.claim":"true","introspection.token.claim":"true"}}]},{"clientId":"pretty-listener-web","name":"Pretty Listener Web","enabled":true,"protocol":"openid-connect","publicClient":true,"standardFlowEnabled":true,"directAccessGrantsEnabled":false,"redirectUris":["http://localhost:3000/*","http://pretty-listener.local.invalid:8080/*"],"webOrigins":["http://localhost:3000","http://pretty-listener.local.invalid:8080"],"attributes":{"pkce.code.challenge.method":"S256"},"protocolMappers":[{"name":"pretty-listener-api-audience","protocol":"openid-connect","protocolMapper":"oidc-audience-mapper","consentRequired":false,"config":{"included.client.audience":"pretty-listener-api","id.token.claim":"false","access.token.claim":"true","introspection.token.claim":"true"}}]}]}
 ---
 apiVersion: v1
 kind: Service
@@ -355,7 +355,7 @@ spec:
     spec:
       containers:
         - name: keycloak
-          image: quay.io/keycloak/keycloak:26.2.5
+          image: quay.io/keycloak/keycloak:26.2.5@sha256:4883630ef9db14031cde3e60700c9a9a8eaf1b5c24db1589d6a2d43de38ba2a9
           args: ["start-dev", "--import-realm"]
           env:
             - name: KC_BOOTSTRAP_ADMIN_USERNAME

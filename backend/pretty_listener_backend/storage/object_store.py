@@ -47,6 +47,8 @@ class ObjectStorage(Protocol):
 
     async def delete(self, key: str) -> None: ...
 
+    async def healthcheck(self) -> None: ...
+
 
 class InMemoryObjectStorage:
     def __init__(self) -> None:
@@ -113,6 +115,9 @@ class InMemoryObjectStorage:
         self.objects.pop(key, None)
         self.content_types.pop(key, None)
         self.object_metadata.pop(key, None)
+
+    async def healthcheck(self) -> None:
+        return None
 
 
 class S3ObjectStorage:
@@ -203,6 +208,9 @@ class S3ObjectStorage:
 
     async def delete(self, key: str) -> None:
         await asyncio.to_thread(self._client.delete_object, Bucket=self.bucket, Key=key)
+
+    async def healthcheck(self) -> None:
+        await asyncio.to_thread(self._client.head_bucket, Bucket=self.bucket)
 
 
 def build_object_storage(settings: AppSettings) -> ObjectStorage:

@@ -10,7 +10,7 @@ spec:
         - name: keycloak
           env:
             - name: KC_HOSTNAME
-              value: http://auth.pretty-listener.192.168.0.237.nip.io:8080
+              value: http://auth.pretty-listener.local.invalid:8080
             - name: KC_PROXY_HEADERS
               value: xforwarded
             - name: KC_HTTP_ENABLED

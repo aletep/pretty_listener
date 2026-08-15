@@ -18,9 +18,9 @@ class ProviderConfigCreate(AdminModel):
     model: str | None = Field(default=None, max_length=255)
     capabilities: dict[str, Any] = Field(default_factory=dict)
     enabled: bool = True
-    secret_namespace: str | None = Field(default=None, max_length=255)
-    secret_name: str | None = Field(default=None, max_length=255)
-    secret_key: str | None = Field(default=None, max_length=255)
+    secret_namespace: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$")
+    secret_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$")
+    secret_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$")
 
     @model_validator(mode="after")
     def validate_secret_reference(self) -> ProviderConfigCreate:
@@ -39,9 +39,9 @@ class ProviderConfigPatch(AdminModel):
     model: str | None = Field(default=None, max_length=255)
     capabilities: dict[str, Any] | None = None
     enabled: bool | None = None
-    secret_namespace: str | None = Field(default=None, max_length=255)
-    secret_name: str | None = Field(default=None, max_length=255)
-    secret_key: str | None = Field(default=None, max_length=255)
+    secret_namespace: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$")
+    secret_name: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$")
+    secret_key: str | None = Field(default=None, pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$")
 
 
 class ProviderConfigRead(AdminModel):

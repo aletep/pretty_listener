@@ -1,6 +1,9 @@
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling==1.27.0"]
 build-backend = "hatchling.build"
+
+[dependency-groups]
+build = ["hatchling==1.27.0"]
 
 [project]
 name = "pretty-listener-backend"
@@ -11,6 +14,7 @@ requires-python = ">=3.11"
 license = { text = "Proprietary" }
 dependencies = [
     "aiokafka>=0.12.0,<1",
+    "aiosqlite>=0.20,<1",
     "alembic>=1.14,<2",
     "asyncpg>=0.30,<1",
     "boto3>=1.35,<2",
@@ -30,7 +34,6 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "aiosqlite>=0.20,<1",
     "httpx2>=2.9,<3",
     "mypy>=1.14,<2",
     "pytest>=9.0.3,<10",
@@ -46,6 +49,7 @@ pretty-listener-api = "pretty_listener_backend.main:run"
 pretty-listener-worker = "pretty_listener_backend.transcription.entrypoint:run"
 pretty-listener-outbox = "pretty_listener_backend.events.entrypoint:run"
 pretty-listener-cleanup = "pretty_listener_backend.cleanup.entrypoint:run"
+pretty-listener-bootstrap-provider = "pretty_listener_backend.providers.bootstrap:run"
 
 [tool.hatch.build.targets.wheel]
 packages = ["pretty_listener_backend"]

@@ -22,7 +22,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: outbox
-          image: ghcr.io/example/pretty-listener-backend:latest
+          image: pretty-listener-backend.invalid/repository@sha256:0000000000000000000000000000000000000000000000000000000000000000
           command: ["pretty-listener-outbox"]
           envFrom:
             - configMapRef:
@@ -46,4 +46,3 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: ["ALL"]
-

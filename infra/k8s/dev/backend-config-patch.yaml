@@ -10,6 +10,10 @@ data:
   AUTH_JWKS_URL: http://keycloak.pretty-listener-system.svc.cluster.local:8080/realms/pretty-listener/protocol/openid-connect/certs
   S3_ENDPOINT_URL: http://minio.pretty-listener-data.svc.cluster.local:9000
   S3_PUBLIC_ENDPOINT_URL: http://localhost:9000
+  S3_BUCKET: pretty-listener-audio
+  SUMMARY_PROVIDER: mock
+  SUMMARY_MODEL: deterministic-summary
+  BOOTSTRAP_PROVIDER_ENABLED: "false"
   KAFKA_BOOTSTRAP_SERVERS: kafka.pretty-listener-data.svc.cluster.local:9092
   KAFKA_SECURITY_PROTOCOL: PLAINTEXT
   REDIS_URL: redis://redis.pretty-listener-data.svc.cluster.local:6379/0

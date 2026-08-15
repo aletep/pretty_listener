@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import hashlib
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
@@ -17,7 +17,6 @@ from pretty_listener_backend.db.models import (
     SyncOutbox,
     TranscriptionAttempt,
     TranscriptionSession,
-    UserProfile,
     Utterance,
 )
 from pretty_listener_backend.errors import AppError, not_found
@@ -26,6 +25,7 @@ from pretty_listener_backend.events.outbox import add_outbox_event, add_realtime
 from pretty_listener_backend.ids import new_uuid7
 from pretty_listener_backend.settings import AppSettings
 from pretty_listener_backend.storage import ObjectStorage, PresignedUpload
+from pretty_listener_backend.usage import UsageService
 
 from .schemas import (
     ChunkPrepare,
@@ -54,6 +54,10 @@ class TranscriptionService:
         self.correlation_id = correlation_id
 
     async def create_session(self, data: SessionCreate) -> TranscriptionSession:
+        # Serialize the count-and-insert decision across API processes. Without
+        # this account-row lock, concurrent requests can all observe the same
+        # count below the limit and exceed it together.
+        await UsageService(self.session, self.settings, self.owner_id).lock_owner()
         active = await self.session.scalar(
             select(func.count(TranscriptionSession.id)).where(
                 TranscriptionSession.owner_id == self.owner_id,
@@ -95,13 +99,19 @@ class TranscriptionService:
         )
         return transcription_session
 
-    async def get_session(self, session_id: UUID) -> TranscriptionSession:
-        transcription_session = await self.session.scalar(
-            select(TranscriptionSession).where(
-                TranscriptionSession.id == session_id,
-                TranscriptionSession.owner_id == self.owner_id,
-            )
+    async def get_session(
+        self,
+        session_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> TranscriptionSession:
+        statement = select(TranscriptionSession).where(
+            TranscriptionSession.id == session_id,
+            TranscriptionSession.owner_id == self.owner_id,
         )
+        if for_update:
+            statement = statement.with_for_update().execution_options(populate_existing=True)
+        transcription_session = await self.session.scalar(statement)
         if transcription_session is None:
             raise not_found("Transcription session")
         return transcription_session
@@ -109,7 +119,7 @@ class TranscriptionService:
     async def prepare_chunk(
         self, session_id: UUID, data: ChunkPrepare
     ) -> tuple[AudioChunk, PresignedUpload]:
-        transcription_session = await self.get_session(session_id)
+        transcription_session = await self.get_session(session_id, for_update=True)
         if transcription_session.state != "accepting":
             raise AppError(
                 "SESSION_NOT_ACCEPTING_CHUNKS",
@@ -151,6 +161,24 @@ class TranscriptionService:
                     "CHUNK_SEQUENCE_CONFLICT",
                     "The sequence number is already assigned to another chunk",
                     status_code=409,
+                )
+            mismatched_fields = self._chunk_prepare_mismatched_fields(chunk, data)
+            if mismatched_fields:
+                raise AppError(
+                    "CHUNK_PREPARE_MISMATCH",
+                    "The sequence number was already prepared with different metadata",
+                    status_code=409,
+                    details={"mismatched_fields": mismatched_fields},
+                )
+            if chunk.state != "prepared":
+                # Never mint another upload URL for an object which has already
+                # been accepted. Otherwise a replayed prepare request could
+                # overwrite audio while a worker is reading it.
+                raise AppError(
+                    "CHUNK_UPLOAD_ALREADY_COMPLETED",
+                    "The chunk upload was already confirmed",
+                    status_code=409,
+                    details={"chunk_state": chunk.state},
                 )
         else:
             entity_id = data.id or new_uuid7()
@@ -227,7 +255,6 @@ class TranscriptionService:
                 status_code=413,
                 details={"max_bytes": self.settings.max_audio_chunk_bytes},
             )
-        await self._require_audio_quota(data.size_bytes)
         metadata = await self.storage.head(chunk.object_key)
         if metadata.size_bytes != data.size_bytes:
             raise AppError(
@@ -244,6 +271,26 @@ class TranscriptionService:
                     "The uploaded object SHA-256 does not match the confirmation",
                     status_code=409,
                 )
+        # Re-read both mutable records under row locks after object-store I/O.
+        # This makes a concurrent retry idempotent and serializes count updates
+        # with finish/cancel and other chunks in the same session.
+        transcription_session = await self.get_session(session_id, for_update=True)
+        chunk = await self._get_chunk(session_id, chunk_id, for_update=True)
+        if chunk.state != "prepared":
+            if chunk.sha256 == normalized_hash and chunk.size_bytes == data.size_bytes:
+                return chunk, None
+            raise AppError(
+                "CHUNK_UPLOAD_ALREADY_COMPLETED",
+                "The chunk upload was already confirmed with different metadata",
+                status_code=409,
+            )
+        if transcription_session.state != "accepting":
+            raise AppError(
+                "SESSION_NOT_ACCEPTING_CHUNKS",
+                "The transcription session no longer accepts chunks",
+                status_code=409,
+            )
+        await self._require_audio_quota(data.size_bytes)
         now = utc_now()
         chunk.sha256 = normalized_hash
         chunk.size_bytes = data.size_bytes
@@ -296,7 +343,7 @@ class TranscriptionService:
         return chunk, outbox
 
     async def finish(self, session_id: UUID) -> TranscriptionSession:
-        transcription_session = await self.get_session(session_id)
+        transcription_session = await self.get_session(session_id, for_update=True)
         if transcription_session.state in {"completed", "failed", "cancelled"}:
             return transcription_session
         now = utc_now()
@@ -336,7 +383,7 @@ class TranscriptionService:
         return transcription_session
 
     async def cancel(self, session_id: UUID) -> tuple[TranscriptionSession, int]:
-        transcription_session = await self.get_session(session_id)
+        transcription_session = await self.get_session(session_id, for_update=True)
         if transcription_session.state == "cancelled":
             return transcription_session, 0
         if transcription_session.state in {"completed", "failed"}:
@@ -485,39 +532,50 @@ class TranscriptionService:
             terminal_at=transcription_session.terminal_at,
         )
 
-    async def _get_chunk(self, session_id: UUID, chunk_id: UUID) -> AudioChunk:
-        chunk = await self.session.scalar(
-            select(AudioChunk).where(
-                AudioChunk.id == chunk_id,
-                AudioChunk.session_id == session_id,
-                AudioChunk.owner_id == self.owner_id,
-            )
+    async def _get_chunk(
+        self,
+        session_id: UUID,
+        chunk_id: UUID,
+        *,
+        for_update: bool = False,
+    ) -> AudioChunk:
+        statement = select(AudioChunk).where(
+            AudioChunk.id == chunk_id,
+            AudioChunk.session_id == session_id,
+            AudioChunk.owner_id == self.owner_id,
         )
+        if for_update:
+            statement = statement.with_for_update().execution_options(populate_existing=True)
+        chunk = await self.session.scalar(statement)
         if chunk is None:
             raise not_found("Audio chunk")
         return chunk
 
     async def _require_audio_quota(self, incoming_bytes: int) -> None:
-        entitlement = await self.session.scalar(
-            select(UserProfile.entitlement).where(UserProfile.id == self.owner_id)
-        )
-        if entitlement != "free":
-            return
-        now = datetime.now(UTC)
-        month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
-        used = await self.session.scalar(
-            select(func.sum(AudioChunk.size_bytes)).where(
-                AudioChunk.owner_id == self.owner_id,
-                AudioChunk.uploaded_at >= month_start,
-            )
-        )
-        if int(used or 0) + incoming_bytes > self.settings.free_monthly_audio_bytes:
-            raise AppError(
-                "MONTHLY_AUDIO_QUOTA_EXCEEDED",
-                "The monthly audio quota has been reached",
-                status_code=429,
-                details={"limit_bytes": self.settings.free_monthly_audio_bytes},
-            )
+        await UsageService(
+            self.session,
+            self.settings,
+            self.owner_id,
+        ).require_audio_capacity(incoming_bytes)
+
+    @staticmethod
+    def _chunk_prepare_mismatched_fields(
+        chunk: AudioChunk,
+        data: ChunkPrepare,
+    ) -> list[str]:
+        comparisons = {
+            "source": chunk.source == data.source,
+            "device_name": chunk.device_name == data.device_name,
+            "audio_started_at": as_utc(chunk.audio_started_at) == data.audio_started_at,
+            "audio_ended_at": as_utc(chunk.audio_ended_at) == data.audio_ended_at,
+            "speaker_id": chunk.speaker_id == data.speaker_id,
+            "local_cluster_id": chunk.local_cluster_id == data.local_cluster_id,
+            "codec": chunk.codec == data.codec,
+            "content_type": chunk.content_type == data.content_type,
+            "sample_rate": chunk.sample_rate == data.sample_rate,
+            "channels": chunk.channels == data.channels,
+        }
+        return [name for name, matches in comparisons.items() if not matches]
 
     def _object_key(
         self,

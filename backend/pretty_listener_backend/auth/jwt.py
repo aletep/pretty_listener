@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -13,6 +14,16 @@ from pretty_listener_backend.errors import AppError
 from pretty_listener_backend.settings import AppSettings
 
 ALLOWED_ROLES = frozenset({"user", "support", "platform_admin"})
+SAFE_PROFILE_CLAIMS = frozenset(
+    {"name", "email", "preferred_username", "picture", "email_verified"}
+)
+
+
+@dataclass(frozen=True)
+class AuthenticatedIdentity:
+    subject: str
+    roles: frozenset[str]
+    claims: dict[str, str | bool]
 
 
 class Authenticator:
@@ -23,6 +34,12 @@ class Authenticator:
         self._jwks_lock = asyncio.Lock()
 
     async def authenticate_headers(self, headers: Mapping[str, str]) -> tuple[str, frozenset[str]]:
+        identity = await self.authenticate_identity_headers(headers)
+        return identity.subject, identity.roles
+
+    async def authenticate_identity_headers(
+        self, headers: Mapping[str, str]
+    ) -> AuthenticatedIdentity:
         if self.settings.auth_mode == "development":
             subject = headers.get("x-dev-user", "").strip()
             if not subject:
@@ -33,7 +50,14 @@ class Authenticator:
                 )
             raw_roles = headers.get("x-dev-roles", "user")
             roles = frozenset(role.strip() for role in raw_roles.split(",") if role.strip())
-            return subject, roles & ALLOWED_ROLES
+            claims: dict[str, str | bool] = {
+                "preferred_username": headers.get("x-dev-username", subject).strip() or subject,
+                "name": headers.get("x-dev-name", subject).strip() or subject,
+            }
+            email = headers.get("x-dev-email", "").strip()
+            if email:
+                claims["email"] = email
+            return AuthenticatedIdentity(subject, roles & ALLOWED_ROLES, claims)
 
         authorization = headers.get("authorization", "")
         scheme, _, token = authorization.partition(" ")
@@ -43,9 +67,13 @@ class Authenticator:
                 "A bearer access token is required",
                 status_code=401,
             )
-        return await self.authenticate_access_token(token)
+        return await self.authenticate_identity_access_token(token)
 
     async def authenticate_access_token(self, token: str) -> tuple[str, frozenset[str]]:
+        identity = await self.authenticate_identity_access_token(token)
+        return identity.subject, identity.roles
+
+    async def authenticate_identity_access_token(self, token: str) -> AuthenticatedIdentity:
         if self.settings.auth_mode == "development":
             raise AppError(
                 "AUTHENTICATION_REQUIRED",
@@ -55,7 +83,11 @@ class Authenticator:
         jwks = await self._get_jwks()
         claims = self.validate_token(token, jwks)
         subject = str(claims["sub"])
-        return subject, self.extract_roles(claims)
+        return AuthenticatedIdentity(
+            subject=subject,
+            roles=self.extract_roles(claims),
+            claims=self.extract_profile_claims(claims),
+        )
 
     def validate_token(self, token: str, jwks: Mapping[str, Any]) -> dict[str, Any]:
         try:
@@ -102,6 +134,19 @@ class Authenticator:
                 if isinstance(client_roles, list):
                     roles.update(str(role) for role in client_roles)
         return frozenset(roles & ALLOWED_ROLES)
+
+    @staticmethod
+    def extract_profile_claims(claims: Mapping[str, Any]) -> dict[str, str | bool]:
+        safe: dict[str, str | bool] = {}
+        for name in SAFE_PROFILE_CLAIMS:
+            value = claims.get(name)
+            if isinstance(value, bool) and name == "email_verified":
+                safe[name] = value
+            elif isinstance(value, str):
+                normalized = value.strip()
+                if normalized:
+                    safe[name] = normalized
+        return safe
 
     async def _get_jwks(self) -> dict[str, Any]:
         now = time.monotonic()

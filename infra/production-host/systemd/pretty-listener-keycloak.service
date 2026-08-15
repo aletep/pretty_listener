@@ -1,0 +1,24 @@
+[Unit]
+Description=Pretty Listener single-host Keycloak
+Documentation=file:/opt/pretty-listener/infra/production-host/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/pretty-listener/keycloak.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+ExecStartPre=/usr/bin/test -s /etc/pretty-listener/keycloak/pretty-listener-realm.json
+ExecStartPre=/bin/sh -ec '! /usr/bin/grep -q "__GENERATE_AT_INSTALL__" /etc/pretty-listener/keycloak.env'
+ExecStartPre=/usr/bin/env podman image exists quay.io/keycloak/keycloak@sha256:4883630ef9db14031cde3e60700c9a9a8eaf1b5c24db1589d6a2d43de38ba2a9
+ExecStartPre=-/usr/bin/env podman rm --force pretty-listener-keycloak
+ExecStart=/usr/bin/env podman run --rm --name pretty-listener-keycloak --network=host --pull=never --memory=768m --memory-swap=768m --cpus=0.75 --pids-limit=256 --cap-drop=all --security-opt=no-new-privileges --stop-timeout=30 --log-driver=journald --env-file=/etc/pretty-listener/keycloak.env --env=KC_DB=dev-file --env=KC_TRANSACTION_XA_ENABLED=false --env=KC_CACHE=local --env=KC_HTTP_ENABLED=true --env=KC_HTTP_HOST=127.0.0.1 --env=KC_HTTP_PORT=18080 --env=KC_HTTP_RELATIVE_PATH=/auth --env=KC_HTTP_MANAGEMENT_HOST=127.0.0.1 --env=KC_HEALTH_ENABLED=false --env=KC_METRICS_ENABLED=false --env=KC_PROXY_HEADERS=xforwarded --env=KC_HOSTNAME=https://prettylistener.ru/auth --env=KC_HOSTNAME_STRICT=true --volume=/var/lib/pretty-listener/keycloak/h2:/opt/keycloak/data/h2:Z --volume=/etc/pretty-listener/keycloak/pretty-listener-realm.json:/opt/keycloak/data/import/pretty-listener-realm.json:ro,Z quay.io/keycloak/keycloak@sha256:4883630ef9db14031cde3e60700c9a9a8eaf1b5c24db1589d6a2d43de38ba2a9 start-dev --import-realm
+ExecStop=-/usr/bin/env podman stop --time=30 pretty-listener-keycloak
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=180s
+TimeoutStopSec=45s
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

@@ -4,6 +4,8 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 K3S="${HOME}/.local/bin/k3s"
 export KUBECONFIG="${HOME}/.config/pretty-listener/kubeconfig"
+source "${ROOT}/infra/scripts/local-environment.sh"
+pretty_listener_resolve_local_environment
 
 if [[ ! -x ${K3S} ]] || ! systemctl --user is-active --quiet pretty-listener-k3s; then
   echo "Rootless K3s is not running." >&2
@@ -27,16 +29,22 @@ fi
 
 "${K3S}" ctr --address "${containerd_socket}" --namespace k8s.io images import \
   "${HOME}/.local/share/pretty-listener/k3s/agent/images/frontend.tar"
-"${K3S}" kubectl apply -f "${ROOT}/infra/k8s/local/frontend.yaml"
-"${K3S}" kubectl apply -f "${ROOT}/infra/k8s/local/ingress.yaml"
+PRETTY_LISTENER_KUBECTL_BIN="${K3S}" "${ROOT}/infra/scripts/render-local-manifests.sh" \
+  "${ROOT}/infra/k8s/local/frontend.yaml" \
+  | "${K3S}" kubectl apply -f -
+PRETTY_LISTENER_KUBECTL_BIN="${K3S}" "${ROOT}/infra/scripts/render-local-manifests.sh" \
+  "${ROOT}/infra/k8s/local/ingress.yaml" \
+  | "${K3S}" kubectl apply -f -
+"${ROOT}/infra/scripts/reconcile-local-keycloak.sh"
 "${K3S}" kubectl -n pretty-listener-app rollout restart deployment/pretty-listener-frontend
 "${K3S}" kubectl -n pretty-listener-app rollout status \
   deployment/pretty-listener-frontend --timeout=5m
 
-url=http://pretty-listener.192.168.0.237.nip.io:8080/healthz
+url="http://${PRETTY_LISTENER_LOCAL_HOST}:8080/healthz"
 healthy=false
 for _ in $(seq 1 30); do
-  if NO_PROXY=192.168.0.237,.nip.io no_proxy=192.168.0.237,.nip.io \
+  if NO_PROXY="${PRETTY_LISTENER_LOCAL_IP},${PRETTY_LISTENER_LOCAL_HOST}" \
+    no_proxy="${PRETTY_LISTENER_LOCAL_IP},${PRETTY_LISTENER_LOCAL_HOST}" \
     wget --quiet --output-document=- "${url}"; then
     healthy=true
     break
@@ -47,4 +55,4 @@ if [[ ${healthy} != true ]]; then
   echo "Frontend health check failed: ${url}" >&2
   exit 1
 fi
-echo "Frontend deployed: http://pretty-listener.192.168.0.237.nip.io:8080/"
+echo "Frontend deployed: http://${PRETTY_LISTENER_LOCAL_HOST}:8080/"

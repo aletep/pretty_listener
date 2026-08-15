@@ -13,10 +13,18 @@ spec:
     spec:
       restartPolicy: OnFailure
       serviceAccountName: pretty-listener-api
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: migrate
-          image: ghcr.io/example/pretty-listener-backend:latest
-          command: ["alembic", "-c", "/app/alembic.ini", "upgrade", "head"]
+          image: pretty-listener-backend.invalid/repository@sha256:0000000000000000000000000000000000000000000000000000000000000000
+          command: ["/bin/sh", "-c"]
+          args:
+            - >-
+              alembic -c /app/alembic.ini upgrade head
+              && exec pretty-listener-bootstrap-provider
           envFrom:
             - configMapRef:
                 name: pretty-listener-backend
@@ -29,4 +37,8 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
-
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]

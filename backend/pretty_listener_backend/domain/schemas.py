@@ -33,6 +33,39 @@ class UserProfileRead(VersionedRead):
     entitlement: str
 
 
+class UserClaimsRead(APIModel):
+    name: str | None = None
+    email: str | None = None
+    preferred_username: str | None = None
+    picture: str | None = None
+    email_verified: bool | None = None
+
+
+class UsageMetricRead(APIModel):
+    unit: Literal["bytes", "tokens"]
+    used: int = Field(ge=0)
+    limit: int | None = Field(default=None, ge=0)
+    remaining: int | None = Field(default=None, ge=0)
+    available: bool
+    reason: str | None = None
+
+
+class UsageRead(APIModel):
+    entitlement: str
+    period_start: datetime
+    period_end: datetime
+    audio: UsageMetricRead
+    summary: UsageMetricRead
+    tokens_used: int = Field(ge=0)
+    tokens_limit: int | None = Field(default=None, ge=0)
+    tokens_remaining: int | None = Field(default=None, ge=0)
+
+
+class MeRead(UserProfileRead):
+    claims: UserClaimsRead
+    usage: UsageRead
+
+
 class UserSettingsPatch(APIModel):
     locale: str | None = Field(default=None, min_length=2, max_length=32)
     timezone: str | None = Field(default=None, min_length=1, max_length=64)
@@ -199,6 +232,21 @@ class SummaryRead(VersionedRead):
     text: str
     source_utterance_count: int
     completed_at: datetime
+
+
+class SummaryJobCreate(APIModel):
+    transcript: str = Field(min_length=1, max_length=2_000_000)
+    source_utterance_count: int | None = Field(default=None, ge=0)
+    language: str | None = Field(default=None, min_length=2, max_length=32)
+    model_label: str | None = Field(default=None, min_length=1, max_length=255)
+    prompt_version: str | None = Field(default=None, min_length=1, max_length=64)
+
+    @field_validator("transcript")
+    @classmethod
+    def non_blank_transcript(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("Transcript cannot be blank")
+        return value
 
 
 class VoiceprintConsentCreate(APIModel):

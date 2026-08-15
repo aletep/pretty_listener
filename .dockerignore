@@ -1,6 +1,14 @@
 .git/
 .github/
+/INDEX.md
+/WEBSITE_AGENT_PROMPT.md
+/recovery.passphrase
+/website-agent-handoff-*.tar.gz.gpg
+/release-signing-backup-*.tar.gz.gpg
 **/.venv/
+**/.build/
+**/.dart_tool/
+**/.gradle/
 **/__pycache__/
 **/.pytest_cache/
 **/.mypy_cache/

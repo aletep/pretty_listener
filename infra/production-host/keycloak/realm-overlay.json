@@ -1,0 +1,13 @@
+{
+  "realm": "pretty-listener",
+  "realmOverrides": {
+    "sslRequired": "external"
+  },
+  "clientOverrides": [
+    {
+      "clientId": "pretty-listener-web",
+      "redirectUris": ["https://prettylistener.ru/app/*"],
+      "webOrigins": ["https://prettylistener.ru"]
+    }
+  ]
+}

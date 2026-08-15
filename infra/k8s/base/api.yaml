@@ -22,7 +22,9 @@ spec:
           type: RuntimeDefault
       containers:
         - name: api
-          image: ghcr.io/example/pretty-listener-backend:latest
+          # Required release input: replace this sentinel with the immutable
+          # backend image digest produced by the release pipeline.
+          image: pretty-listener-backend.invalid/repository@sha256:0000000000000000000000000000000000000000000000000000000000000000
           imagePullPolicy: IfNotPresent
           ports:
             - name: http

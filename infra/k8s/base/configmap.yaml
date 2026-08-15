@@ -7,6 +7,8 @@ data:
   ENVIRONMENT: production
   LOG_LEVEL: INFO
   AUTH_MODE: keycloak
+  # Required release inputs below are sentinels and intentionally fail the
+  # backend's production validator until a deployment overlay replaces them.
   AUTH_ISSUER: https://identity.example.invalid/realms/pretty-listener
   AUTH_AUDIENCE: pretty-listener-api
   AUTH_JWKS_URL: https://identity.example.invalid/realms/pretty-listener/protocol/openid-connect/certs
@@ -16,9 +18,34 @@ data:
   OBJECT_STORAGE_BACKEND: s3
   S3_ENDPOINT_URL: https://objects.internal.example.invalid
   S3_PUBLIC_ENDPOINT_URL: https://objects.example.invalid
-  S3_BUCKET: pretty-listener-audio
+  S3_BUCKET: CHANGE_ME_BUCKET
   AUDIO_RETENTION_SECONDS: "86400"
   EVENT_BUS_BACKEND: kafka
   KAFKA_BOOTSTRAP_SERVERS: kafka.internal.example.invalid:9093
   KAFKA_SECURITY_PROTOCOL: SSL
   REDIS_URL: rediss://redis.internal.example.invalid:6380/0
+  RATE_LIMIT_REQUESTS_PER_MINUTE: "300"
+  RATE_LIMIT_ANONYMOUS_REQUESTS_PER_MINUTE: "60"
+  # Kept below the Kubernetes probe timeout; dependency probes run concurrently.
+  READINESS_TIMEOUT_SECONDS: "2"
+  READINESS_CHECK_OBJECT_STORAGE: "true"
+  READINESS_CHECK_TRANSCRIPTION_PROVIDER: "true"
+  READINESS_CHECK_SUMMARY_PROVIDER: "true"
+  # The migration job reconciles one initial STT provider and route before the
+  # API can become ready. Only a secret reference is persisted in PostgreSQL.
+  BOOTSTRAP_PROVIDER_ENABLED: "true"
+  BOOTSTRAP_PROVIDER_NAME: CHANGE_ME_NAME
+  BOOTSTRAP_PROVIDER_ENDPOINT: https://transcription.example.invalid/v1
+  BOOTSTRAP_PROVIDER_MODEL: CHANGE_ME_MODEL
+  BOOTSTRAP_PROVIDER_SECRET_NAMESPACE: CHANGE_ME_NAMESPACE
+  BOOTSTRAP_PROVIDER_SECRET_NAME: CHANGE_ME_NAME
+  BOOTSTRAP_PROVIDER_SECRET_KEY: CHANGE_ME_KEY
+  BOOTSTRAP_ROUTE_NAME: CHANGE_ME_ROUTE
+  SUMMARY_PROVIDER: openai_compatible
+  SUMMARY_ENDPOINT_URL: https://summary.internal.example.invalid/v1
+  SUMMARY_MODEL: CHANGE_ME
+  SUMMARY_MODEL_LABEL: Pretty Listener Cloud
+  SUMMARY_PROMPT_VERSION: desktop-full-transcript-v1
+  SUMMARY_MAX_TRANSCRIPT_CHARS: "1000000"
+  SUMMARY_MAX_OUTPUT_TOKENS: "2048"
+  FREE_MONTHLY_SUMMARY_TOKENS: "250000"

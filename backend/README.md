@@ -55,3 +55,39 @@ The default `AUTH_MODE=keycloak` is secure. Development headers are accepted onl
 when `AUTH_MODE=development`; use `X-Dev-User` and optionally `X-Dev-Roles` locally.
 No password, refresh token, provider API key, raw voiceprint, or presigned query string
 is stored in application logs or PostgreSQL.
+
+## Desktop cloud-processing contract
+
+All endpoints below require a Keycloak access token for audience
+`pretty-listener-api`.
+
+- `GET /v1/me` returns the existing profile fields plus safe OIDC `claims` and a
+  current monthly `usage` snapshot.
+- `GET /v1/me/usage` returns audio usage in bytes and summary usage in tokens,
+  including `used`, `limit`, `remaining`, `available`, and the UTC billing-period
+  boundary. `tokens_remaining` is a convenience alias for the summary balance.
+- `POST /v1/dialogs/{dialog_id}/summary-jobs` accepts the complete transcript in one
+  request and returns a persisted `SummaryRead`. Send a stable `Idempotency-Key`
+  header when retrying the same request.
+
+Example summary request:
+
+```json
+{
+  "transcript": "Alice: Ship Friday.\nBob: I own the rollout checklist.",
+  "source_utterance_count": 2,
+  "language": "en"
+}
+```
+
+The summary provider is configured with `SUMMARY_PROVIDER=openai_compatible`,
+`SUMMARY_ENDPOINT_URL`, `SUMMARY_MODEL`, and `SUMMARY_API_KEY`. The adapter calls
+`POST {endpoint}/chat/completions`; the full transcript is the user message. Local
+development uses the deterministic `mock` adapter.
+
+Quota failures use HTTP 429 with stable codes
+`MONTHLY_AUDIO_QUOTA_EXCEEDED` or
+`MONTHLY_SUMMARY_TOKEN_QUOTA_EXCEEDED`. Their `details` include the unit, usage,
+remaining balance, period end, and `fallback: "local"`. Provider outages use
+`SUMMARY_PROVIDER_UNAVAILABLE` (503), so desktop can offer local processing without
+making cloud processing mandatory.

@@ -10,7 +10,7 @@ patches:
   - path: backend-config-patch.yaml
   - path: keycloak-patch.yaml
 images:
-  - name: ghcr.io/example/pretty-listener-backend
+  - name: pretty-listener-backend.invalid/repository
     newName: pretty-listener-backend
     newTag: local
   - name: docker.io/library/pretty-listener-frontend

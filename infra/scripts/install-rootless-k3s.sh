@@ -2,6 +2,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
+source "${ROOT}/infra/scripts/local-environment.sh"
+pretty_listener_resolve_local_environment
 K3S_VERSION="v1.36.1+k3s1"
 K3S_SHA256="a443db3fe9820cd93617ae67e4386d87c1514c1e96ceb30f4c2791c39065653c"
 BIN_DIR="${HOME}/.local/bin"
@@ -56,7 +58,7 @@ Environment=K3S_ROOTLESS=true
 Environment=K3S_DATA_DIR=${DATA_DIR}
 Environment=K3S_ROOTLESS_MTU=1500
 Environment="PRETTY_LISTENER_ROOTLESS_DNS=1.1.1.1 8.8.8.8"
-ExecStart=${BIN_DIR}/k3s server --rootless --snapshotter=fuse-overlayfs --write-kubeconfig=${CONFIG_DIR}/kubeconfig --write-kubeconfig-mode=600 --tls-san=192.168.0.237
+ExecStart=${BIN_DIR}/k3s server --rootless --snapshotter=fuse-overlayfs --write-kubeconfig=${CONFIG_DIR}/kubeconfig --write-kubeconfig-mode=600 --tls-san=${PRETTY_LISTENER_LOCAL_IP}
 ExecStartPost=${LIBEXEC_DIR}/configure-rootless-dns.sh \$MAINPID
 Restart=always
 RestartSec=5

@@ -13,7 +13,13 @@ fi
 mkdir -p "${HOME}/.local/share/pretty-listener/k3s/agent/images"
 "${ROOT}/infra/scripts/prefetch-local-images.sh"
 "${K3S}" kubectl apply -f "${ROOT}/infra/k8s/base/namespaces.yaml"
-"${K3S}" kubectl apply -f "${ROOT}/infra/k8s/dev/dependencies.yaml"
+# A completed Job's pod template is immutable. Recreate only this declarative
+# lifecycle-policy Job on repeated bootstraps; MinIO data and PVCs are untouched.
+"${K3S}" kubectl delete job minio-lifecycle \
+  -n pretty-listener-data --ignore-not-found
+PRETTY_LISTENER_KUBECTL_BIN="${K3S}" "${ROOT}/infra/scripts/render-local-manifests.sh" \
+  "${ROOT}/infra/k8s/dev/dependencies.yaml" \
+  | "${K3S}" kubectl apply -f -
 
 "${K3S}" kubectl -n pretty-listener-data rollout status statefulset/postgres --timeout=10m
 "${K3S}" kubectl -n pretty-listener-data rollout status statefulset/kafka --timeout=10m
@@ -42,7 +48,8 @@ fi
 
 "${K3S}" kubectl delete job pretty-listener-migrate \
   -n pretty-listener-app --ignore-not-found
-"${K3S}" kubectl apply -k "${ROOT}/infra/k8s/local"
+PRETTY_LISTENER_KUBECTL_BIN="${K3S}" "${ROOT}/infra/scripts/render-local-manifests.sh" \
+  | "${K3S}" kubectl apply -f -
 for deployment in pretty-listener-api pretty-listener-worker pretty-listener-outbox pretty-listener-cleanup; do
   "${K3S}" kubectl -n pretty-listener-app rollout restart \
     "deployment/${deployment}"
@@ -51,6 +58,7 @@ done
   --for=condition=complete job/pretty-listener-migrate --timeout=10m
 "${K3S}" kubectl -n pretty-listener-system rollout status \
   deployment/keycloak --timeout=10m
+"${ROOT}/infra/scripts/reconcile-local-keycloak.sh"
 for deployment in pretty-listener-api pretty-listener-worker pretty-listener-outbox pretty-listener-cleanup; do
   "${K3S}" kubectl -n pretty-listener-app rollout status \
     "deployment/${deployment}" --timeout=10m

@@ -70,7 +70,10 @@
 ### 5.1 Keycloak
 
 - Realm: `pretty-listener`.
-- Public clients: `pretty-listener-web`, `pretty-listener-desktop`, позже `pretty-listener-mobile`.
+- Public clients: `pretty-listener-web`, `pretty-listener-desktop` и
+  `pretty-listener-mobile`; все используют Authorization Code + PKCE S256.
+- Native mobile client зарегистрирован с точным loopback redirect
+  `http://127.0.0.1:43871/`; wildcard ports/paths для него не разрешены.
 - Способы входа: email/password, Google, Yandex.
 - Роли: `user`, `support`, `platform_admin`.
 - Access token: короткоживущий; refresh token: rotation и reuse detection.
@@ -80,8 +83,8 @@
 
 1. Desktop создаёт PKCE verifier/challenge, `state` и `nonce`.
 2. Открывает system browser на Keycloak Authorization Endpoint.
-3. Primary callback: `pretty-listener://auth/callback`; fallback: temporary
-   `http://127.0.0.1:{random_port}/callback`.
+3. Desktop callback: temporary `http://127.0.0.1:{random_port}/callback`, bound
+   only to loopback for the duration of a single sign-in attempt.
 4. Desktop обменивает code на tokens с PKCE, проверяет `state`, `nonce`, issuer и audience.
 5. Refresh token хранится только в Windows Credential Manager, macOS Keychain или
    Linux Secret Service. В settings.json токены не пишутся.
@@ -235,6 +238,7 @@ Base path: `/v1`. JSON по умолчанию. Ошибка имеет `code`, 
 ### 11.1 Account и devices
 
 - `GET /me`
+- `GET /me/usage`
 - `PATCH /me/settings`
 - `GET /devices`
 - `POST /devices`
@@ -369,8 +373,16 @@ Raw audio удаляется сразу после terminal job state. Bucket li
 
 Первая версия выдаёт всем `free` entitlement без жёсткой оплаты. При этом схема
 сразу содержит `entitlement`, `usage_ledger` и quota checks. Ledger пишет seconds,
-requests, input bytes, provider/model и estimated provider cost. Платёжный провайдер и
-денежные списания не входят в MVP.
+requests, input bytes, input/output tokens, operation, provider/model и estimated
+provider cost. Платёжный провайдер и денежные списания не входят в MVP.
+
+Для optional desktop Cloud `GET /v1/me/usage` возвращает единый месячный snapshot:
+audio в bytes и summary в tokens. `POST /v1/dialogs/{dialog_id}/summary-jobs` принимает
+полный transcript одним JSON-полем, вызывает настроенный OpenAI-compatible
+`/chat/completions`, сохраняет summary в domain/sync stream и записывает input/output
+tokens в `usage_ledger`. Повтор с тем же `Idempotency-Key` возвращает сохранённый
+результат без повторного списания. Quota errors содержат `fallback: local`, чтобы
+desktop оставался работоспособным без Cloud.
 
 ## 19. Тестирование
 

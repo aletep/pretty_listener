@@ -6,9 +6,11 @@ metadata:
 data:
   ENVIRONMENT: development
   AUTH_MODE: keycloak
-  AUTH_ISSUER: http://auth.pretty-listener.192.168.0.237.nip.io:8080/realms/pretty-listener
+  AUTH_ISSUER: http://auth.pretty-listener.local.invalid:8080/realms/pretty-listener
   AUTH_JWKS_URL: http://keycloak.pretty-listener-system.svc.cluster.local:8080/realms/pretty-listener/protocol/openid-connect/certs
-  S3_PUBLIC_ENDPOINT_URL: http://objects.pretty-listener.192.168.0.237.nip.io:8080
-  CORS_ALLOWED_ORIGINS: http://pretty-listener.192.168.0.237.nip.io:8080,http://localhost:3000
-  TRUSTED_HOSTS: pretty-listener.192.168.0.237.nip.io,admin.pretty-listener.192.168.0.237.nip.io,health.pretty-listener.internal,localhost,127.0.0.1
-  ADMIN_ALLOWED_HOSTS: admin.pretty-listener.192.168.0.237.nip.io,localhost,127.0.0.1
+  S3_PUBLIC_ENDPOINT_URL: http://objects.pretty-listener.local.invalid:8080
+  SUMMARY_PROVIDER: mock
+  SUMMARY_MODEL: deterministic-summary
+  CORS_ALLOWED_ORIGINS: http://pretty-listener.local.invalid:8080,http://localhost:3000
+  TRUSTED_HOSTS: pretty-listener.local.invalid,admin.pretty-listener.local.invalid,health.pretty-listener.internal,localhost,127.0.0.1
+  ADMIN_ALLOWED_HOSTS: admin.pretty-listener.local.invalid,localhost,127.0.0.1

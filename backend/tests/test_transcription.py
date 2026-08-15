@@ -6,12 +6,17 @@ import json
 from collections.abc import Sequence
 from functools import partial
 from typing import Any
+from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from pretty_listener_backend.cleanup import CleanupWorker
+from pretty_listener_backend.db.models import ProviderConfig
+from pretty_listener_backend.errors import AppError
 from pretty_listener_backend.events.bus import InMemoryEventBus
-from pretty_listener_backend.providers import MockSttProvider, ProviderCandidate
+from pretty_listener_backend.providers import MockSttProvider, ProviderCandidate, ProviderResult
+from pretty_listener_backend.providers.router import ProviderRegistry
 from pretty_listener_backend.storage import InMemoryObjectStorage
 from pretty_listener_backend.transcription.worker import TranscriptionWorker
 
@@ -93,6 +98,71 @@ def worker(client: TestClient, router: Any | None = None) -> TranscriptionWorker
     )
 
 
+def test_provider_registry_reloads_updated_configuration(client: TestClient) -> None:
+    registry = ProviderRegistry(client.app.state.settings)
+    config = ProviderConfig(
+        id=uuid4(),
+        name="first-name",
+        adapter="mock",
+        server_version=1,
+    )
+
+    first = registry.get(config)
+    config.name = "rotated-name"
+    config.server_version += 1
+    second = registry.get(config)
+
+    assert first is not second
+    assert isinstance(second, MockSttProvider)
+    assert second.name == "rotated-name"
+
+
+def test_provider_registry_rejects_legacy_insecure_config_in_production(
+    client: TestClient,
+) -> None:
+    client.app.state.settings.environment = "production"
+    registry = ProviderRegistry(client.app.state.settings)
+    config = ProviderConfig(
+        id=uuid4(),
+        name="legacy-mock",
+        adapter="mock",
+        server_version=1,
+    )
+
+    with pytest.raises(AppError, match="Mock transcription providers"):
+        registry.get(config)
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "https://operator:must-not-leak@stt.example/v1",
+        "https://stt.example/v1?api_key=must-not-leak",
+    ],
+)
+def test_provider_registry_rejects_legacy_credential_bearing_endpoint_in_production(
+    client: TestClient,
+    endpoint: str,
+) -> None:
+    client.app.state.settings.environment = "production"
+    registry = ProviderRegistry(client.app.state.settings)
+    config = ProviderConfig(
+        id=uuid4(),
+        name="legacy-credential-bearing-provider",
+        adapter="openai_compatible",
+        endpoint=endpoint,
+        model="whisper",
+        secret_namespace="pretty-listener-app",
+        secret_name="stt-provider",
+        secret_key="api-key",
+        server_version=1,
+    )
+
+    with pytest.raises(AppError, match="credential-free HTTPS base URLs") as raised:
+        registry.get(config)
+    assert "must-not-leak" not in str(raised.value)
+
+
 def test_presigned_upload_to_idempotent_mock_result(client: TestClient) -> None:
     session_id = create_session(client)
     _chunk_id, event, object_key = prepare_and_upload(
@@ -121,6 +191,61 @@ def test_presigned_upload_to_idempotent_mock_result(client: TestClient) -> None:
     status = client.get(f"/v1/transcription/sessions/{session_id}", headers=headers()).json()
     assert status["state"] == "completed"
     assert status["completed_chunks"] == 1
+
+
+def test_chunk_prepare_replay_requires_identical_metadata_and_prepared_state(
+    client: TestClient,
+) -> None:
+    session_id = create_session(client)
+    payload = {
+        "sequence_no": 0,
+        "source": "self",
+        "device_name": "review-microphone",
+        "audio_started_at": "2026-08-04T12:00:00Z",
+        "audio_ended_at": "2026-08-04T12:00:01Z",
+        "local_cluster_id": 7,
+        "codec": "wav",
+        "content_type": "audio/wav",
+        "sample_rate": 16_000,
+        "channels": 1,
+        "expected_size_bytes": 2,
+    }
+    url = f"/v1/transcription/sessions/{session_id}/chunks:prepare"
+
+    prepared = client.post(url, headers=headers(), json=payload)
+    assert prepared.status_code == 201, prepared.text
+    chunk_id = prepared.json()["chunk"]["id"]
+
+    identical_replay = client.post(url, headers=headers(), json=payload)
+    assert identical_replay.status_code == 201, identical_replay.text
+    assert identical_replay.json()["chunk"]["id"] == chunk_id
+
+    changed = client.post(
+        url,
+        headers=headers(),
+        json={**payload, "source": "remote", "sample_rate": 48_000},
+    )
+    assert changed.status_code == 409
+    assert changed.json()["code"] == "CHUNK_PREPARE_MISMATCH"
+    assert changed.json()["details"]["mismatched_fields"] == [
+        "source",
+        "sample_rate",
+    ]
+
+    storage = client.app.state.object_storage
+    assert isinstance(storage, InMemoryObjectStorage)
+    object_key = next(key for key in storage.object_metadata if chunk_id in key)
+    client.portal.call(partial(storage.put, object_key, b"ab", content_type="audio/wav"))
+    completed = client.post(
+        f"/v1/transcription/sessions/{session_id}/chunks/{chunk_id}:complete-upload",
+        headers=headers(),
+        json={"sha256": hashlib.sha256(b"ab").hexdigest(), "size_bytes": 2},
+    )
+    assert completed.status_code == 202, completed.text
+
+    completed_replay = client.post(url, headers=headers(), json=payload)
+    assert completed_replay.status_code == 409
+    assert completed_replay.json()["code"] == "CHUNK_UPLOAD_ALREADY_COMPLETED"
 
 
 def test_out_of_order_workers_return_ordered_results(client: TestClient) -> None:
@@ -173,6 +298,35 @@ def test_worker_retry_and_fallback(client: TestClient) -> None:
         f"/v1/transcription/sessions/{session_id}/results", headers=headers()
     ).json()["items"]
     assert result[0]["text"] == "fallback worked"
+
+
+def test_invalid_provider_result_marks_chunk_failed_instead_of_stranding_it(
+    client: TestClient,
+) -> None:
+    class OversizedResultProvider(MockSttProvider):
+        async def transcribe(self, _request: Any) -> ProviderResult:
+            return ProviderResult(text="x" * 200_001, language="en")
+
+    session_id = create_session(client)
+    _, event, _ = prepare_and_upload(client, session_id, 0, b"provider payload")
+    client.post(f"/v1/transcription/sessions/{session_id}:finish", headers=headers())
+    candidate = ProviderCandidate(
+        None,
+        "oversized-result",
+        "test",
+        OversizedResultProvider(),
+        2,
+        1,
+        1,
+        1,
+    )
+
+    outcome = client.portal.call(worker(client, StaticRouter([candidate])).process, event)
+
+    assert outcome.state == "failed"
+    status = client.get(f"/v1/transcription/sessions/{session_id}", headers=headers()).json()
+    assert status["state"] == "failed"
+    assert status["pending_chunks"] == 0
 
 
 def test_websocket_reconnect_replays_durable_events(client: TestClient) -> None:

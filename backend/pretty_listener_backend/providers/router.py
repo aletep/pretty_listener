@@ -4,6 +4,7 @@ import hashlib
 import math
 import os
 from dataclasses import dataclass
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from sqlalchemy import select
@@ -33,13 +34,35 @@ class ProviderCandidate:
 class ProviderRegistry:
     def __init__(self, settings: AppSettings) -> None:
         self.settings = settings
-        self._instances: dict[UUID, SpeechToTextProvider] = {}
+        self._instances: dict[UUID, tuple[int, SpeechToTextProvider]] = {}
         self.mock = MockSttProvider()
 
     def get(self, config: ProviderConfig) -> SpeechToTextProvider:
         existing = self._instances.get(config.id)
-        if existing is not None:
-            return existing
+        if existing is not None and existing[0] == config.server_version:
+            return existing[1]
+        if self.settings.environment == "production":
+            if config.adapter == "mock":
+                raise AppError(
+                    "INSECURE_PROVIDER_CONFIGURATION",
+                    "Mock transcription providers are forbidden in production",
+                    status_code=503,
+                )
+            endpoint = urlsplit(config.endpoint or "")
+            if (
+                endpoint.scheme.lower() != "https"
+                or endpoint.hostname is None
+                or endpoint.username is not None
+                or endpoint.password is not None
+                or bool(endpoint.query)
+                or bool(endpoint.fragment)
+            ):
+                raise AppError(
+                    "INSECURE_PROVIDER_CONFIGURATION",
+                    "Production transcription provider endpoints must be "
+                    "credential-free HTTPS base URLs",
+                    status_code=503,
+                )
         if config.adapter == "mock":
             provider: SpeechToTextProvider = MockSttProvider(name=config.name)
         elif config.adapter == "openai_compatible":
@@ -58,7 +81,11 @@ class ProviderRegistry:
                 status_code=503,
                 details={"adapter": config.adapter},
             )
-        self._instances[config.id] = provider
+        # Provider configuration is mutable through the admin API. Caching only
+        # by UUID would keep sending audio to a rotated endpoint/model until the
+        # worker restarted, so the persisted optimistic-lock version is part of
+        # the cache identity.
+        self._instances[config.id] = (config.server_version, provider)
         return provider
 
     def _resolve_secret(self, config: ProviderConfig) -> str | None:

@@ -8,7 +8,7 @@ from fastapi.encoders import jsonable_encoder
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from pretty_listener_backend.db.base import utc_now
+from pretty_listener_backend.db.base import as_utc, utc_now
 from pretty_listener_backend.db.models import (
     Dialog,
     DialogSummary,
@@ -86,7 +86,14 @@ class DomainService:
         )
         if existing is not None:
             expected = (data.title, data.origin_device_id, data.started_at)
-            actual = (existing.title, existing.origin_device_id, existing.started_at)
+            # SQLite drops timezone metadata even for timezone-aware columns.
+            # Normalize the persisted value so an identical desktop retry is
+            # idempotent on both SQLite and PostgreSQL.
+            actual = (
+                existing.title,
+                existing.origin_device_id,
+                as_utc(existing.started_at),
+            )
             if expected == actual:
                 return existing
             raise self._append_only_conflict("dialog", existing)
@@ -395,7 +402,14 @@ class DomainService:
         )
         return list(rows)
 
-    async def create_summary(self, dialog_id: UUID, data: SummaryCreate) -> DialogSummary:
+    async def create_summary(
+        self,
+        dialog_id: UUID,
+        data: SummaryCreate,
+        *,
+        idempotency_key: str | None = None,
+        request_sha256: str | None = None,
+    ) -> DialogSummary:
         await self.get_dialog(dialog_id)
         entity_id = data.id or new_uuid7()
         existing = await self.session.scalar(
@@ -421,6 +435,8 @@ class DomainService:
             text=data.text.strip(),
             source_utterance_count=data.source_utterance_count,
             completed_at=data.completed_at,
+            idempotency_key=idempotency_key,
+            request_sha256=request_sha256,
         )
         self.session.add(summary)
         await self.session.flush()

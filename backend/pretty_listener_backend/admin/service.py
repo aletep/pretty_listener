@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any
+from urllib.parse import urlsplit
 from uuid import UUID
 
 from fastapi.encoders import jsonable_encoder
@@ -68,6 +69,15 @@ class AdminService:
         return provider
 
     async def create_provider(self, data: ProviderConfigCreate) -> ProviderConfig:
+        self._validate_provider_configuration(
+            adapter=data.adapter,
+            endpoint=data.endpoint,
+            model=data.model,
+            enabled=data.enabled,
+            secret_namespace=data.secret_namespace,
+            secret_name=data.secret_name,
+            secret_key=data.secret_key,
+        )
         provider = ProviderConfig(**data.model_dump())
         self.session.add(provider)
         await self.session.flush()
@@ -85,6 +95,15 @@ class AdminService:
         self._require_version(provider.server_version, data.base_version, provider)
         before = self.provider_payload(provider)
         updates = data.model_dump(exclude={"base_version"}, exclude_unset=True)
+        self._validate_provider_configuration(
+            adapter=provider.adapter,
+            endpoint=updates.get("endpoint", provider.endpoint),
+            model=updates.get("model", provider.model),
+            enabled=updates.get("enabled", provider.enabled),
+            secret_namespace=updates.get("secret_namespace", provider.secret_namespace),
+            secret_name=updates.get("secret_name", provider.secret_name),
+            secret_key=updates.get("secret_key", provider.secret_key),
+        )
         for name, value in updates.items():
             setattr(provider, name, value)
         provider.server_version += 1
@@ -417,6 +436,61 @@ class AdminService:
     @staticmethod
     def route_payload(route: ProviderRoute) -> dict[str, Any]:
         return ProviderRouteRead.model_validate(route).model_dump(mode="json")
+
+    def _validate_provider_configuration(
+        self,
+        *,
+        adapter: str,
+        endpoint: object,
+        model: object,
+        enabled: object,
+        secret_namespace: object,
+        secret_name: object,
+        secret_key: object,
+    ) -> None:
+        secret_reference = (secret_namespace, secret_name, secret_key)
+        if any(secret_reference) and not all(secret_reference):
+            raise AppError(
+                "INVALID_PROVIDER_CONFIGURATION",
+                "A provider secret reference requires namespace, name, and key",
+                status_code=400,
+            )
+        if adapter == "openai_compatible" and bool(enabled):
+            if not endpoint or not model or not all(secret_reference):
+                raise AppError(
+                    "PROVIDER_NOT_CONFIGURED",
+                    "An enabled provider requires endpoint, model, and a complete secret reference",
+                    status_code=400,
+                )
+        parsed_endpoint = urlsplit(str(endpoint or ""))
+        if adapter == "openai_compatible" and endpoint:
+            if (
+                parsed_endpoint.scheme.lower() not in {"http", "https"}
+                or parsed_endpoint.hostname is None
+                or parsed_endpoint.username is not None
+                or parsed_endpoint.password is not None
+                or bool(parsed_endpoint.query)
+                or bool(parsed_endpoint.fragment)
+            ):
+                raise AppError(
+                    "INVALID_PROVIDER_CONFIGURATION",
+                    "The provider endpoint must be an HTTP base URL without embedded credentials",
+                    status_code=400,
+                )
+        if self.settings.environment != "production":
+            return
+        if adapter == "mock":
+            raise AppError(
+                "INSECURE_PROVIDER_CONFIGURATION",
+                "Mock transcription providers are forbidden in production",
+                status_code=400,
+            )
+        if parsed_endpoint.scheme.lower() != "https" or parsed_endpoint.hostname is None:
+            raise AppError(
+                "INSECURE_PROVIDER_CONFIGURATION",
+                "Production transcription provider endpoints must use HTTPS",
+                status_code=400,
+            )
 
     @staticmethod
     def _require_version(actual: int, base: int, entity: Any) -> None:

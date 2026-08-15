@@ -18,13 +18,16 @@ x-backend-environment: &backend-environment
   EVENT_BUS_BACKEND: kafka
   KAFKA_BOOTSTRAP_SERVERS: kafka:29092
   REDIS_URL: redis://redis:6379/0
+  SUMMARY_PROVIDER: mock
+  SUMMARY_MODEL: deterministic-summary
+  FREE_MONTHLY_SUMMARY_TOKENS: 250000
   CORS_ALLOWED_ORIGINS: http://localhost:3000
   TRUSTED_HOSTS: localhost,127.0.0.1,api
   ADMIN_ALLOWED_HOSTS: localhost,127.0.0.1
 
 services:
   postgres:
-    image: postgres:16-alpine
+    image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
     environment:
       POSTGRES_DB: pretty_listener
       POSTGRES_USER: pretty_listener
@@ -40,7 +43,7 @@ services:
       retries: 20
 
   kafka:
-    image: apache/kafka:3.9.0
+    image: apache/kafka:3.9.0@sha256:fbc7d7c428e3755cf36518d4976596002477e4c052d1f80b5b9eafd06d0fff2f
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
@@ -66,7 +69,7 @@ services:
       retries: 20
 
   minio:
-    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z
+    image: quay.io/minio/minio:RELEASE.2025-04-22T22-12-26Z@sha256:a1ea29fa28355559ef137d71fc570e508a214ec84ff8083e39bc5428980b015e
     command: server /data --console-address :9001
     environment:
       MINIO_ROOT_USER: pretty_listener
@@ -77,7 +80,7 @@ services:
     volumes:
       - minio-data:/data
   minio-init:
-    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z
+    image: quay.io/minio/mc:RELEASE.2025-04-16T18-13-26Z@sha256:aead63c77f9db9107f1696fb08ecb0faeda23729cde94b0f663edf4fe09728e3
     depends_on:
       minio:
         condition: service_started
@@ -93,7 +96,7 @@ services:
     restart: "no"
 
   redis:
-    image: redis:7.4-alpine
+    image: redis:7.4-alpine@sha256:e7723ff73d963f5cc6d9c4643ea3d989527a402a319239054e9472a7fb9219a2
     command: redis-server --appendonly yes
     ports:
       - "6379:6379"
@@ -106,7 +109,7 @@ services:
       retries: 20
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.2.5
+    image: quay.io/keycloak/keycloak:26.2.5@sha256:4883630ef9db14031cde3e60700c9a9a8eaf1b5c24db1589d6a2d43de38ba2a9
     command: start-dev --import-realm
     environment:
       KC_BOOTSTRAP_ADMIN_USERNAME: admin
@@ -126,6 +129,26 @@ services:
       interval: 10s
       timeout: 5s
       retries: 30
+
+  keycloak-config:
+    build:
+      context: ..
+      dockerfile: backend/Dockerfile
+    command:
+      - /bin/sh
+      - -c
+      - >-
+        python /config/reconcile-local-keycloak.py
+        --base-url http://localhost:8080
+        --connect-url http://keycloak:8080
+        < /config/pretty-listener-realm.json
+    volumes:
+      - ./scripts/reconcile-local-keycloak.py:/config/reconcile-local-keycloak.py:ro
+      - ./keycloak/pretty-listener-realm.json:/config/pretty-listener-realm.json:ro
+    depends_on:
+      keycloak:
+        condition: service_healthy
+    restart: "no"
 
   migrate:
     build:
@@ -154,8 +177,8 @@ services:
         condition: service_completed_successfully
       redis:
         condition: service_healthy
-      keycloak:
-        condition: service_healthy
+      keycloak-config:
+        condition: service_completed_successfully
     healthcheck:
       test:
         [

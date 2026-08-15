@@ -1,0 +1,26 @@
+[Unit]
+Description=Pretty Listener single-host staging backend
+Documentation=file:/opt/pretty-listener/infra/production-host/README.md
+Wants=network-online.target
+Requires=pretty-listener-keycloak.service
+After=network-online.target pretty-listener-keycloak.service
+
+[Service]
+Type=simple
+EnvironmentFile=/etc/pretty-listener/images.env
+Environment=PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin
+ExecStartPre=/bin/sh -ec '! /usr/bin/grep -q "__GENERATE_AT_INSTALL__" /etc/pretty-listener/backend.env && ! /usr/bin/grep -q "__REPLACE_WITH_LOCAL_IMAGE_ID__" /etc/pretty-listener/images.env'
+ExecStartPre=/usr/bin/env podman image exists ${PRETTY_LISTENER_BACKEND_IMAGE}
+ExecStartPre=-/usr/bin/env podman rm --force pretty-listener-backend
+ExecStartPre=-/usr/bin/env podman rm --force pretty-listener-backend-migrate
+ExecStartPre=/usr/bin/env podman run --rm --name pretty-listener-backend-migrate --network=host --pull=never --memory=320m --memory-swap=320m --cpus=0.75 --pids-limit=128 --cap-drop=all --security-opt=no-new-privileges --read-only --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m --env-file=/etc/pretty-listener/backend.env --volume=/var/lib/pretty-listener/backend:/var/lib/pretty-listener/backend:Z ${PRETTY_LISTENER_BACKEND_IMAGE} alembic -c /app/alembic.ini upgrade head
+ExecStart=/usr/bin/env podman run --rm --name pretty-listener-backend --network=host --pull=never --memory=320m --memory-swap=320m --cpus=0.75 --pids-limit=128 --cap-drop=all --security-opt=no-new-privileges --read-only --tmpfs=/tmp:rw,noexec,nosuid,nodev,size=32m --stop-timeout=20 --log-driver=journald --env-file=/etc/pretty-listener/backend.env --volume=/var/lib/pretty-listener/backend:/var/lib/pretty-listener/backend:Z ${PRETTY_LISTENER_BACKEND_IMAGE} uvicorn pretty_listener_backend.main:app --host 127.0.0.1 --port 18000 --workers 1 --proxy-headers --forwarded-allow-ips 127.0.0.1 --limit-concurrency 64 --timeout-keep-alive 10
+ExecStop=-/usr/bin/env podman stop --time=20 pretty-listener-backend
+Restart=on-failure
+RestartSec=5s
+TimeoutStartSec=120s
+TimeoutStopSec=30s
+LimitNOFILE=32768
+
+[Install]
+WantedBy=multi-user.target

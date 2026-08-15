@@ -6,7 +6,7 @@ metadata:
 spec:
   ingressClassName: traefik
   rules:
-    - host: pretty-listener.192.168.0.237.nip.io
+    - host: pretty-listener.local.invalid
       http:
         paths:
           - path: /v1
@@ -44,7 +44,7 @@ spec:
                 name: pretty-listener-api
                 port:
                   name: http
-    - host: admin.pretty-listener.192.168.0.237.nip.io
+    - host: admin.pretty-listener.local.invalid
       http:
         paths:
           - path: /
@@ -65,7 +65,7 @@ metadata:
 spec:
   ingressClassName: traefik
   rules:
-    - host: pretty-listener.192.168.0.237.nip.io
+    - host: pretty-listener.local.invalid
       http:
         paths:
           - path: /healthz
@@ -84,7 +84,7 @@ metadata:
 spec:
   ingressClassName: traefik
   rules:
-    - host: pretty-listener.192.168.0.237.nip.io
+    - host: pretty-listener.local.invalid
       http:
         paths:
           - path: /
@@ -103,7 +103,7 @@ metadata:
 spec:
   ingressClassName: traefik
   rules:
-    - host: auth.pretty-listener.192.168.0.237.nip.io
+    - host: auth.pretty-listener.local.invalid
       http:
         paths:
           - path: /
@@ -122,7 +122,7 @@ metadata:
 spec:
   ingressClassName: traefik
   rules:
-    - host: objects.pretty-listener.192.168.0.237.nip.io
+    - host: objects.pretty-listener.local.invalid
       http:
         paths:
           - path: /
@@ -132,7 +132,7 @@ spec:
                 name: minio
                 port:
                   name: api
-    - host: minio.pretty-listener.192.168.0.237.nip.io
+    - host: minio.pretty-listener.local.invalid
       http:
         paths:
           - path: /

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
@@ -15,6 +16,21 @@ def create_dialog(client: TestClient, user: str = "alice") -> dict[str, object]:
     )
     assert response.status_code == 201, response.text
     return response.json()
+
+
+def test_dialog_create_with_client_id_is_idempotent_on_sqlite(client: TestClient) -> None:
+    dialog_id = str(uuid4())
+    payload = {
+        "id": dialog_id,
+        "title": "Desktop retry",
+        "started_at": "2026-08-04T10:00:00Z",
+    }
+    first = client.post("/v1/dialogs", headers=headers(), json=payload)
+    replay = client.post("/v1/dialogs", headers=headers(), json=payload)
+
+    assert first.status_code == 201, first.text
+    assert replay.status_code == 201, replay.text
+    assert first.json()["id"] == replay.json()["id"] == dialog_id
 
 
 def test_dialog_and_ordered_utterance_crud(client: TestClient) -> None:
