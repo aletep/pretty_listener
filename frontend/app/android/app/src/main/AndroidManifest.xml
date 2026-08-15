@@ -6,6 +6,21 @@
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher"
         android:networkSecurityConfig="@xml/network_security_config">
+        <!-- Public, non-secret release provenance. The landing release gate
+             reads these values from the signed APK and compares them with the
+             release inputs before publishing a download. -->
+        <meta-data
+            android:name="com.prettylistener.release.API_BASE_URL"
+            android:value="${prettyListenerApiBaseUrl}" />
+        <meta-data
+            android:name="com.prettylistener.release.OIDC_ISSUER"
+            android:value="${prettyListenerOidcIssuer}" />
+        <meta-data
+            android:name="com.prettylistener.release.OIDC_MOBILE_CLIENT_ID"
+            android:value="${prettyListenerOidcMobileClientId}" />
+        <meta-data
+            android:name="com.prettylistener.release.BUILD_SOURCE_REVISION"
+            android:value="${prettyListenerBuildSourceRevision}" />
         <activity
             android:name=".MainActivity"
             android:exported="true"

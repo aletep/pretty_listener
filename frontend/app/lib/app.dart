@@ -57,7 +57,9 @@ final routerProvider = Provider<GoRouter>((ref) {
         ).toString();
       }
       if (authRoute) {
-        return safeReturn(state.uri.queryParameters['from']) ?? '/dialogs';
+        return safeReturn(auth.takePostLoginRoute()) ??
+            safeReturn(state.uri.queryParameters['from']) ??
+            '/dialogs';
       }
       if (location == '/') return '/dialogs';
       return null;

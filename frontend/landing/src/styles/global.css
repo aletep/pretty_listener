@@ -1246,6 +1246,15 @@ h3 {
   color: var(--blue);
 }
 
+.download-icon.unavailable {
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.download-unavailable {
+  grid-template-columns: 54px minmax(0, 1fr);
+}
+
 .download-copy p {
   max-width: 650px;
   margin: 7px 0 0;

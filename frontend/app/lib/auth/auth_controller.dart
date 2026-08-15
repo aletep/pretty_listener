@@ -17,9 +17,14 @@ class AuthController extends ChangeNotifier {
     this._config,
     this._preferences, {
     FlutterSecureStorage? secureStorage,
-  }) : _credentialStore = createCredentialStore(
-         secureStorage ?? const FlutterSecureStorage(),
-       );
+    CredentialStore? credentialStore,
+    bool Function()? pendingRedirectDetector,
+    this.pendingRedirectRestorer,
+  }) : _credentialStore =
+           credentialStore ??
+           createCredentialStore(secureStorage ?? const FlutterSecureStorage()),
+       _pendingRedirectDetector =
+           pendingRedirectDetector ?? hasPendingOidcRedirect;
 
   static const _credentialKey = 'pl_oidc_credential';
   static const _demoSignedInKey = 'pl_demo_signed_in';
@@ -28,11 +33,15 @@ class AuthController extends ChangeNotifier {
   final AppConfig _config;
   final SharedPreferences _preferences;
   final CredentialStore _credentialStore;
+  final bool Function() _pendingRedirectDetector;
+  @visibleForTesting
+  final Future<Credential?> Function()? pendingRedirectRestorer;
 
   AuthStatus _status = AuthStatus.checking;
   AppUser? _user;
   Credential? _credential;
   String? _error;
+  String? _postLoginRoute;
 
   AuthStatus get status => _status;
   AppUser? get user => _user;
@@ -40,7 +49,14 @@ class AuthController extends ChangeNotifier {
   bool get isAuthenticated => _status == AuthStatus.signedIn && _user != null;
   bool get isDemo => _config.demoMode;
 
+  String? takePostLoginRoute() {
+    final route = _postLoginRoute;
+    _postLoginRoute = null;
+    return route;
+  }
+
   Future<void> initialize() async {
+    _postLoginRoute = null;
     _status = AuthStatus.checking;
     notifyListeners();
     try {
@@ -67,27 +83,52 @@ class AuthController extends ChangeNotifier {
         return;
       }
 
-      final saved = await _credentialStore.read(_credentialKey);
-      if (saved != null) {
-        _credential = Credential.fromJson(
-          Map<String, dynamic>.from(jsonDecode(saved) as Map),
-        );
-        await _loadUser(_credential!);
-        _status = AuthStatus.signedIn;
+      // A browser callback is a new authorization transaction and must win
+      // over any stored credential. Reading the old credential first can mask
+      // the callback, leave ?code= in the URL and create a reload loop.
+      if (_pendingRedirectDetector()) {
+        try {
+          final credential =
+              await (pendingRedirectRestorer ?? _restoreRedirect)();
+          if (credential == null) {
+            _status = AuthStatus.signedOut;
+          } else {
+            await _acceptCredential(credential, 'oidc');
+            _postLoginRoute = Uri.base.queryParameters['from'];
+          }
+        } catch (error) {
+          _credential = null;
+          _user = null;
+          await _credentialStore.delete(_credentialKey);
+          await _clearAccountCaches();
+          _error = error.toString();
+          _status = AuthStatus.signedOut;
+        }
         notifyListeners();
         return;
       }
 
-      final client = await _discoverClient();
-      final redirectCredential = await restoreOidcRedirect(
-        client,
-        scopes: _scopes,
-      );
-      if (redirectCredential != null) {
-        await _acceptCredential(redirectCredential, 'oidc');
-      } else {
-        _status = AuthStatus.signedOut;
+      final saved = await _credentialStore.read(_credentialKey);
+      if (saved != null) {
+        try {
+          _credential = Credential.fromJson(
+            Map<String, dynamic>.from(jsonDecode(saved) as Map),
+          );
+          await _loadUser(_credential!);
+          _status = AuthStatus.signedIn;
+          notifyListeners();
+          return;
+        } catch (_) {
+          _credential = null;
+          _user = null;
+          await _credentialStore.delete(_credentialKey);
+          await _clearAccountCaches();
+        }
       }
+      // Do not discover the issuer merely to conclude that an unauthenticated
+      // user is signed out. This keeps cold-start/local read UX independent of
+      // issuer availability on IO and web.
+      _status = AuthStatus.signedOut;
     } catch (error) {
       _error = error.toString();
       _status = AuthStatus.signedOut;
@@ -126,8 +167,10 @@ class AuthController extends ChangeNotifier {
     _credential = null;
     _user = null;
     _error = null;
+    _postLoginRoute = null;
     await _preferences.remove(_demoSignedInKey);
     await _credentialStore.delete(_credentialKey);
+    await _clearAccountCaches();
     _status = AuthStatus.signedOut;
     notifyListeners();
     if (credential != null) {
@@ -157,7 +200,15 @@ class AuthController extends ChangeNotifier {
     return Client(issuer, clientId);
   }
 
+  Future<Credential?> _restoreRedirect() async {
+    final client = await _discoverClient();
+    return restoreOidcRedirect(client, scopes: _scopes);
+  }
+
   Future<void> _acceptCredential(Credential credential, String provider) async {
+    // REST read caches are not safe to carry across accounts. A newly accepted
+    // authorization transaction may belong to another subject.
+    await _clearAccountCaches();
     _credential = credential;
     await _loadUser(credential, provider: provider);
     await _credentialStore.write(
@@ -165,6 +216,14 @@ class AuthController extends ChangeNotifier {
       jsonEncode(credential.toJson()),
     );
     _status = AuthStatus.signedIn;
+  }
+
+  Future<void> _clearAccountCaches() async {
+    final keys = _preferences
+        .getKeys()
+        .where((key) => key.startsWith('pl_cache_'))
+        .toList(growable: false);
+    await Future.wait(keys.map(_preferences.remove));
   }
 
   Future<void> _loadUser(

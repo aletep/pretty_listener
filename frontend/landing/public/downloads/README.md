@@ -1,5 +1,6 @@
-# Download staging
+# Public downloads are build output
 
-Release binaries are generated locally and intentionally excluded from Git. Run
-`npm run stage:downloads` after the Android and Linux desktop builds; the command
-copies the three artifacts here and writes `SHA256SUMS` plus a release manifest.
+Do not place binaries in this directory. `npm run build` removes this directory
+from the output and republishes only a validated signed release staged in
+`../../release-downloads/`. This prevents an old local artifact from becoming a
+current public download merely because it was left under Astro's public root.

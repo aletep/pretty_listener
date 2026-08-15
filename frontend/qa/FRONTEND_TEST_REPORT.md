@@ -2,6 +2,10 @@
 
 Date: 2026-08-06
 
+> Historical snapshot only. These artifacts predate product-version alignment
+> and the signed-release publication gate. They were removed from Astro's
+> `public/` tree on 2026-08-12 and are not current public downloads.
+
 ## Verdict
 
 The Flutter web/mobile client, Astro landing, Android release APK, Linux desktop
@@ -56,11 +60,12 @@ the PulseAudio backend from each distributable package.
 
 | Artifact | Size | SHA-256 | Download |
 | --- | ---: | --- | --- |
-| Android universal APK 1.0.0 | 57,672,860 bytes | `cb5588c4c51ce801edaf5efa3a4b207d0abcce5cd725c74fb2b6c634671e7ac0` | [APK](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/PrettyListener-1.0.0-android-universal.apk) |
-| Linux DEB 0.1.0 amd64 | 238,840,292 bytes | `67ad907a5eb6a8dd97a2fa631867a0c21cfe7408938c24537841c8c41be86895` | [DEB](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/pretty-listener_0.1.0_amd64.deb) |
-| Linux AppImage 0.1.0 x86_64 | 328,305,144 bytes | `3b01a30a0a52005a72f84682770fdcc789d0fcf729d93ca7e9c6c9acac2c98b7` | [AppImage](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/PrettyListener-0.1.0-x86_64.AppImage) |
+| Android universal APK 1.0.0 | 57,672,860 bytes | `cb5588c4c51ce801edaf5efa3a4b207d0abcce5cd725c74fb2b6c634671e7ac0` | Historical, not published |
+| Linux DEB 0.1.0 amd64 | 238,840,292 bytes | `67ad907a5eb6a8dd97a2fa631867a0c21cfe7408938c24537841c8c41be86895` | Historical, not published |
+| Linux AppImage 0.1.0 x86_64 | 328,305,144 bytes | `3b01a30a0a52005a72f84682770fdcc789d0fcf729d93ca7e9c6c9acac2c98b7` | Historical, not published |
 
-Published checksums: [SHA256SUMS](http://pretty-listener.192.168.0.237.nip.io:8080/downloads/SHA256SUMS).
+The historical checksums are retained above for audit only; there is no current
+download URL until the signed-release gate passes.
 
 The APK package is `com.prettylistener.pretty_listener`, version code 1,
 version name 1.0.0. It contains arm64-v8a, armeabi-v7a, and x86_64 native code

@@ -302,10 +302,16 @@ class FeatureUnavailableException implements Exception {
 }
 
 class RepositoryException implements Exception {
-  const RepositoryException(this.message, {this.code, this.requestId});
+  const RepositoryException(
+    this.message, {
+    this.code,
+    this.requestId,
+    this.details = const {},
+  });
   final String message;
   final String? code;
   final String? requestId;
+  final Map<String, dynamic> details;
   @override
   String toString() => message;
 }

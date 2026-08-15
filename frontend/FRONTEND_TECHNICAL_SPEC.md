@@ -1000,7 +1000,12 @@ Frontend запускает backend job, а не генерирует summary л
 - Markdown text;
 - job state/progress/error.
 
-Current backend умеет list/create уже подготовленного summary, но не имеет job endpoint. `POST /dialogs/{id}/summaries` не должен использоваться Flutter-клиентом для отправки сгенерированного на клиенте текста.
+Current backend принимает полный актуальный transcript через
+`POST /v1/dialogs/{id}/summary-jobs` и атомарно возвращает созданный summary.
+Flutter-клиент собирает все non-empty utterances в хронологическом порядке,
+передает exact text один раз и использует idempotency key, привязанный ко всему
+request body. Cached transcript нельзя отправлять при неуспешном fresh GET.
+Отдельных async progress/cancel ручек текущий backend пока не предоставляет.
 
 ### 19.2 UI
 
@@ -1337,7 +1342,8 @@ Release-blocking для заявленных P0 screens:
 
 - `GET /v1/capabilities` или эквивалент;
 - media import original-file upload/job API;
-- `POST /v1/dialogs/{id}/summary-jobs` + GET/cancel/progress contract;
+- async GET/cancel/progress contract поверх существующего
+  `POST /v1/dialogs/{id}/summary-jobs`, если summary станет долгой операцией;
 - `POST /v1/dialogs/{id}/exports` + job/download refresh contract;
 - `DELETE /v1/me` для account deletion либо скрытие функции до P1;
 - cursor pagination для dialogs и utterances;
@@ -1551,7 +1557,11 @@ Required values:
 - build version/commit;
 - optional feature-flag bootstrap URL.
 
-Public OIDC client ids не являются secret. Provider secrets, signing keys и admin endpoints не попадают в Flutter/Astro bundles. Production build должен отказываться стартовать при localhost issuer/API URL.
+Public OIDC client ids не являются secret. Provider secrets, signing keys и admin endpoints не попадают в Flutter/Astro bundles. Production build отказывается
+стартовать при demo mode, `DEV_USER`, отсутствующем полном source revision или
+публичном HTTP issuer/API URL. Signed Android release дополнительно требует
+явных HTTPS endpoints и `pretty-listener-mobile`; эти public values и revision
+встраиваются в manifest APK и сверяются перед публикацией.
 
 ## 27. Security, privacy и legal requirements
 
@@ -1700,12 +1710,12 @@ Settings предоставляет Copy diagnostics report, содержащи�
 | Dependency | Current state | Что требуется | Блокирует |
 |---|---|---|---|
 | Google/Yandex IdP | отсутствуют в realm export | настроить credentials, scopes, linking, localized login | auth release |
-| Mobile OIDC client | отсутствует | public PKCE client + redirects/app links | Android/iOS auth |
+| Mobile OIDC client | `pretty-listener-mobile` + exact `http://127.0.0.1:43871/` callback добавлены | physical Android/iOS login acceptance с production issuer | Android/iOS auth release |
 | Production web redirects/origins | только local/dev | точные HTTPS URLs | web release |
 | Device revoke enforcement | device row помечается revoked, token/session binding не подтвержден | revoke Keycloak session/token access либо согласовать честную semantics | Devices security UX |
 | Capabilities API | отсутствует | codecs, limits, flags, policy/quota | reliable recorder/import |
 | Original media import | отсутствует как отдельный contract | resumable upload + backend transcode/job | P0 import |
-| Summary jobs | target только в backend ТЗ | create/status/cancel/events | Generate summary |
+| Summary jobs | synchronous full-transcript create/idempotency реализованы | status/cancel/events при переходе на long-running job | async progress UX |
 | Export jobs | target только в backend ТЗ | create/status/artifact URL refresh | Export screen |
 | Account deletion | target только в backend ТЗ | re-auth/delete/status policy | store/public privacy release |
 | Pagination | list endpoints unpaginated | cursor contracts | large accounts/stable release |
@@ -1871,6 +1881,11 @@ Fixtures не содержат персональные данные и имею
 - source maps/symbol files загружаются в error tracking с controlled access;
 - SBOM и build provenance сохраняются;
 - version состоит из semantic product version + build number/commit.
+
+Public download CTA включается только после clean-checkout staging: product
+versions совпадают, Android и desktop artifacts подписаны, signer/provenance и
+SHA-256 повторно проверены. Обычный landing build не публикует старые binaries
+из `public/` и честно показывает unavailable state.
 
 ### 33.3 Deployment order
 

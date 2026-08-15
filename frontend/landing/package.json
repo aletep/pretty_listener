@@ -5,9 +5,11 @@
   "type": "module",
   "scripts": {
     "dev": "astro dev --host 0.0.0.0",
-    "build": "astro check && astro build",
-    "check": "astro check",
+    "build": "node scripts/validate-downloads.mjs && astro check && astro build",
+    "check": "node scripts/validate-downloads.mjs && astro check",
     "stage:downloads": "node scripts/stage-downloads.mjs",
+    "validate:downloads": "node scripts/validate-downloads.mjs --require",
+    "test:release": "node --test scripts/download-release.test.mjs",
     "mount:app": "node scripts/mount-app.mjs",
     "preview:site": "node scripts/preview-site.mjs",
     "test:functional": "node scripts/functional-smoke.mjs",
@@ -15,11 +17,12 @@
     "test:visual": "node scripts/visual-smoke.mjs"
   },
   "dependencies": {
-    "astro": "7.1.6",
-    "lucide-astro": "0.556.0"
+    "@lucide/astro": "1.31.0",
+    "astro": "7.1.6"
   },
   "devDependencies": {
     "@astrojs/check": "0.9.10",
+    "@types/node": "24.13.3",
     "playwright-core": "^1.62.1",
     "typescript": "6.0.3"
   },

@@ -4,6 +4,8 @@ import 'package:openid_client/openid_client.dart';
 import 'package:openid_client/openid_client_io.dart' as io;
 import 'package:url_launcher/url_launcher.dart';
 
+bool hasPendingOidcRedirect() => false;
+
 Future<Credential?> restoreOidcRedirect(
   Client client, {
   required List<String> scopes,

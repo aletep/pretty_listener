@@ -1,5 +1,5 @@
 ---
-import { ArrowRight, Globe2, Menu, Moon, Sun, X } from 'lucide-astro';
+import { ArrowRight, Earth, Menu, Moon, Sun, X } from '@lucide/astro';
 import { downloadLabels, localeNames, locales, uiLabels, type LandingCopy, type Locale } from '@/i18n/content';
 
 interface Props {
@@ -29,7 +29,7 @@ const downloads = downloadLabels[locale];
 
     <div class="header-actions">
       <label class="locale-control" title={copy.controls.language}>
-        <Globe2 size={17} aria-hidden="true" />
+        <Earth size={17} aria-hidden="true" />
         <span class="sr-only">{copy.controls.language}</span>
         <select data-locale-select aria-label={copy.controls.language}>
           {locales.map((lang) => <option value={lang} selected={lang === locale}>{localeNames[lang]}</option>)}

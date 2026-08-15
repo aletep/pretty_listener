@@ -61,17 +61,20 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
   RestPrettyListenerRepository(
     AppConfig config,
     this._preferences,
-    Future<String?> Function() accessToken,
-  ) : _config = config,
-      _dio = Dio(
-        BaseOptions(
-          baseUrl: config.apiBaseUrl.replaceFirst(RegExp(r'/$'), ''),
-          connectTimeout: const Duration(seconds: 12),
-          receiveTimeout: const Duration(seconds: 30),
-          sendTimeout: const Duration(minutes: 2),
-          headers: const {'Accept': 'application/json'},
-        ),
-      ) {
+    Future<String?> Function() accessToken, {
+    Dio? dio,
+  }) : _config = config,
+       _dio =
+           dio ??
+           Dio(
+             BaseOptions(
+               baseUrl: config.apiBaseUrl.replaceFirst(RegExp(r'/$'), ''),
+               connectTimeout: const Duration(seconds: 12),
+               receiveTimeout: const Duration(seconds: 30),
+               sendTimeout: const Duration(minutes: 2),
+               headers: const {'Accept': 'application/json'},
+             ),
+           ) {
     _dio.interceptors.add(
       InterceptorsWrapper(
         onRequest: (options, handler) async {
@@ -181,16 +184,7 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
   Future<List<Utterance>> listUtterances(String dialogId) async {
     final cacheKey = 'pl_cache_utterances_$dialogId';
     try {
-      final response = await _dio.get<List<dynamic>>(
-        '/v1/dialogs/$dialogId/utterances',
-      );
-      final items = _list(response.data).map(Utterance.fromJson).toList()
-        ..sort(_utteranceOrder);
-      await _preferences.setString(
-        cacheKey,
-        jsonEncode(items.map((item) => item.toJson()).toList()),
-      );
-      return items;
+      return await _fetchUtterances(dialogId, cacheKey: cacheKey);
     } on DioException catch (error) {
       final cached = _preferences.getString(cacheKey);
       if (cached != null) {
@@ -331,10 +325,44 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
   }
 
   @override
-  Future<DialogSummary> generateSummary(String dialogId) {
-    throw const FeatureUnavailableException(
-      'The backend does not expose summary jobs yet.',
-    );
+  Future<DialogSummary> generateSummary(String dialogId) async {
+    try {
+      // Summary input must reflect the current server transcript. The cached
+      // fallback used by the read-only transcript screen can be stale and must
+      // never be submitted as a new summary source.
+      final utterances = await _fetchUtterances(dialogId);
+      final transcript = _buildFullTranscript(utterances);
+      if (transcript.blocks.isEmpty) {
+        throw const RepositoryException(
+          'A non-empty transcript is required to generate a summary.',
+          code: 'EMPTY_TRANSCRIPT',
+        );
+      }
+      final payload = <String, dynamic>{
+        'transcript': transcript.text,
+        'source_utterance_count': transcript.blocks.length,
+      };
+      final languages = utterances
+          .where((item) => item.text.trim().isNotEmpty)
+          .map((item) => item.language?.trim())
+          .whereType<String>()
+          .where((item) => item.isNotEmpty)
+          .toSet();
+      if (languages.length == 1) payload['language'] = languages.single;
+      final fingerprint = sha256.convert(
+        utf8.encode(jsonEncode({'dialog_id': dialogId, 'body': payload})),
+      );
+      final response = await _dio.post<Map<String, dynamic>>(
+        '/v1/dialogs/$dialogId/summary-jobs',
+        data: payload,
+        options: Options(
+          headers: {'Idempotency-Key': 'flutter-summary-v1-$fingerprint'},
+        ),
+      );
+      return DialogSummary.fromJson(response.data!);
+    } on DioException catch (error) {
+      throw _repositoryError(error);
+    }
   }
 
   @override
@@ -435,6 +463,42 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
     return time != 0 ? time : a.sequenceNo.compareTo(b.sequenceNo);
   }
 
+  Future<List<Utterance>> _fetchUtterances(
+    String dialogId, {
+    String? cacheKey,
+  }) async {
+    final response = await _dio.get<List<dynamic>>(
+      '/v1/dialogs/$dialogId/utterances',
+    );
+    final items = _list(response.data).map(Utterance.fromJson).toList()
+      ..sort(_utteranceOrder);
+    if (cacheKey != null) {
+      await _preferences.setString(
+        cacheKey,
+        jsonEncode(items.map((item) => item.toJson()).toList()),
+      );
+    }
+    return items;
+  }
+
+  static ({String text, List<String> blocks}) _buildFullTranscript(
+    Iterable<Utterance> utterances,
+  ) {
+    final ordered = utterances.toList()..sort(_utteranceOrder);
+    final blocks = <String>[];
+    for (final utterance in ordered) {
+      if (utterance.text.trim().isEmpty) continue;
+      final speaker = utterance.speakerId?.trim().isNotEmpty == true
+          ? utterance.speakerId!.trim()
+          : utterance.source;
+      blocks.add(
+        '[${utterance.startedAt.toUtc().toIso8601String()} | $speaker]\n'
+        '${utterance.text}',
+      );
+    }
+    return (text: blocks.join('\n\n'), blocks: blocks);
+  }
+
   static List<Map<String, dynamic>> _list(Object? value) {
     if (value is! List) return const [];
     return value.map(_map).toList();
@@ -448,23 +512,43 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
     String? code;
     String? message;
     String? requestId;
+    Map<String, dynamic> details = const {};
     if (data is Map) {
       final body = Map<String, dynamic>.from(data);
       final detail = body['detail'];
+      Map<String, dynamic>? parsedDetail;
       if (detail is Map) {
-        final parsed = Map<String, dynamic>.from(detail);
-        code = parsed['code']?.toString();
-        message = parsed['message']?.toString();
-        requestId = parsed['request_id']?.toString();
-      } else {
-        message = detail?.toString() ?? body['message']?.toString();
+        parsedDetail = Map<String, dynamic>.from(detail);
+      }
+      // AppError uses top-level fields. Keep the nested `detail` fallback for
+      // older gateways and FastAPI-style wrappers during a rolling upgrade.
+      code = _nonEmpty(body['code']) ?? _nonEmpty(parsedDetail?['code']);
+      message =
+          _nonEmpty(body['message']) ??
+          _nonEmpty(parsedDetail?['message']) ??
+          (detail is Map ? null : _nonEmpty(detail));
+      requestId =
+          _nonEmpty(body['request_id']) ??
+          _nonEmpty(parsedDetail?['request_id']);
+      final rawDetails = body['details'] ?? parsedDetail?['details'];
+      if (rawDetails is Map) {
+        details = Map<String, dynamic>.unmodifiable(
+          Map<String, dynamic>.from(rawDetails),
+        );
       }
     }
+    requestId ??= _nonEmpty(error.response?.headers.value('x-request-id'));
     return RepositoryException(
       message ?? error.message ?? 'The server request failed.',
       code: code,
       requestId: requestId,
+      details: details,
     );
+  }
+
+  static String? _nonEmpty(Object? value) {
+    final parsed = value?.toString().trim();
+    return parsed == null || parsed.isEmpty ? null : parsed;
   }
 }
 

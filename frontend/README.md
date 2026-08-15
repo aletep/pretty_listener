@@ -14,13 +14,39 @@ contracts in
 
 ## Build The Site
 
+From the repository root, use the production builder for a deployable bundle.
+It requires a clean checkout and explicit HTTPS public URLs, embeds the full
+source revision, uses the production web/mobile OIDC client IDs, and rejects
+generated output that still contains local, `.invalid`, or release-smoke
+endpoints:
+
+```bash
+export SITE_URL=https://prettylistener.ru
+export PRETTY_LISTENER_RELEASE_API_BASE_URL=https://prettylistener.ru/api
+export PRETTY_LISTENER_RELEASE_OIDC_ISSUER=https://prettylistener.ru/auth/realms/pretty-listener
+scripts/build-production-frontend.sh
+```
+
+The deployable static tree is written to `landing/dist/`. Do not deploy the
+output of `scripts/release-preflight.sh`: its Flutter build deliberately uses
+mock release-preflight endpoints for browser tests.
+
+From this `frontend/` directory, the equivalent individual commands for a
+local or QA build are:
+
 ```bash
 cd app
 flutter pub get
-flutter build web --release --base-href /app/
+flutter build web --release --base-href /app/ \
+  --dart-define=DEMO_MODE=false \
+  --dart-define=API_BASE_URL=https://api.example.com \
+  --dart-define=OIDC_ISSUER=https://id.example.com/realms/pretty-listener \
+  --dart-define=OIDC_WEB_CLIENT_ID=pretty-listener-web \
+  --dart-define=BUILD_SOURCE_REVISION="$(git rev-parse HEAD)"
 
 cd ../landing
 npm install
+npm run test:release
 npm run build
 npm run mount:app
 npm run preview:site
@@ -28,12 +54,24 @@ npm run preview:site
 
 The integrated preview is available at `http://localhost:4173`; landing CTAs and
 direct `/app/...` routes use the same origin. Production environment values and
-native build commands are documented in [`app/README.md`](app/README.md).
+native build commands are documented in [`app/README.md`](app/README.md). For a
+local demo bundle use a profile build with `--dart-define=DEMO_MODE=true`;
+release builds deliberately reject demo mode.
+
+The Flutter, backend, and desktop product versions must match; the landing
+validation currently expects `0.1.0`. Download binaries are never read from
+`landing/public/`. An ordinary build intentionally omits `/downloads/` and hides
+its CTAs until `npm run stage:downloads` has validated a version-aligned,
+release-signed APK and a signed desktop release manifest. The staging inputs are
+documented in `landing/release-downloads/README.md`; `npm run
+validate:downloads` is the release gate, while `npm run check` also supports the
+safe no-download state.
 
 ## Checks
 
 ```bash
 cd landing
+npm run test:release
 npm run check
 npm run test:visual
 

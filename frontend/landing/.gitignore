@@ -3,3 +3,5 @@ dist/
 .astro/
 public/downloads/*
 !public/downloads/README.md
+release-downloads/*
+!release-downloads/README.md
