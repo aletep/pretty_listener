@@ -59,6 +59,7 @@ python3.11 -m venv "$VENV"
     --oidc-issuer "$RELEASE_OIDC_ISSUER" \
     --oidc-client-id "$RELEASE_OIDC_CLIENT_ID"
 "$VENV/bin/python" -m pip install -c packaging/locks/macos-py311.txt ".[macos,dev,build]"
+"$VENV/bin/python" packaging/release_tools.py verify-installed-package-data
 "$VENV/bin/python" packaging/release_tools.py check-clean
 CMAKE_ARGS="-DGGML_METAL=on" "$VENV/bin/python" -m pip install \
     --force-reinstall \

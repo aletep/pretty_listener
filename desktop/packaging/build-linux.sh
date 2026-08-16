@@ -242,6 +242,7 @@ if [[ "$SUMMARY_ACCELERATOR" == "cuda" ]]; then
     "$VENV/bin/python" -m pip install --force-reinstall --no-deps "$LLAMA_CUDA_WHEEL"
 fi
 "$VENV/bin/python" -m pip install -c packaging/locks/linux-py311.txt ".[dev,build]"
+"$VENV/bin/python" packaging/release_tools.py verify-installed-package-data
 if [[ "$SUMMARY_ACCELERATOR" == "cuda" ]]; then
     "$VENV/bin/python" -c 'from pretty_listener.runtime import probe_builtin_summary_accelerator; detected = probe_builtin_summary_accelerator(); assert detected == "cuda", f"llama.cpp CUDA runtime probe returned {detected}"'
 fi

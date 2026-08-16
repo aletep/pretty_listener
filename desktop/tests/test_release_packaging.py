@@ -303,7 +303,33 @@ class ReleasePackagingTest(unittest.TestCase):
 
         self.assertIn('packages = ["pretty_listener"]', pyproject)
         self.assertIn('package-dir = {pretty_listener = "."}', pyproject)
+        self.assertIn('"benchmark_fixtures/summary/*.json"', pyproject)
         self.assertTrue((ROOT / "__init__.py").is_file())
+
+    def test_installed_package_data_is_required_and_hash_bound(self) -> None:
+        relative_path = release_tools.REQUIRED_INSTALLED_PACKAGE_DATA[0]
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source_root = root / "source"
+            package_root = root / "installed" / "pretty_listener"
+            source_path = source_root.joinpath(*relative_path.parts)
+            installed_path = package_root.joinpath(*relative_path.parts)
+            source_path.parent.mkdir(parents=True)
+            installed_path.parent.mkdir(parents=True)
+            source_path.write_bytes(b'{"schema_version": 1}\n')
+            installed_path.write_bytes(source_path.read_bytes())
+
+            release_tools.verify_installed_package_data(package_root, source_root)
+
+            installed_path.unlink()
+            with self.assertRaisesRegex(
+                RuntimeError, "installed package data is missing"
+            ):
+                release_tools.verify_installed_package_data(package_root, source_root)
+
+            installed_path.write_bytes(b'{"schema_version": 2}\n')
+            with self.assertRaisesRegex(RuntimeError, "does not match"):
+                release_tools.verify_installed_package_data(package_root, source_root)
 
     def test_architecture_check_rejects_32_bit_python(self) -> None:
         with (

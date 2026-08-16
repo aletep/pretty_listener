@@ -49,6 +49,9 @@ except ModuleNotFoundError as exc:
 
 
 ROOT = Path(__file__).resolve().parents[1]
+REQUIRED_INSTALLED_PACKAGE_DATA = (
+    PurePosixPath("benchmark_fixtures/summary/summary_eval_v1.json"),
+)
 PARAKEET_RUNTIME_METADATA = {
     "schema_version": 1,
     "runtime_version": "1.0.0",
@@ -720,6 +723,42 @@ def project_version(root: Path = ROOT) -> str:
     return version_match.group(1)
 
 
+def verify_installed_package_data(
+    package_root: Path | None = None,
+    source_root: Path = ROOT,
+) -> None:
+    """Require release-critical package data to match the source byte-for-byte."""
+
+    if package_root is None:
+        package_spec = importlib.util.find_spec("pretty_listener")
+        if package_spec is None or package_spec.origin is None:
+            raise RuntimeError("Installed pretty_listener package cannot be located")
+        package_root = Path(package_spec.origin).resolve().parent
+    else:
+        package_root = package_root.resolve()
+    source_root = source_root.resolve()
+
+    for relative_path in REQUIRED_INSTALLED_PACKAGE_DATA:
+        source_path = source_root.joinpath(*relative_path.parts)
+        installed_path = package_root.joinpath(*relative_path.parts)
+        if not source_path.is_file():
+            raise RuntimeError(
+                f"Required source package data is missing: {source_path}"
+            )
+        if not installed_path.is_file():
+            raise RuntimeError(
+                f"Required installed package data is missing: {installed_path}"
+            )
+        if (
+            installed_path.stat().st_size != source_path.stat().st_size
+            or sha256(installed_path) != sha256(source_path)
+        ):
+            raise RuntimeError(
+                "Installed package data does not match the release source: "
+                f"{installed_path}"
+            )
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -1164,6 +1203,9 @@ def main() -> int:
     subparsers = parser.add_subparsers(dest="command", required=True)
     subparsers.add_parser("version")
     subparsers.add_parser("check-clean")
+    package_data_parser = subparsers.add_parser("verify-installed-package-data")
+    package_data_parser.add_argument("--package-root", type=Path)
+    package_data_parser.add_argument("--source-root", type=Path, default=ROOT)
     arch_parser = subparsers.add_parser("check-arch")
     arch_parser.add_argument("expected")
     verify_parser = subparsers.add_parser("verify-ffmpeg")
@@ -1259,6 +1301,8 @@ def main() -> int:
         print(project_version())
     elif args.command == "check-clean":
         check_clean()
+    elif args.command == "verify-installed-package-data":
+        verify_installed_package_data(args.package_root, args.source_root)
     elif args.command == "check-arch":
         verify_architecture(args.expected)
     elif args.command == "verify-ffmpeg":

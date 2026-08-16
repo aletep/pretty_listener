@@ -94,6 +94,8 @@ if ($Nvidia) {
 }
 & $Python -m pip install -c "packaging/locks/windows-py311.txt" ".[windows,dev,build]"
 if ($LASTEXITCODE -ne 0) { throw "Dependency installation failed" }
+& $Python packaging/release_tools.py verify-installed-package-data
+if ($LASTEXITCODE -ne 0) { throw "Installed package data verification failed" }
 if ($Nvidia) {
     & $Python -c 'from pretty_listener.runtime import probe_builtin_summary_accelerator; detected = probe_builtin_summary_accelerator(); assert detected == "cuda", f"llama.cpp CUDA runtime probe returned {detected}"'
     if ($LASTEXITCODE -ne 0) { throw "llama.cpp CUDA runtime probe failed" }

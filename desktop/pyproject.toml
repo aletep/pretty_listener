@@ -54,4 +54,7 @@ packages = ["pretty_listener"]
 package-dir = {pretty_listener = "."}
 
 [tool.setuptools.package-data]
-pretty_listener = ["assets/*.png"]
+pretty_listener = [
+    "assets/*.png",
+    "benchmark_fixtures/summary/*.json",
+]

@@ -21,16 +21,49 @@ def load_object(path: Path) -> dict[str, Any]:
 def render_realm(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
     realm_name = overlay.get("realm")
     if realm_name != base.get("realm") or realm_name != "pretty-listener":
-        raise SystemExit("The realm overlay does not target the canonical pretty-listener realm")
+        raise SystemExit(
+            "The realm overlay does not target the canonical pretty-listener realm"
+        )
 
     result = copy.deepcopy(base)
     realm_overrides = overlay.get("realmOverrides", {})
     if not isinstance(realm_overrides, dict):
         raise SystemExit("realmOverrides must be a JSON object")
-    allowed_realm_overrides = {"sslRequired"}
+    allowed_realm_overrides = {
+        "sslRequired",
+        "bruteForceProtected",
+        "permanentLockout",
+        "failureFactor",
+        "waitIncrementSeconds",
+        "quickLoginCheckMilliSeconds",
+        "minimumQuickLoginWaitSeconds",
+        "maxFailureWaitSeconds",
+        "maxDeltaTimeSeconds",
+    }
     unexpected = set(realm_overrides) - allowed_realm_overrides
     if unexpected:
-        raise SystemExit(f"Unsupported realm override(s): {', '.join(sorted(unexpected))}")
+        raise SystemExit(
+            f"Unsupported realm override(s): {', '.join(sorted(unexpected))}"
+        )
+    for name in ("bruteForceProtected", "permanentLockout"):
+        value = realm_overrides.get(name)
+        if value is not None and not isinstance(value, bool):
+            raise SystemExit(f"{name} must be a boolean")
+    for name in (
+        "failureFactor",
+        "waitIncrementSeconds",
+        "quickLoginCheckMilliSeconds",
+        "minimumQuickLoginWaitSeconds",
+        "maxFailureWaitSeconds",
+        "maxDeltaTimeSeconds",
+    ):
+        value = realm_overrides.get(name)
+        if value is not None and (
+            isinstance(value, bool) or not isinstance(value, int) or value < 0
+        ):
+            raise SystemExit(f"{name} must be a non-negative integer")
+    if realm_overrides.get("failureFactor", 1) < 1:
+        raise SystemExit("failureFactor must be at least 1")
     result.update(realm_overrides)
 
     clients = result.get("clients")
@@ -43,7 +76,9 @@ def render_realm(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any
         if isinstance(client, dict) and isinstance(client.get("clientId"), str)
     }
     for override in client_overrides:
-        if not isinstance(override, dict) or not isinstance(override.get("clientId"), str):
+        if not isinstance(override, dict) or not isinstance(
+            override.get("clientId"), str
+        ):
             raise SystemExit("Every client override must contain a string clientId")
         client_id = override["clientId"]
         client = clients_by_id.get(client_id)
@@ -61,7 +96,9 @@ def render_realm(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any
                 if not isinstance(values, list) or not all(
                     isinstance(value, str) and value for value in values
                 ):
-                    raise SystemExit(f"{client_id}.{name} must be a non-empty string array")
+                    raise SystemExit(
+                        f"{client_id}.{name} must be a non-empty string array"
+                    )
                 client[name] = values
     return result
 

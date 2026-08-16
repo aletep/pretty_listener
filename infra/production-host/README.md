@@ -118,10 +118,11 @@ sudo chmod 0644 /etc/pretty-listener/keycloak/pretty-listener-realm.json
 
 The overlay registers `https://prettylistener.ru/app/*` for the web client and
 the apex `https://prettylistener.ru` origin. Desktop and mobile retain their
-PKCE loopback redirects. `--import-realm` imports only into an empty H2 realm;
-it does not update existing persistent realm data. Treat this profile as a
-fresh install, or reconcile an existing realm through the Keycloak Admin API
-before enabling public login.
+PKCE loopback redirects. It also enables bounded Keycloak brute-force
+protection before the realm becomes public. `--import-realm` imports only into
+an empty H2 realm; it does not update existing persistent realm data. Treat
+this profile as a fresh install, or reconcile an existing realm through the
+Keycloak Admin API before enabling public login.
 
 ## Static files, TLS, and startup
 

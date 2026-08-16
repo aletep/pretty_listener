@@ -49,7 +49,10 @@ def test_aiosqlite_is_a_runtime_dependency_for_the_container() -> None:
 
 
 def test_bridge_settings_are_explicitly_staging_and_not_production() -> None:
-    values = _env_values(PROFILE_ROOT / "env/backend.env.example")
+    example_path = PROFILE_ROOT / "env/backend.env.example"
+    example = example_path.read_text(encoding="utf-8")
+    assert example.count("__GENERATE_AT_INSTALL__") == 2
+    values = _env_values(example_path)
     settings = AppSettings(**values)
 
     assert settings.environment == "staging"
@@ -99,6 +102,10 @@ def test_production_realm_overlay_replaces_only_web_public_urls() -> None:
     )
 
     assert rendered["sslRequired"] == "external"
+    assert rendered["bruteForceProtected"] is True
+    assert rendered["permanentLockout"] is False
+    assert rendered["failureFactor"] == 5
+    assert rendered["maxFailureWaitSeconds"] == 900
     web = _oidc_client(rendered, "pretty-listener-web")
     desktop = _oidc_client(rendered, "pretty-listener-desktop")
     mobile = _oidc_client(rendered, "pretty-listener-mobile")
@@ -116,6 +123,8 @@ def test_nginx_keeps_future_domains_isolated() -> None:
     assert re.search(r"listen 443 ssl default_server;.*?server_name _;.*?return 444;", nginx, re.S)
     assert "proxy_pass http://127.0.0.1:18000/;" in nginx
     assert "proxy_pass http://127.0.0.1:18080;" in nginx
+    assert "location ^~ /auth/" in nginx
+    assert not re.search(r"^\s*location /auth/", nginx, re.M)
     assert "location ^~ /api/v1/admin/" in nginx
     assert "location ^~ /auth/admin/" in nginx
     assert "location ^~ /auth/realms/master/" in nginx
