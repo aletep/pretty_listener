@@ -156,6 +156,9 @@ def _forbidden_payload_paths(root: Path) -> list[str]:
 
 
 def _verify_artifact_payload(path: Path) -> dict[str, object]:
+    # Extraction runs from a temporary directory, so a release path supplied
+    # relative to the repository would otherwise be resolved from the wrong cwd.
+    path = path.resolve()
     with tempfile.TemporaryDirectory(prefix="pretty-listener-payload-") as temporary:
         root = Path(temporary) / "root"
         root.mkdir()

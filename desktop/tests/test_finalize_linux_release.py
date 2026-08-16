@@ -173,6 +173,22 @@ class FinalizeLinuxReleaseTest(unittest.TestCase):
         self.assertTrue(any("av.libs" in finding for finding in findings))
         self.assertTrue(any("libx264" in finding for finding in findings))
 
+    def test_payload_inspection_resolves_artifact_before_changing_cwd(self) -> None:
+        completed = mock.Mock(returncode=0, stderr="")
+        relative_artifact = Path("dist/release/0.1.0/example.deb")
+
+        with mock.patch.object(
+            finalize_linux_release.subprocess,
+            "run",
+            return_value=completed,
+        ) as run:
+            result = finalize_linux_release._verify_artifact_payload(relative_artifact)
+
+        command = run.call_args.args[0]
+        self.assertTrue(Path(command[2]).is_absolute())
+        self.assertEqual(relative_artifact.resolve(), Path(command[2]))
+        self.assertTrue(result["pyav_absent"])
+
     def test_private_key_must_match_pinned_public_key(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
