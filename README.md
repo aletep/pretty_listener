@@ -71,8 +71,9 @@ scripts/build-production-frontend.sh
 ```
 
 The builder requires a clean commit, pins the full source revision into Flutter,
-and fails if the generated `frontend/landing/dist/` still contains localhost,
-reserved placeholder domains, or release-test endpoints.
+requires the staged signed downloads, and fails if the generated
+`frontend/landing/dist/` still contains localhost, reserved placeholder domains,
+release-test endpoints, hidden download CTAs, or missing localized release pages.
 
 GitLab runs the source gate on merge requests, the default branch, and tags. A tag
 also runs the stricter publication gate and cannot pass without the protected

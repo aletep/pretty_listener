@@ -135,6 +135,8 @@ validate_preflight
         --dart-define="API_BASE_URL=$PRETTY_LISTENER_RELEASE_API_BASE_URL" \
         --dart-define="OIDC_ISSUER=$PRETTY_LISTENER_RELEASE_OIDC_ISSUER" \
         --dart-define=OIDC_MOBILE_CLIENT_ID=pretty-listener-mobile \
+        --dart-define=OIDC_GOOGLE_ENABLED=false \
+        --dart-define=OIDC_YANDEX_ENABLED=false \
         --dart-define="BUILD_SOURCE_REVISION=$source_revision"
 )
 

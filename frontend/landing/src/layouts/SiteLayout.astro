@@ -7,14 +7,19 @@ interface Props {
   title: string;
   description: string;
   path?: string;
+  canonicalPath?: string;
   noindex?: boolean;
 }
 
-const { locale, title, description, path = '', noindex = false } = Astro.props;
+const { locale, title, description, path = '', canonicalPath, noindex = false } = Astro.props;
 const site = Astro.site ?? new URL('http://localhost:4321');
 const localizedPath = `/${locale}/${path}`.replace(/\/+/g, '/');
-const canonical = new URL(localizedPath, site);
+const canonical = new URL(canonicalPath ?? localizedPath, site);
 const socialImage = new URL('/assets/pretty-listener-1024.png', site);
+const ogLocales: Record<Locale, string> = {
+  en: 'en_US', ru: 'ru_RU', de: 'de_DE', fr: 'fr_FR',
+  it: 'it_IT', es: 'es_ES', pt: 'pt_PT',
+};
 ---
 
 <!doctype html>
@@ -26,22 +31,28 @@ const socialImage = new URL('/assets/pretty-listener-1024.png', site);
     <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
     <meta name="theme-color" content="#090909" media="(prefers-color-scheme: dark)" />
     <meta name="color-scheme" content="light dark" />
-    {noindex && <meta name="robots" content="noindex,nofollow" />}
+    {noindex && <meta name="robots" content="noindex,follow" />}
     <link rel="canonical" href={canonical} />
     {locales.map((lang) => (
       <link rel="alternate" hreflang={lang} href={new URL(`/${lang}/${path}`, site)} />
     ))}
-    <link rel="alternate" hreflang="x-default" href={new URL(`/en/${path}`, site)} />
+    <link rel="alternate" hreflang="x-default" href={new URL('/', site)} />
     <link rel="icon" href="/favicon.png" type="image/png" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <meta property="og:type" content="website" />
     <meta property="og:site_name" content="Pretty Listener" />
-    <meta property="og:locale" content={locale} />
+    <meta property="og:locale" content={ogLocales[locale]} />
+    {locales.filter((lang) => lang !== locale).map((lang) => (
+      <meta property="og:locale:alternate" content={ogLocales[lang]} />
+    ))}
     <meta property="og:title" content={title} />
     <meta property="og:description" content={description} />
     <meta property="og:url" content={canonical} />
     <meta property="og:image" content={socialImage} />
-    <meta name="twitter:card" content="summary_large_image" />
+    <meta property="og:image:alt" content="Pretty Listener" />
+    <meta property="og:image:width" content="1024" />
+    <meta property="og:image:height" content="1024" />
+    <meta name="twitter:card" content="summary" />
     <meta name="twitter:title" content={title} />
     <meta name="twitter:description" content={description} />
     <meta name="twitter:image" content={socialImage} />

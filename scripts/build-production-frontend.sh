@@ -66,6 +66,8 @@ validator="$REPOSITORY_ROOT/scripts/validate_frontend_release.py"
 SITE_URL="${SITE_URL%/}"
 PRETTY_LISTENER_RELEASE_API_BASE_URL="${PRETTY_LISTENER_RELEASE_API_BASE_URL%/}"
 PRETTY_LISTENER_RELEASE_OIDC_ISSUER="${PRETTY_LISTENER_RELEASE_OIDC_ISSUER%/}"
+oidc_google_enabled=false
+oidc_yandex_enabled=false
 
 flutter_no_proxy="127.0.0.1,localhost,::1"
 if [[ -n "${NO_PROXY:-}" ]]; then
@@ -83,6 +85,8 @@ fi
         --dart-define=OIDC_ISSUER="$PRETTY_LISTENER_RELEASE_OIDC_ISSUER" \
         --dart-define=OIDC_WEB_CLIENT_ID=pretty-listener-web \
         --dart-define=OIDC_MOBILE_CLIENT_ID=pretty-listener-mobile \
+        --dart-define=OIDC_GOOGLE_ENABLED="$oidc_google_enabled" \
+        --dart-define=OIDC_YANDEX_ENABLED="$oidc_yandex_enabled" \
         --dart-define=ALLOW_INSECURE_LOCAL_HTTP=false \
         --dart-define=BUILD_SOURCE_REVISION="$source_revision"
 )
@@ -91,7 +95,15 @@ node_toolchain_dir="$(dirname "$node_bin")"
 (
     cd "$REPOSITORY_ROOT/frontend/landing"
     env PATH="$node_toolchain_dir:${PATH}" "$npm_bin" ci --ignore-scripts
-    env SITE_URL="$SITE_URL" PATH="$node_toolchain_dir:${PATH}" \
+    env \
+        PRETTY_LISTENER_LANDING_ROOT="$REPOSITORY_ROOT/frontend/landing" \
+        PRETTY_LISTENER_REPOSITORY_ROOT="$REPOSITORY_ROOT" \
+        PATH="$node_toolchain_dir:${PATH}" \
+        "$npm_bin" run validate:downloads
+    env SITE_URL="$SITE_URL" \
+        PRETTY_LISTENER_LANDING_ROOT="$REPOSITORY_ROOT/frontend/landing" \
+        PRETTY_LISTENER_REPOSITORY_ROOT="$REPOSITORY_ROOT" \
+        PATH="$node_toolchain_dir:${PATH}" \
         "$npm_bin" run build
     env PATH="$node_toolchain_dir:${PATH}" "$npm_bin" run mount:app
 )

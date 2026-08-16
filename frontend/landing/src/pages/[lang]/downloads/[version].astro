@@ -1,0 +1,21 @@
+---
+import DownloadCenter from '@/components/DownloadCenter.astro';
+import { locales, type Locale } from '@/i18n/content';
+import { readBuildDownloadReleases } from '@/release/build-context';
+import type { DownloadRelease } from '@/release/downloads';
+
+export async function getStaticPaths() {
+  const releases = await readBuildDownloadReleases();
+  return releases.flatMap((release) =>
+    locales.map((lang) => ({
+      params: { lang, version: release.version },
+      props: { locale: lang, release, isCurrent: release.version === releases[0]?.version },
+    })),
+  );
+}
+
+interface Props { locale: Locale; release: DownloadRelease; isCurrent: boolean }
+const { locale, release, isCurrent } = Astro.props;
+---
+
+<DownloadCenter locale={locale} release={release} versionDetail isCurrent={isCurrent} />

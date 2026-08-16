@@ -1,0 +1,91 @@
+---
+import { ArrowLeft, ArrowRight, Check, FileArchive } from '@lucide/astro';
+
+import Footer from '@/components/Footer.astro';
+import Header from '@/components/Header.astro';
+import {
+  content,
+  downloadPageLabels,
+  locales,
+  uiLabels,
+  type Locale,
+} from '@/i18n/content';
+import SiteLayout from '@/layouts/SiteLayout.astro';
+import { readBuildDownloadReleases } from '@/release/build-context';
+
+export function getStaticPaths() {
+  return locales.map((lang) => ({ params: { lang }, props: { locale: lang } }));
+}
+
+interface Props { locale: Locale }
+const { locale } = Astro.props;
+const copy = content[locale];
+const page = downloadPageLabels[locale];
+const ui = uiLabels[locale];
+const releases = await readBuildDownloadReleases();
+const formattedDate = (createdAt: string) =>
+  new Intl.DateTimeFormat(locale, { dateStyle: 'long', timeZone: 'UTC' }).format(
+    new Date(createdAt),
+  );
+---
+
+<SiteLayout locale={locale} title={`${page.archiveTitle} — Pretty Listener`} description={page.archiveText} path="downloads/versions/">
+  <a class="skip-link" href="#main">{ui.skip}</a>
+  <Header locale={locale} copy={copy} />
+  <main id="main" class="versions-page">
+    <section class="section versions-hero">
+      <div class="section-inner">
+        <a class="back-link" href={`/${locale}/downloads/`}><ArrowLeft size={17} />{page.back}</a>
+        <span class="kicker">{page.archiveKicker}</span>
+        <h1>{page.archiveTitle}</h1>
+        <p>{page.archiveText}</p>
+      </div>
+    </section>
+    <section class="section">
+      <div class="section-inner">
+        {releases.length > 0 ? (
+          <div class="archive-release-list">
+            {releases.map((release, index) => (
+              <article class="archive-release">
+                <div class="archive-icon"><FileArchive size={28} /></div>
+                <div>
+                  <span><Check size={14} />{index === 0 ? page.current : page.released}</span>
+                  <h2>Pretty Listener {release.version}</h2>
+                  <time datetime={release.created_at}>{page.released}: {formattedDate(release.created_at)}</time>
+                </div>
+                <div class="archive-platforms"><span>Android APK</span><span>Linux DEB</span><span>Linux AppImage</span></div>
+                <a class="button button-primary" href={`/${locale}/downloads/${release.version}/`}>{page.files}<ArrowRight size={17} /></a>
+              </article>
+            ))}
+          </div>
+        ) : (
+          <p>{page.comingSoonText}</p>
+        )}
+      </div>
+    </section>
+  </main>
+  <Footer locale={locale} copy={copy} />
+</SiteLayout>
+
+<style>
+  .versions-hero { border-bottom: 1px solid var(--border); background: var(--surface); }
+  .versions-hero .section-inner { max-width: 900px; }
+  .versions-hero h1 { margin-top: 12px; }
+  .versions-hero p { max-width: 720px; color: var(--text-muted); font-size: 18px; }
+  .back-link { display: inline-flex; align-items: center; gap: 7px; margin-bottom: 45px; color: var(--text-muted); font-size: 14px; font-weight: 700; }
+  .archive-release-list { display: grid; gap: 14px; }
+  .archive-release { display: grid; grid-template-columns: 58px minmax(0, 1fr) auto auto; align-items: center; gap: 22px; padding: 26px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-raised); }
+  .archive-icon { display: grid; width: 54px; height: 54px; place-items: center; border-radius: 9px; background: var(--blue-soft); color: var(--blue); }
+  .archive-release div:nth-child(2) > span { display: inline-flex; align-items: center; gap: 5px; color: var(--green); font-size: 11px; font-weight: 800; text-transform: uppercase; }
+  .archive-release h2 { margin: 5px 0; font-size: 24px; }
+  .archive-release time { color: var(--text-muted); font-size: 13px; }
+  .archive-platforms { display: flex; flex-wrap: wrap; gap: 6px; }
+  .archive-platforms span { padding: 6px 8px; border-radius: 5px; background: var(--surface-muted); font-size: 11px; font-weight: 700; }
+  @media (max-width: 820px) { .archive-release { grid-template-columns: 54px 1fr; } .archive-platforms, .archive-release > .button { grid-column: 1 / -1; } }
+  @media (max-width: 560px) {
+    .versions-hero .section-inner { min-width: 0; }
+    .versions-hero h1, .versions-hero p { overflow-wrap: anywhere; }
+    .versions-hero h1 { font-size: 44px; }
+    .archive-release > .button { width: 100%; }
+  }
+</style>

@@ -43,6 +43,7 @@ async function activateSemantics() {
 try {
   await page.goto(`${baseUrl}/app/dialogs`, { waitUntil: 'domcontentloaded', timeout: 30_000 });
   await page.waitForSelector('flutter-view', { timeout: 30_000 });
+  await page.waitForSelector('#app-loading', { state: 'detached', timeout: 30_000 });
   await page.waitForTimeout(3_000);
   await activateSemantics();
   await page.getByRole('button', { name: 'Continue with Pretty Listener' }).click();
@@ -54,6 +55,7 @@ try {
 
   await page.waitForURL(`${baseUrl}/app/dialogs`, { timeout: 30_000 });
   await page.waitForSelector('flutter-view', { timeout: 30_000 });
+  await page.waitForSelector('#app-loading', { state: 'detached', timeout: 30_000 });
   await page.waitForTimeout(4_000);
   await activateSemantics();
   assert.ok(await page.getByText('Dialogs', { exact: true }).count(), 'Dialogs screen did not load');

@@ -3,7 +3,10 @@ import { execFile } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import {
   access,
+  chmod,
   copyFile,
+  link,
+  mkdir,
   mkdtemp,
   readFile,
   readdir,
@@ -66,6 +69,7 @@ type DesktopReleaseManifest = {
 export const landingRoot = fileURLToPath(new URL('../../', import.meta.url));
 export const repositoryRoot = fileURLToPath(new URL('../../../../', import.meta.url));
 export const downloadStagingDirectory = path.join(landingRoot, 'release-downloads');
+export const downloadArchiveDirectory = path.join(landingRoot, 'release-archive');
 export const publicDownloadsDirectory = path.join(landingRoot, 'public', 'downloads');
 
 const sha256Pattern = /^[0-9a-f]{64}$/;
@@ -141,6 +145,7 @@ export async function readValidatedDownloadRelease(options: {
   verifyAndroidSignature?: boolean;
   apksigner?: string;
   aapt?: string;
+  expectedVersion?: string;
 } = {}): Promise<DownloadRelease | null> {
   const directory = options.directory ?? downloadStagingDirectory;
   const manifestPath = path.join(directory, 'release-manifest.json');
@@ -158,7 +163,11 @@ export async function readValidatedDownloadRelease(options: {
     throw new Error(`Download release manifest is invalid: ${manifestPath}`, { cause: error });
   }
   const release = validateManifestShape(value);
-  const productVersion = await readProductVersion(options.productRoot ?? repositoryRoot);
+  const productVersion = options.expectedVersion ??
+    await readProductVersion(options.productRoot ?? repositoryRoot);
+  if (!versionPattern.test(productVersion)) {
+    throw new Error(`Expected download release version is invalid: ${productVersion}`);
+  }
   if (release.version !== productVersion) {
     throw new Error(
       `Download release version ${release.version} does not match product ${productVersion}`,
@@ -193,6 +202,12 @@ export async function readValidatedDownloadRelease(options: {
   const android = release.artifacts.find((item) => item.id === 'android-apk')!;
   if (android.signer_sha256 !== release.provenance.android_signer_sha256) {
     throw new Error('Android signer provenance does not match the APK metadata');
+  }
+  const trustedAndroidSigner = await readPinnedAndroidSigner(
+    options.productRoot ?? repositoryRoot,
+  );
+  if (release.provenance.android_signer_sha256 !== trustedAndroidSigner) {
+    throw new Error('Android signer does not match the pinned product identity');
   }
   const desktopManifestPath = path.join(directory, desktopManifestName);
   if ((await sha256File(desktopManifestPath)) !== release.provenance.desktop_manifest_sha256) {
@@ -277,6 +292,52 @@ export async function readValidatedDownloadRelease(options: {
   return release;
 }
 
+async function readPinnedAndroidSigner(root: string): Promise<string> {
+  const source = await readFile(path.join(root, 'release', 'keys', 'README.md'), 'utf8');
+  const matches = [...source.matchAll(/^Android certificate DER:\s*([0-9a-f]{64})\s*$/gim)];
+  const digest = matches[0]?.[1];
+  if (matches.length !== 1 || !digest) {
+    throw new Error('Pinned Android certificate digest is missing or ambiguous');
+  }
+  return digest.toLowerCase();
+}
+
+export async function readValidatedDownloadArchive(options: {
+  directory?: string;
+  productRoot?: string;
+  verifyAndroidSignature?: boolean;
+  apksigner?: string;
+  aapt?: string;
+} = {}): Promise<DownloadRelease[]> {
+  const directory = options.directory ?? downloadArchiveDirectory;
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const releases: DownloadRelease[] = [];
+  for (const entry of entries) {
+    if (entry.name === 'README.md' && entry.isFile()) continue;
+    if (entry.isSymbolicLink() || !entry.isDirectory() || !versionPattern.test(entry.name)) {
+      throw new Error(`Download archive contains an unsafe entry: ${entry.name}`);
+    }
+    const release = await readValidatedDownloadRelease({
+      directory: path.join(directory, entry.name),
+      required: true,
+      productRoot: options.productRoot,
+      verifyAndroidSignature: options.verifyAndroidSignature,
+      apksigner: options.apksigner,
+      aapt: options.aapt,
+      expectedVersion: entry.name,
+    });
+    releases.push(release!);
+  }
+  releases.sort((left, right) => compareReleaseVersions(right.version, left.version));
+  return releases;
+}
+
 export async function assertPublicDownloadsAreEmpty(
   directory = publicDownloadsDirectory,
 ): Promise<void> {
@@ -300,6 +361,7 @@ export async function publishDownloadRelease(
     verifyAndroidSignature?: boolean;
     apksigner?: string;
     aapt?: string;
+    archiveDirectory?: string;
   } = {},
 ): Promise<DownloadRelease | null> {
   const root = outputRoot instanceof URL ? fileURLToPath(outputRoot) : outputRoot;
@@ -317,24 +379,102 @@ export async function publishDownloadRelease(
     aapt: options.aapt,
   });
   if (!release) return null;
+  const archivedReleases = await readValidatedDownloadArchive({
+    directory: options.archiveDirectory,
+    productRoot: options.productRoot,
+    verifyAndroidSignature: options.verifyAndroidSignature ?? true,
+    apksigner: options.apksigner,
+    aapt: options.aapt,
+  });
+  const nonHistorical = archivedReleases.find(
+    (item) => compareReleaseVersions(item.version, release.version) >= 0,
+  );
+  if (nonHistorical) {
+    throw new Error(
+      `Archived release ${nonHistorical.version} must precede current release ${release.version}`,
+    );
+  }
   const temporary = await mkdtemp(path.join(root, '.pretty-listener-downloads-'));
   try {
+    const metadataNames = [
+      'SHA256SUMS',
+      'release-manifest.json',
+      desktopManifestName,
+      desktopManifestSignatureName,
+      desktopPublicKeyName,
+    ];
+    const artifactNames = release.artifacts.map((item) => item.name);
     await Promise.all(
-      [
-        ...release.artifacts.map((item) => item.name),
-        'SHA256SUMS',
-        'release-manifest.json',
-        desktopManifestName,
-        desktopManifestSignatureName,
-        desktopPublicKeyName,
-      ].map((name) => copyFile(path.join(directory, name), path.join(temporary, name))),
+      [...artifactNames, ...metadataNames].map((name) =>
+        copyFile(path.join(directory, name), path.join(temporary, name)),
+      ),
     );
+    const versionDirectory = path.join(temporary, release.version);
+    await mkdir(versionDirectory);
+    await Promise.all([
+      ...artifactNames.map((name) =>
+        link(path.join(temporary, name), path.join(versionDirectory, name)),
+      ),
+      ...metadataNames.map((name) =>
+        copyFile(path.join(temporary, name), path.join(versionDirectory, name)),
+      ),
+    ]);
+    for (const archived of archivedReleases) {
+      const archivedSource = path.join(
+        options.archiveDirectory ?? downloadArchiveDirectory,
+        archived.version,
+      );
+      const archivedDestination = path.join(temporary, archived.version);
+      await mkdir(archivedDestination);
+      await Promise.all([
+        ...archived.artifacts.map((item) =>
+          copyFile(
+            path.join(archivedSource, item.name),
+            path.join(archivedDestination, item.name),
+          ),
+        ),
+        ...metadataNames.map((name) =>
+          copyFile(
+            path.join(archivedSource, name),
+            path.join(archivedDestination, name),
+          ),
+        ),
+      ]);
+    }
+    await normalizePublishedPermissions(temporary);
     await rename(temporary, destination);
   } catch (error) {
     await rm(temporary, { recursive: true, force: true });
     throw error;
   }
   return release;
+}
+
+async function normalizePublishedPermissions(directory: string): Promise<void> {
+  await chmod(directory, 0o755);
+  const entries = await readdir(directory, { withFileTypes: true });
+  await Promise.all(
+    entries.map(async (entry) => {
+      const target = path.join(directory, entry.name);
+      if (entry.isDirectory()) {
+        await normalizePublishedPermissions(target);
+      } else if (entry.isFile()) {
+        await chmod(target, 0o644);
+      } else {
+        throw new Error(`Published download tree contains an unsafe entry: ${entry.name}`);
+      }
+    }),
+  );
+}
+
+export function compareReleaseVersions(left: string, right: string): number {
+  const leftParts = left.split('.').map(Number);
+  const rightParts = right.split('.').map(Number);
+  for (let index = 0; index < 3; index += 1) {
+    const difference = leftParts[index] - rightParts[index];
+    if (difference !== 0) return difference;
+  }
+  return 0;
 }
 
 export async function verifyAndroidApkSignature(

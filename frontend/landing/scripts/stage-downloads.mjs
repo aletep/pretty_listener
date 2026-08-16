@@ -2,8 +2,11 @@ import { execFile } from 'node:child_process';
 import {
   access,
   copyFile,
+  link,
+  mkdir,
   mkdtemp,
   readFile,
+  readdir,
   rename,
   rm,
   stat,
@@ -13,7 +16,9 @@ import { fileURLToPath } from 'node:url';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import {
+  downloadArchiveDirectory,
   downloadStagingDirectory,
+  compareReleaseVersions,
   expectedDownloadArtifacts,
   readAndroidApkMetadata,
   readProductVersion,
@@ -233,7 +238,18 @@ try {
     apksigner,
     aapt,
   });
-  await replaceDirectory(temporaryDirectory, downloadStagingDirectory);
+  const unchanged = await archiveFormerCurrentRelease({
+    currentVersion: productVersion,
+    candidateDirectory: temporaryDirectory,
+    productRoot: root,
+    apksigner,
+    aapt,
+  });
+  if (unchanged) {
+    await rm(temporaryDirectory, { recursive: true, force: true });
+  } else {
+    await replaceDirectory(temporaryDirectory, downloadStagingDirectory);
+  }
 } catch (error) {
   await rm(temporaryDirectory, { recursive: true, force: true });
   throw error;
@@ -348,4 +364,102 @@ async function replaceDirectory(source, destination) {
     throw error;
   }
   if (previousExists) await rm(backup, { recursive: true, force: true });
+}
+
+async function archiveFormerCurrentRelease({
+  currentVersion,
+  candidateDirectory,
+  productRoot,
+  apksigner,
+  aapt,
+}) {
+  let formerManifest;
+  try {
+    formerManifest = JSON.parse(
+      await readFile(path.join(downloadStagingDirectory, 'release-manifest.json'), 'utf8'),
+    );
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw new Error('Existing current download manifest is invalid', { cause: error });
+  }
+  const formerVersion = formerManifest?.version;
+  if (typeof formerVersion !== 'string') {
+    throw new Error('Existing current download manifest has no version');
+  }
+  if (formerVersion === currentVersion) {
+    if (await directoriesMatch(downloadStagingDirectory, candidateDirectory)) return true;
+    throw new Error(
+      `Release ${currentVersion} is already staged and immutable; publish a newer version`,
+    );
+  }
+  if (compareReleaseVersions(currentVersion, formerVersion) <= 0) {
+    throw new Error(
+      `New release ${currentVersion} must be newer than staged release ${formerVersion}`,
+    );
+  }
+  await readValidatedDownloadRelease({
+    directory: downloadStagingDirectory,
+    required: true,
+    productRoot,
+    expectedVersion: formerVersion,
+    verifyAndroidSignature: true,
+    apksigner,
+    aapt,
+  });
+
+  await mkdir(downloadArchiveDirectory, { recursive: true });
+  const destination = path.join(downloadArchiveDirectory, formerVersion);
+  try {
+    await access(destination);
+    if (!(await directoriesMatch(downloadStagingDirectory, destination))) {
+      throw new Error(`Archived release ${formerVersion} is immutable and differs`);
+    }
+    return false;
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+
+  const temporary = await mkdtemp(
+    path.join(downloadArchiveDirectory, `.archive-${formerVersion}-`),
+  );
+  try {
+    const entries = await readdir(downloadStagingDirectory, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink() || !entry.isFile()) {
+        throw new Error(`Existing release contains an unsafe entry: ${entry.name}`);
+      }
+      await link(
+        path.join(downloadStagingDirectory, entry.name),
+        path.join(temporary, entry.name),
+      );
+    }
+    await rename(temporary, destination);
+  } catch (error) {
+    await rm(temporary, { recursive: true, force: true });
+    throw error;
+  }
+  return false;
+}
+
+async function directoriesMatch(left, right) {
+  const [leftEntries, rightEntries] = await Promise.all([
+    readdir(left, { withFileTypes: true }),
+    readdir(right, { withFileTypes: true }),
+  ]);
+  const leftNames = leftEntries.map((entry) => entry.name).sort();
+  const rightNames = rightEntries.map((entry) => entry.name).sort();
+  if (JSON.stringify(leftNames) !== JSON.stringify(rightNames)) return false;
+  for (const name of leftNames) {
+    const leftEntry = leftEntries.find((entry) => entry.name === name);
+    const rightEntry = rightEntries.find((entry) => entry.name === name);
+    if (!leftEntry?.isFile() || !rightEntry?.isFile()) return false;
+    const [leftDetails, rightDetails, leftDigest, rightDigest] = await Promise.all([
+      stat(path.join(left, name)),
+      stat(path.join(right, name)),
+      sha256File(path.join(left, name)),
+      sha256File(path.join(right, name)),
+    ]);
+    if (leftDetails.size !== rightDetails.size || leftDigest !== rightDigest) return false;
+  }
+  return true;
 }

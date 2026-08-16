@@ -33,6 +33,7 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
   @override
   Widget build(BuildContext context) {
     final auth = ref.watch(authControllerProvider);
+    final config = ref.watch(appConfigProvider);
     final wide = MediaQuery.sizeOf(context).width >= 860;
     return Scaffold(
       body: SafeArea(
@@ -71,22 +72,26 @@ class _LoginScreenState extends ConsumerState<LoginScreen> {
                               ),
                         ),
                         const SizedBox(height: 32),
-                        _ProviderButton(
-                          label: context.l10n.continueGoogle,
-                          mark: 'G',
-                          markColor: const Color(0xFF4285F4),
-                          busy: auth.status == AuthStatus.signingIn,
-                          onPressed: () => auth.signIn('google'),
-                        ),
-                        const SizedBox(height: 12),
-                        _ProviderButton(
-                          label: context.l10n.continueYandex,
-                          mark: 'Y',
-                          markColor: const Color(0xFFFC3F1D),
-                          busy: auth.status == AuthStatus.signingIn,
-                          onPressed: () => auth.signIn('yandex'),
-                        ),
-                        const SizedBox(height: 12),
+                        if (config.googleIdentityProviderEnabled) ...[
+                          _ProviderButton(
+                            label: context.l10n.continueGoogle,
+                            mark: 'G',
+                            markColor: const Color(0xFF4285F4),
+                            busy: auth.status == AuthStatus.signingIn,
+                            onPressed: () => auth.signIn('google'),
+                          ),
+                          const SizedBox(height: 12),
+                        ],
+                        if (config.yandexIdentityProviderEnabled) ...[
+                          _ProviderButton(
+                            label: context.l10n.continueYandex,
+                            mark: 'Y',
+                            markColor: const Color(0xFFFC3F1D),
+                            busy: auth.status == AuthStatus.signingIn,
+                            onPressed: () => auth.signIn('yandex'),
+                          ),
+                          const SizedBox(height: 12),
+                        ],
                         OutlinedButton.icon(
                           onPressed: auth.status == AuthStatus.signingIn
                               ? null

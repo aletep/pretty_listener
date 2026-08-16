@@ -81,6 +81,10 @@ async function openFlutter(page, route) {
     `HTTP ${response?.status() ?? "no response"} for ${route}`,
   );
   await page.waitForSelector("flutter-view", { timeout: 30_000 });
+  await page.waitForSelector("#app-loading", {
+    state: "detached",
+    timeout: 30_000,
+  });
   await page.waitForTimeout(4_000);
   const placeholder = page.locator("flt-semantics-placeholder");
   if (await placeholder.count())
@@ -221,10 +225,14 @@ await run("auth guard and intended route", {}, async (page) => {
   assert.ok(
     await page.getByText("Your conversations, clear and useful").count(),
   );
+  assert.equal(await page.getByText("Continue with Google").count(), 0);
+  assert.equal(await page.getByText("Continue with Yandex").count(), 0);
   await page.screenshot({
     path: path.join(output, "login-desktop-functional.png"),
   });
-  await page.getByRole("button", { name: "Continue with Google" }).click();
+  await page
+    .getByRole("button", { name: "Continue with Pretty Listener" })
+    .click();
   if (productionMode) {
     await page.waitForURL("**/app/record", { timeout: 15_000 });
     await page.waitForSelector("flutter-view", { timeout: 15_000 });
@@ -252,10 +260,7 @@ await run("auth guard and intended route", {}, async (page) => {
     );
     assert.ok(authorizationRequest.searchParams.get("code_challenge"));
     assert.ok(authorizationRequest.searchParams.get("state"));
-    assert.equal(
-      authorizationRequest.searchParams.get("kc_idp_hint"),
-      "google",
-    );
+    assert.equal(authorizationRequest.searchParams.get("kc_idp_hint"), null);
     assert.equal(
       authorizationRequest.searchParams.get("redirect_uri"),
       `${baseUrl}/app/login`,

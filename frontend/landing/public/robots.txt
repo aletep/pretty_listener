@@ -2,5 +2,6 @@ User-agent: *
 Allow: /
 Disallow: /app/
 Disallow: /auth/
+Disallow: /api/
 
-Sitemap: /sitemap.xml
+Sitemap: https://prettylistener.ru/sitemap.xml

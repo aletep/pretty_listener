@@ -133,3 +133,12 @@ def test_nginx_keeps_future_domains_isolated() -> None:
     assert "location ^~ /.well-known/acme-challenge/" in nginx
     assert "root /var/www/prettylistener/acme;" in nginx
     assert "root /var/www/prettylistener/site;" in nginx
+    assert "try_files $uri /app/index.html;" in nginx
+    assert "location = /app/flutter_service_worker.js" in nginx
+    assert nginx.count('Cache-Control "public, max-age=31536000, immutable"') >= 5
+    assert nginx.count('add_header Strict-Transport-Security "max-age=31536000" always;') == 9
+    assert "application/vnd.android.package-archive" in nginx
+    assert "application/vnd.debian.binary-package" in nginx
+    assert nginx.count("types { }") == 3
+    content_disposition = 'Content-Disposition "attachment; filename=\\"$download_file\\"" always;'
+    assert nginx.count(content_disposition) == 3

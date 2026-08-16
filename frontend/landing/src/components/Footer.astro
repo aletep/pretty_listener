@@ -1,6 +1,6 @@
 ---
 import { Radio } from '@lucide/astro';
-import { uiLabels, type LandingCopy, type Locale } from '@/i18n/content';
+import { downloadLabels, uiLabels, type LandingCopy, type Locale } from '@/i18n/content';
 
 interface Props {
   locale: Locale;
@@ -9,6 +9,7 @@ interface Props {
 
 const { locale, copy } = Astro.props;
 const ui = uiLabels[locale];
+const downloads = downloadLabels[locale];
 ---
 
 <footer class="site-footer">
@@ -22,6 +23,7 @@ const ui = uiLabels[locale];
     </div>
     <div class="footer-links">
       <a href={`/${locale}/#product`}>{copy.footer.product}</a>
+      <a href={`/${locale}/downloads/`}>{downloads.nav}</a>
       <a href={`/${locale}/privacy/`}>{copy.footer.legal}</a>
       <a href={`/${locale}/terms/`}>{copy.footer.terms}</a>
       <a href={`/${locale}/voiceprints/`}>{copy.footer.voiceprints}</a>

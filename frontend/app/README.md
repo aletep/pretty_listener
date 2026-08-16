@@ -49,12 +49,16 @@ Cloud builds accept these compile-time values:
 | `OIDC_ISSUER` | local `pretty-listener` realm | Keycloak issuer |
 | `OIDC_WEB_CLIENT_ID` | `pretty-listener-web` | Public web PKCE client |
 | `OIDC_MOBILE_CLIENT_ID` | `pretty-listener-mobile` | Dedicated native loopback PKCE client |
+| `OIDC_GOOGLE_ENABLED` | `false` | Show Google only after the Keycloak `google` IdP is configured |
+| `OIDC_YANDEX_ENABLED` | `false` | Show Yandex only after the Keycloak `yandex` IdP is configured |
 | `DEV_USER` | empty | Local-only `X-Dev-User` identity |
 | `ALLOW_INSECURE_LOCAL_HTTP` | `false` | Permit explicit HTTP endpoints only on loopback or RFC1918 LAN hosts |
 | `BUILD_SOURCE_REVISION` | empty | Full 40/64-character source revision required by release builds |
 
-Google and Yandex buttons send `kc_idp_hint=google|yandex`. Production requires
-those exact Keycloak IdP aliases. Native auth uses the dedicated public
+Enabled Google and Yandex buttons send `kc_idp_hint=google|yandex`. They stay
+hidden by default, and the official production builders currently force both
+flags off. Enable them in a future release only after those exact Keycloak IdP
+aliases and external credentials are configured and verified. Native auth uses the dedicated public
 `pretty-listener-mobile` client with PKCE S256 and the exact loopback callback
 `http://127.0.0.1:43871/`.
 No provider secret is compiled into Flutter.

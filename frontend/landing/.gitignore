@@ -5,3 +5,5 @@ public/downloads/*
 !public/downloads/README.md
 release-downloads/*
 !release-downloads/README.md
+release-archive/*
+!release-archive/README.md

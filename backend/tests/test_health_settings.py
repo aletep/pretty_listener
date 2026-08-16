@@ -49,7 +49,7 @@ def test_health_and_version(client: TestClient) -> None:
         "summary_provider": "ok",
     }
     version = client.get("/version").json()
-    assert version["version"] == "0.1.0"
+    assert version["version"] == "0.1.1"
     openapi = client.get("/openapi.json")
     assert openapi.status_code == 200
     schema = openapi.json()

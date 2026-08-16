@@ -247,6 +247,8 @@ fi
         --dart-define=OIDC_ISSUER=https://identity.release-preflight.test/realms/pretty-listener \
         --dart-define=OIDC_WEB_CLIENT_ID=pretty-listener-web \
         --dart-define=OIDC_MOBILE_CLIENT_ID=pretty-listener-mobile \
+        --dart-define=OIDC_GOOGLE_ENABLED=false \
+        --dart-define=OIDC_YANDEX_ENABLED=false \
         --dart-define=BUILD_SOURCE_REVISION="$source_revision"
 )
 

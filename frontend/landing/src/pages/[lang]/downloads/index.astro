@@ -1,0 +1,15 @@
+---
+import DownloadCenter from '@/components/DownloadCenter.astro';
+import { locales, type Locale } from '@/i18n/content';
+import { readBuildDownloadRelease } from '@/release/build-context';
+
+export function getStaticPaths() {
+  return locales.map((lang) => ({ params: { lang }, props: { locale: lang } }));
+}
+
+interface Props { locale: Locale }
+const { locale } = Astro.props;
+const release = await readBuildDownloadRelease();
+---
+
+<DownloadCenter locale={locale} release={release} />

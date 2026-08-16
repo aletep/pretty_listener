@@ -91,7 +91,7 @@ class AppSettings(BaseSettings):
     )
 
     app_name: str = "Pretty Listener Backend"
-    app_version: str = "0.1.0"
+    app_version: str = "0.1.1"
     environment: Literal["development", "test", "staging", "production"] = "development"
     log_level: str = "INFO"
     auto_create_schema: bool = False

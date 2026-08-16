@@ -18,4 +18,10 @@ rejected.
 The stager also compares the APK package/version/build, source revision, signer
 certificate, output metadata, artifact hashes, and the signed desktop manifest.
 `npm run validate:downloads` repeats signature and embedded-provenance checks;
-ordinary `npm run build` remains safe when no signed release is staged.
+ordinary `npm run build` remains safe when no signed release is staged, while
+`scripts/build-production-frontend.sh` requires one. A validated build publishes
+compatibility URLs below `/downloads/` and immutable copies below
+`/downloads/<version>/`; localized HTML links use the versioned paths. Before a
+new product version replaces this directory, the stager preserves the fully
+validated former release in `../release-archive/<version>/` and refuses to
+overwrite a different archived payload.

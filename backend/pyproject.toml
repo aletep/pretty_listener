@@ -7,7 +7,7 @@ build = ["hatchling==1.27.0"]
 
 [project]
 name = "pretty-listener-backend"
-version = "0.1.0"
+version = "0.1.1"
 description = "Pretty Listener cloud API, synchronization, and transcription worker"
 readme = "README.md"
 requires-python = ">=3.11"

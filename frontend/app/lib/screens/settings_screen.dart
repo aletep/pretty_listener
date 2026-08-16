@@ -245,7 +245,7 @@ class SettingsScreen extends ConsumerWidget {
                 ),
                 title: const Text('Pretty Listener'),
                 subtitle: Text(
-                  '${context.l10n.version} ${snapshot.data?.version ?? '0.1.0'}',
+                  '${context.l10n.version} ${snapshot.data?.version ?? '0.1.1'}',
                 ),
               ),
             ),

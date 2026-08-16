@@ -5,7 +5,7 @@ import {
   generateKeyPairSync,
   sign as signPayload,
 } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -16,6 +16,7 @@ import {
   parseAndroidManifestMetadata,
   publishDownloadRelease,
   readProductVersion,
+  readValidatedDownloadArchive,
   readValidatedDownloadRelease,
   sha256File,
 } from '../src/release/downloads.ts';
@@ -48,13 +49,26 @@ test('signed staged downloads validate and publish exact artifacts', async () =>
   });
   await assert.rejects(() => stat(path.join(output, 'downloads', 'stale.bin')), /ENOENT/);
   for (const artifact of expectedDownloadArtifacts(version)) {
-    assert.ok((await stat(path.join(output, 'downloads', artifact.name))).isFile());
+    const compatibility = await stat(path.join(output, 'downloads', artifact.name));
+    assert.ok(compatibility.isFile());
+    assert.equal(compatibility.mode & 0o777, 0o644);
+    assert.ok(
+      (await stat(path.join(output, 'downloads', version, artifact.name))).isFile(),
+    );
   }
+  assert.equal((await stat(path.join(output, 'downloads'))).mode & 0o777, 0o755);
+  assert.equal(
+    (await stat(path.join(output, 'downloads', version))).mode & 0o777,
+    0o755,
+  );
   assert.ok((await stat(path.join(output, 'downloads', 'desktop-release-manifest.json'))).isFile());
   assert.ok(
     (await stat(path.join(output, 'downloads', 'desktop-release-manifest.json.sig'))).isFile(),
   );
   assert.ok((await stat(path.join(output, 'downloads', 'desktop-release-public-key.pem'))).isFile());
+  assert.ok(
+    (await stat(path.join(output, 'downloads', version, 'release-manifest.json'))).isFile(),
+  );
 });
 
 test('missing release removes downloads instead of retaining stale output', async () => {
@@ -68,6 +82,36 @@ test('missing release removes downloads instead of retaining stale output', asyn
     null,
   );
   await assert.rejects(() => stat(path.join(output, 'downloads')), /ENOENT/);
+});
+
+test('validated historical releases remain available at immutable version paths', async () => {
+  const root = await productRoot();
+  const directory = await releaseDirectory(root);
+  const archiveDirectory = await mkdtemp(
+    path.join(os.tmpdir(), 'pretty-listener-archive-'),
+  );
+  const archivedVersion = '0.0.9';
+  const archivedSource = await releaseDirectory(root, archivedVersion);
+  await rename(archivedSource, path.join(archiveDirectory, archivedVersion));
+
+  const archive = await readValidatedDownloadArchive({
+    directory: archiveDirectory,
+    productRoot: root,
+  });
+  assert.deepEqual(archive.map((item) => item.version), [archivedVersion]);
+
+  const output = await mkdtemp(path.join(os.tmpdir(), 'pretty-listener-output-'));
+  await publishDownloadRelease(output, {
+    directory,
+    archiveDirectory,
+    productRoot: root,
+    verifyAndroidSignature: false,
+  });
+  for (const artifact of expectedDownloadArtifacts(archivedVersion)) {
+    assert.ok(
+      (await stat(path.join(output, 'downloads', archivedVersion, artifact.name))).isFile(),
+    );
+  }
 });
 
 test('release validation rejects tampering and unsigned desktop provenance', async () => {
@@ -194,6 +238,10 @@ async function productRoot() {
     path.join(root, 'release/keys/linux-ed25519-public.pem'),
     publicKey.export({ type: 'spki', format: 'pem' }),
   );
+  await writeFile(
+    path.join(root, 'release/keys/README.md'),
+    `Android certificate DER: ${signer}\n`,
+  );
   await writeFile(path.join(root, 'desktop/pyproject.toml'), `[project]\nversion = "${version}"\n`);
   await writeFile(path.join(root, 'backend/pyproject.toml'), `[project]\nversion = "${version}"\n`);
   await writeFile(path.join(root, 'frontend/app/pubspec.yaml'), `version: ${version}+1\n`);
@@ -204,10 +252,10 @@ async function productRoot() {
   return root;
 }
 
-async function releaseDirectory(root) {
+async function releaseDirectory(root, releaseVersion = version) {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'pretty-listener-stage-'));
   const artifacts = [];
-  for (const spec of expectedDownloadArtifacts(version)) {
+  for (const spec of expectedDownloadArtifacts(releaseVersion)) {
     const file = path.join(directory, spec.name);
     await writeFile(file, `fixture-${spec.id}`);
     const details = await stat(file);
@@ -231,7 +279,7 @@ async function releaseDirectory(root) {
   const desktopManifest = {
     schema_version: 1,
     application: 'Pretty Listener',
-    version,
+    version: releaseVersion,
     source_revision: revision,
     signed: true,
     signing: {
@@ -256,7 +304,7 @@ async function releaseDirectory(root) {
   const manifest = {
     schema_version: 1,
     application: 'Pretty Listener',
-    version,
+    version: releaseVersion,
     source_revision: revision,
     created_at: '2026-08-12T00:00:00.000Z',
     signed: true,

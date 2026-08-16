@@ -30,6 +30,16 @@ void main() {
     );
   });
 
+  test('external identity providers are fail-closed by default', () {
+    final release = config(
+      api: 'https://api.example.com',
+      issuer: 'https://id.example.com/realms/app',
+    );
+
+    expect(release.googleIdentityProviderEnabled, isFalse);
+    expect(release.yandexIdentityProviderEnabled, isFalse);
+  });
+
   test('release builds reject demo mode', () {
     final demo = AppConfig(
       apiBaseUrl: 'https://api.example.com',

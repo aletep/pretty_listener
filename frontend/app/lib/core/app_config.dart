@@ -11,6 +11,8 @@ class AppConfig {
     required this.devUser,
     required this.allowInsecureLocalHttp,
     this.buildSourceRevision = '',
+    this.googleIdentityProviderEnabled = false,
+    this.yandexIdentityProviderEnabled = false,
   });
 
   factory AppConfig.fromEnvironment() {
@@ -35,6 +37,12 @@ class AppConfig {
       devUser: String.fromEnvironment('DEV_USER'),
       allowInsecureLocalHttp: bool.fromEnvironment('ALLOW_INSECURE_LOCAL_HTTP'),
       buildSourceRevision: String.fromEnvironment('BUILD_SOURCE_REVISION'),
+      googleIdentityProviderEnabled: bool.fromEnvironment(
+        'OIDC_GOOGLE_ENABLED',
+      ),
+      yandexIdentityProviderEnabled: bool.fromEnvironment(
+        'OIDC_YANDEX_ENABLED',
+      ),
     );
   }
 
@@ -46,6 +54,8 @@ class AppConfig {
   final String devUser;
   final bool allowInsecureLocalHttp;
   final String buildSourceRevision;
+  final bool googleIdentityProviderEnabled;
+  final bool yandexIdentityProviderEnabled;
 
   bool get usesDevelopmentHeader => !demoMode && devUser.isNotEmpty;
 

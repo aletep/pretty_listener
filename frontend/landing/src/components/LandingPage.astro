@@ -25,7 +25,7 @@ import Header from '@/components/Header.astro';
 import Footer from '@/components/Footer.astro';
 import SiteLayout from '@/layouts/SiteLayout.astro';
 import { downloadLabels, demoLabels, uiLabels, type LandingCopy, type Locale } from '@/i18n/content';
-import { readValidatedDownloadRelease } from '@/release/downloads';
+import { readBuildDownloadRelease } from '@/release/build-context';
 
 interface Props {
   locale: Locale;
@@ -33,16 +33,35 @@ interface Props {
 }
 
 const { locale, copy } = Astro.props;
+const site = Astro.site ?? new URL('http://localhost:4321');
 const demo = demoLabels[locale];
 const ui = uiLabels[locale];
 const downloads = downloadLabels[locale];
-const downloadRelease = await readValidatedDownloadRelease();
+const downloadRelease = await readBuildDownloadRelease();
 const androidDownload = downloadRelease?.artifacts.find((item) => item.id === 'android-apk');
 const debDownload = downloadRelease?.artifacts.find((item) => item.id === 'linux-deb');
 const appImageDownload = downloadRelease?.artifacts.find((item) => item.id === 'linux-appimage');
 const iconSet = [Search, UsersRound, ListChecks];
 const benefitIcons = [Search, UsersRound, ListChecks, Download];
 const useCaseIcons = [Monitor, Mic, FileHeadphone];
+const localizedDownloadsPath = `/${locale}/downloads/`;
+const versionedDownloadPath = (name: string) =>
+  `/downloads/${downloadRelease?.version}/${name}`;
+const platformLinks = [
+  {
+    id: 'web',
+    href: `/app/login?locale=${locale}&source=platform-web`,
+    available: true,
+  },
+  {
+    id: 'android',
+    href: androidDownload ? versionedDownloadPath(androidDownload.name) : `${localizedDownloadsPath}#android`,
+    available: Boolean(androidDownload),
+    directDownload: Boolean(androidDownload),
+  },
+  { id: 'ios', href: `${localizedDownloadsPath}#coming-soon`, available: false },
+  { id: 'linux', href: `${localizedDownloadsPath}#linux`, available: Boolean(debDownload && appImageDownload) },
+];
 const schema = {
   '@context': 'https://schema.org',
   '@type': 'SoftwareApplication',
@@ -51,11 +70,30 @@ const schema = {
   operatingSystem: 'Web, Android, Linux',
   offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
   description: copy.meta.description,
+  url: new URL(`/${locale}/`, site),
+  image: new URL('/assets/pretty-listener-1024.png', site),
+  ...(downloadRelease ? {
+    softwareVersion: downloadRelease.version,
+    datePublished: downloadRelease.created_at,
+    downloadUrl: downloadRelease.artifacts.map((item) =>
+      new URL(versionedDownloadPath(item.name), site),
+    ),
+  } : {}),
+};
+const faqSchema = {
+  '@context': 'https://schema.org',
+  '@type': 'FAQPage',
+  mainEntity: copy.faq.items.map((item) => ({
+    '@type': 'Question',
+    name: item.question,
+    acceptedAnswer: { '@type': 'Answer', text: item.answer },
+  })),
 };
 ---
 
 <SiteLayout locale={locale} title={copy.meta.title} description={copy.meta.description}>
   <script is:inline type="application/ld+json" set:html={JSON.stringify(schema)} />
+  <script is:inline type="application/ld+json" set:html={JSON.stringify(faqSchema)} />
   <a class="skip-link" href="#main">{ui.skip}</a>
   <Header locale={locale} copy={copy} />
 
@@ -67,11 +105,11 @@ const schema = {
           <span class="signal signal-white"></span>
           <span class="signal signal-coral"></span>
         </div>
-        <h1 id="hero-title">Pretty Listener</h1>
+        <h1 id="hero-title">{copy.hero.heading}</h1>
         <p class="hero-value">{copy.hero.value}</p>
         <p class="hero-body">{copy.hero.body}</p>
         <div class="hero-actions">
-          <a class="button button-primary button-large" href={`/app/login?locale=${locale}&source=hero`}>
+          <a class="button button-primary button-large" href={localizedDownloadsPath} data-release-cta="hero">
             <span>{copy.hero.primary}</span>
             <ArrowRight size={19} aria-hidden="true" />
           </a>
@@ -267,10 +305,16 @@ const schema = {
         </div>
         <div class="platform-list" data-reveal>
           {copy.platforms.labels.map((label, index) => (
-            <span>
+            <a
+              class:list={['platform-link', !platformLinks[index].available && 'is-unavailable']}
+              href={platformLinks[index].href}
+              data-platform={platformLinks[index].id}
+              download={platformLinks[index].directDownload || undefined}
+            >
               {index === 0 ? <Monitor size={21} /> : index < 3 ? <Smartphone size={21} /> : <Laptop size={21} />}
               {label}
-            </span>
+              <ArrowRight size={17} aria-hidden="true" />
+            </a>
           ))}
         </div>
       </div>
@@ -292,7 +336,7 @@ const schema = {
                   <div class="download-title"><h3>{downloads.androidTitle}</h3><span><Check size={14} />{downloads.verified}</span></div>
                   <p>{downloads.androidText}</p>
                 </div>
-                <a class="button button-primary" href={`/downloads/${androidDownload.name}`} download>
+                <a class="button button-primary" href={versionedDownloadPath(androidDownload.name)} download>
                   <Download size={18} aria-hidden="true" />{downloads.apk}
                 </a>
               </article>
@@ -303,17 +347,17 @@ const schema = {
                   <p>{downloads.linuxText}</p>
                 </div>
                 <div class="download-actions">
-                  <a class="button button-primary" href={`/downloads/${debDownload.name}`} download>
+                  <a class="button button-primary" href={versionedDownloadPath(debDownload.name)} download>
                     <Download size={18} aria-hidden="true" />{downloads.deb}
                   </a>
-                  <a class="button button-secondary" href={`/downloads/${appImageDownload.name}`} download>
+                  <a class="button button-secondary" href={versionedDownloadPath(appImageDownload.name)} download>
                     <Download size={18} aria-hidden="true" />{downloads.appImage}
                   </a>
                 </div>
               </article>
             </div>
             <div class="download-foot" data-reveal>
-              <a class="text-link" href="/downloads/SHA256SUMS" download>{downloads.checksum}<Download size={16} /></a>
+              <a class="text-link" href={`/downloads/${downloadRelease.version}/SHA256SUMS`} download>{downloads.checksum}<Download size={16} /></a>
               <div><strong>{downloads.otherTitle}</strong><span>{downloads.otherText}</span></div>
             </div>
           </>
@@ -359,7 +403,7 @@ const schema = {
           <p>{copy.free.text}</p>
           <small>{copy.free.note}</small>
         </div>
-        <a class="button button-primary" href={`/app/login?locale=${locale}&source=free-band`}>
+        <a class="button button-primary" href={localizedDownloadsPath} data-release-cta="free-band">
           {copy.hero.primary}<ArrowRight size={18} />
         </a>
       </div>
@@ -387,7 +431,7 @@ const schema = {
         <img src="/assets/pretty-listener-256.png" width="112" height="112" alt="" />
         <h2>{copy.final.title}</h2>
         <p>{copy.final.text}</p>
-        <a class="button button-primary button-large" href={`/app/login?locale=${locale}&source=final`}>
+        <a class="button button-primary button-large" href={localizedDownloadsPath} data-release-cta="final">
           {copy.final.primary}<ArrowRight size={19} />
         </a>
       </div>

@@ -52,6 +52,7 @@ for (const item of cases) {
   if (!response?.ok()) failures.push(`${item.name}: HTTP ${response?.status() ?? 'no response'}`);
   if (item.flutter) {
     await page.waitForSelector('flutter-view', { timeout: 30_000 });
+    await page.waitForSelector('#app-loading', { state: 'detached', timeout: 30_000 });
     await page.waitForTimeout(4_000);
   } else {
     await page.waitForSelector('.hero-copy[data-visible]', { timeout: 5_000 });
