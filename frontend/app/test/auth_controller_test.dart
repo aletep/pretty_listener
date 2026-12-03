@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:pretty_listener/auth/auth_controller.dart';
 import 'package:pretty_listener/auth/credential_store.dart';
@@ -92,6 +94,36 @@ void main() {
     expect(controller.status, AuthStatus.signedOut);
   });
 
+  test(
+    'new sign-in waits until previous credential cleanup finishes',
+    () async {
+      final cleanup = Completer<void>();
+      final store = _DelayedDeleteStore(cleanup.future);
+      final controller = AuthController(
+        const AppConfig(
+          apiBaseUrl: 'https://api.example.test',
+          issuerUrl: 'https://id.example.test',
+          webClientId: 'web',
+          mobileClientId: 'mobile',
+          demoMode: true,
+          devUser: '',
+          allowInsecureLocalHttp: false,
+        ),
+        preferences,
+        credentialStore: store,
+      );
+      await controller.signIn('oidc');
+      final logout = controller.signOut();
+      final login = controller.signIn('oidc');
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.status, AuthStatus.signedOut);
+      cleanup.complete();
+      await Future.wait([logout, login]);
+      expect(controller.status, AuthStatus.signedIn);
+      expect(preferences.getBool('pl_demo_signed_in'), isTrue);
+    },
+  );
+
   test('sign-out clears REST caches without touching preferences', () async {
     await preferences.setString('pl_cache_dialogs_v1', 'previous-account-data');
     await preferences.setString('unrelated_preference', 'keep');
@@ -143,5 +175,15 @@ class _MemoryCredentialStore implements CredentialStore {
   Future<void> delete(String key) async {
     deleteCount += 1;
     value = null;
+  }
+}
+
+class _DelayedDeleteStore extends _MemoryCredentialStore {
+  _DelayedDeleteStore(this.cleanup);
+  final Future<void> cleanup;
+  @override
+  Future<void> delete(String key) async {
+    await cleanup;
+    await super.delete(key);
   }
 }

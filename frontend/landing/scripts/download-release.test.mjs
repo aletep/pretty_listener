@@ -44,6 +44,7 @@ test('signed staged downloads validate and publish exact artifacts', async () =>
   await writeFile(path.join(output, 'downloads', 'stale.bin'), 'stale');
   await publishDownloadRelease(output, {
     directory,
+    archiveDirectory: await mkdtemp(path.join(os.tmpdir(), 'pretty-listener-empty-archive-')),
     productRoot: root,
     verifyAndroidSignature: false,
   });

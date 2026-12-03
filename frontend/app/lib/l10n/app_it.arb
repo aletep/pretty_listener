@@ -118,5 +118,7 @@
   "recordingPrivacy": "Assicurati che tutti sappiano che la conversazione viene registrata.",
   "sampleMeeting": "Allineamento prodotto",
   "sampleInterview": "Intervista di ricerca",
-  "sampleNotes": "Note vocali"
+  "sampleNotes": "Note vocali",
+  "cloudSupportedFiles": "WAV o FLAC, fino a 25 MiB per file.",
+  "importTooLarge": "Il file supera il limite di importazione di 25 MiB. Dividi o comprimi l’audio prima di importarlo."
 }

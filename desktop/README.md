@@ -98,6 +98,12 @@ Model downloads use `huggingface_hub` with `hf_xet` high-performance mode first.
 If Xet fails or makes no byte progress for 120 seconds, Pretty Listener switches to
 parallel HTTP Range downloads. Completed 16 MB blocks and `.part.json` metadata are
 kept, so Stop, a network failure, or an app restart does not discard completed work.
+Parakeet also keeps its download cache outside the atomic installation staging
+directory, so cancelling installation preserves completed download blocks.
+HTTP downloads use the Hub's linked content hash for verification; CDN ETags
+are used only as opaque cache validators. Redirects are resolved once per transfer
+round, with fresh signed URLs obtained on retry. Hub tokens are not sent to a
+different CDN origin.
 See the Hugging Face documentation for
 [`hf_xet` environment variables](https://huggingface.co/docs/huggingface_hub/en/package_reference/environment_variables)
 and the [download API](https://huggingface.co/docs/huggingface_hub/guides/download).
@@ -122,13 +128,17 @@ PRETTY_LISTENER_HF_ENDPOINT=https://your-hf-endpoint.example pretty-listener
 
 This sets `HF_ENDPOINT` for the process. The default download settings are `Авто` and
 `Максимум скорости`: before a large transfer the app compares a 2 MB range through the
-system proxy and directly, then uses the faster route. A difference below 10% keeps the
+system proxy and directly using the model weights, then uses the faster route.
+A difference below 10% keeps the
 system proxy. The selected route is cached for 30 minutes and is checked again after
 repeated network errors.
 
 You can change the route and parallelism under `Настройки -> Загрузка моделей`.
-`Максимум скорости` uses up to 8 HTTP ranges and 32 Xet ranges; `Баланс` and
-`Стабильный` reduce concurrency. To force direct mode from the environment:
+`Максимум скорости` uses up to 8 HTTP ranges and enables Xet high-performance
+mode. `Баланс` and `Стабильный` use 4 and 2 HTTP ranges, respectively, and disable
+Xet high-performance mode. Current Xet versions manage range concurrency
+adaptively; the obsolete `HF_XET_NUM_CONCURRENT_RANGE_GETS` setting is not used.
+To force direct mode from the environment:
 
 ```bash
 PRETTY_LISTENER_HF_DOWNLOAD_MODE=direct pretty-listener

@@ -24,7 +24,7 @@
     "config.py": "d595b99966324264a653e97fb25da71d167f89d2c653829befc783e99ee52f8a",
     "live_session.py": "261b31adf928bf0991a125118c5e71986721d95d619091e4ce2f19f2dfaaf18b",
     "models.py": "391ef2936e0828813ef6217444750ac8d1a333a7a23b65849ac8f70a208e90ea",
-    "segmentation.py": "99c449c29bdda09c4ccb338276a9d02ef1b9477db0445c6c2925287c57dc36f6"
+    "segmentation.py": "fe0869b6e5434a7da5f4eb4235f72bc3bda480c3c018ae276e62a0e83fb83cf0"
   },
   "generated_at": "2026-08-10T21:15:36+00:00",
   "generated_at_mode": "explicit_reproducibility_value",
@@ -111,8 +111,8 @@
     "parakeet_transcription.py": "7733811b97382b03be06df30c05a60adf57ded75870f8e3522f0903a97f8d325",
     "runtime.py": "a7ed4424dd8441f0fb4e7ea621227217f96dffcbff7f432edc0769f03525f9a1",
     "settings.py": "3f3731c9da9d27253ce38d0e61d83a5910fa14aa8116da1d65c8c3f18aee5146",
-    "transcription.py": "d1b8fba7207024010ffab87cd55fe1f1ba16483f7ecedae9fc0bb8644b020a55",
-    "ui.py": "daa66e4954c97885d1b70d4797c782e31d9db6e6193fb4a46f10e0c8c1b3e35d"
+    "transcription.py": "7e9e00009e9a11ff0bebd4d57def51f3a08d2dff8dfb7d83635355287113ce71",
+    "ui.py": "b043a4a0d30f2b1eb72ba35492106e159b1fc8ccd56969eac9382e817b1dd604"
   },
   "report_label": "counterfactual_pre_change_policies_current_engine",
   "scenarios": [
@@ -950,10 +950,10 @@
     "models.py": "391ef2936e0828813ef6217444750ac8d1a333a7a23b65849ac8f70a208e90ea",
     "parakeet_transcription.py": "7733811b97382b03be06df30c05a60adf57ded75870f8e3522f0903a97f8d325",
     "runtime.py": "a7ed4424dd8441f0fb4e7ea621227217f96dffcbff7f432edc0769f03525f9a1",
-    "segmentation.py": "99c449c29bdda09c4ccb338276a9d02ef1b9477db0445c6c2925287c57dc36f6",
+    "segmentation.py": "fe0869b6e5434a7da5f4eb4235f72bc3bda480c3c018ae276e62a0e83fb83cf0",
     "settings.py": "3f3731c9da9d27253ce38d0e61d83a5910fa14aa8116da1d65c8c3f18aee5146",
-    "transcription.py": "d1b8fba7207024010ffab87cd55fe1f1ba16483f7ecedae9fc0bb8644b020a55",
-    "ui.py": "daa66e4954c97885d1b70d4797c782e31d9db6e6193fb4a46f10e0c8c1b3e35d"
+    "transcription.py": "7e9e00009e9a11ff0bebd4d57def51f3a08d2dff8dfb7d83635355287113ce71",
+    "ui.py": "b043a4a0d30f2b1eb72ba35492106e159b1fc8ccd56969eac9382e817b1dd604"
   },
   "source_sha256_scope": "compatibility union of executed_module_sha256 and related_production_source_sha256",
   "summary": {

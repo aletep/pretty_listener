@@ -63,7 +63,17 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
     this._preferences,
     Future<String?> Function() accessToken, {
     Dio? dio,
+    Dio? uploadDio,
   }) : _config = config,
+       _uploadDio =
+           uploadDio ??
+           Dio(
+             BaseOptions(
+               connectTimeout: const Duration(seconds: 12),
+               receiveTimeout: const Duration(seconds: 30),
+               sendTimeout: const Duration(minutes: 2),
+             ),
+           ),
        _dio =
            dio ??
            Dio(
@@ -96,6 +106,15 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
   final AppConfig _config;
   final SharedPreferences _preferences;
   final Dio _dio;
+  final Dio _uploadDio;
+  bool _disposed = false;
+
+  void dispose() {
+    _disposed = true;
+    _dio.close(force: true);
+    _uploadDio.close(force: true);
+  }
+
   final Uuid _uuid = const Uuid();
 
   @override
@@ -108,10 +127,12 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
       final items =
           _list(response.data).map(ConversationDialog.fromJson).toList()
             ..sort((a, b) => b.startedAt.compareTo(a.startedAt));
-      await _preferences.setString(
-        _dialogsCache,
-        jsonEncode(items.map((item) => item.toJson()).toList()),
-      );
+      if (!_disposed) {
+        await _preferences.setString(
+          _dialogsCache,
+          jsonEncode(items.map((item) => item.toJson()).toList()),
+        );
+      }
       return items;
     } on DioException catch (error) {
       final cached = _preferences.getString(_dialogsCache);
@@ -406,11 +427,17 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
         'The current backend accepts WAV, FLAC or PCM chunks only.',
       );
     }
+    final digest = sha256.convert(bytes).toString();
+    // A retry after a lost response must refer to the same server chunk.
+    final chunkId = _uuid.v5(
+      Namespace.url.value,
+      'pretty-listener/chunk/${session.id}/$sequenceNo/$digest',
+    );
     try {
       final preparedResponse = await _dio.post<Map<String, dynamic>>(
         '/v1/transcription/sessions/${session.id}/chunks:prepare',
         data: {
-          'id': _uuid.v4(),
+          'id': chunkId,
           'sequence_no': sequenceNo,
           'source': source,
           'device_name': deviceName,
@@ -424,7 +451,7 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
         },
       );
       final prepared = PreparedAudioChunk.fromJson(preparedResponse.data!);
-      await Dio().putUri<void>(
+      await _uploadDio.putUri<void>(
         Uri.parse(prepared.uploadUrl),
         data: bytes,
         options: Options(
@@ -437,13 +464,17 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
       );
       await _dio.post<Map<String, dynamic>>(
         '/v1/transcription/sessions/${session.id}/chunks/${prepared.id}:complete-upload',
-        data: {
-          'sha256': sha256.convert(bytes).toString(),
-          'size_bytes': bytes.length,
-        },
+        data: {'sha256': digest, 'size_bytes': bytes.length},
       );
     } on DioException catch (error) {
-      throw _repositoryError(error);
+      final failure = _repositoryError(error);
+      // Prepare validates ID and metadata before reporting an already accepted
+      // chunk. The digest-bound ID makes a lost complete response safe to retry.
+      if (failure.code == 'CHUNK_UPLOAD_ALREADY_COMPLETED' &&
+          error.requestOptions.path.endsWith('/chunks:prepare')) {
+        return;
+      }
+      throw failure;
     }
   }
 
@@ -472,7 +503,7 @@ class RestPrettyListenerRepository implements PrettyListenerRepository {
     );
     final items = _list(response.data).map(Utterance.fromJson).toList()
       ..sort(_utteranceOrder);
-    if (cacheKey != null) {
+    if (cacheKey != null && !_disposed) {
       await _preferences.setString(
         cacheKey,
         jsonEncode(items.map((item) => item.toJson()).toList()),

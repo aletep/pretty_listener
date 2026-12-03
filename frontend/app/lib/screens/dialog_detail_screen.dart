@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -258,7 +259,7 @@ class _DialogTabs extends StatelessWidget {
   }
 }
 
-class _TranscriptTab extends ConsumerWidget {
+class _TranscriptTab extends ConsumerStatefulWidget {
   const _TranscriptTab({
     required this.dialogId,
     required this.query,
@@ -271,8 +272,32 @@ class _TranscriptTab extends ConsumerWidget {
   final ValueChanged<String> onSearchChanged;
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
-    final utterances = ref.watch(utterancesProvider(dialogId));
+  ConsumerState<_TranscriptTab> createState() => _TranscriptTabState();
+}
+
+class _TranscriptTabState extends ConsumerState<_TranscriptTab> {
+  Timer? _poller;
+
+  @override
+  void initState() {
+    super.initState();
+    _poller = Timer.periodic(const Duration(seconds: 5), (_) {
+      final lifecycle = WidgetsBinding.instance.lifecycleState;
+      if (lifecycle != null && lifecycle != AppLifecycleState.resumed) return;
+      final provider = utterancesProvider(widget.dialogId);
+      if (!ref.read(provider).isLoading) ref.invalidate(provider);
+    });
+  }
+
+  @override
+  void dispose() {
+    _poller?.cancel();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final utterances = ref.watch(utterancesProvider(widget.dialogId));
     final speakers =
         ref.watch(speakersProvider).valueOrNull ?? const <Speaker>[];
     final names = {
@@ -282,18 +307,18 @@ class _TranscriptTab extends ConsumerWidget {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         TextField(
-          controller: searchController,
-          onChanged: onSearchChanged,
+          controller: widget.searchController,
+          onChanged: widget.onSearchChanged,
           decoration: InputDecoration(
             hintText: context.l10n.searchTranscript,
             prefixIcon: const Icon(Icons.search_rounded),
-            suffixIcon: query.isEmpty
+            suffixIcon: widget.query.isEmpty
                 ? null
                 : IconButton(
                     tooltip: context.l10n.close,
                     onPressed: () {
-                      searchController.clear();
-                      onSearchChanged('');
+                      widget.searchController.clear();
+                      widget.onSearchChanged('');
                     },
                     icon: const Icon(Icons.close_rounded),
                   ),
@@ -308,39 +333,51 @@ class _TranscriptTab extends ConsumerWidget {
               title: context.l10n.errorTitle,
               body: error.toString(),
               action: FilledButton.icon(
-                onPressed: () => ref.invalidate(utterancesProvider(dialogId)),
+                onPressed: () =>
+                    ref.invalidate(utterancesProvider(widget.dialogId)),
                 icon: const Icon(Icons.refresh_rounded),
                 label: Text(context.l10n.retry),
               ),
             ),
             data: (items) {
-              final filtered = query.isEmpty
+              final filtered = widget.query.isEmpty
                   ? items
                   : items
                         .where(
-                          (item) => item.text.toLowerCase().contains(query),
+                          (item) =>
+                              item.text.toLowerCase().contains(widget.query),
                         )
                         .toList();
               if (filtered.isEmpty) {
-                return EmptyState(
-                  icon: query.isEmpty
-                      ? Icons.notes_rounded
-                      : Icons.search_off_rounded,
-                  title: context.l10n.noTranscript,
-                  body: context.l10n.noTranscriptBody,
-                  action: query.isEmpty
-                      ? FilledButton.icon(
-                          onPressed: () =>
-                              context.go('/record?dialog=$dialogId'),
-                          icon: const Icon(Icons.mic_rounded),
-                          label: Text(context.l10n.startRecording),
-                        )
-                      : null,
+                return RefreshIndicator(
+                  onRefresh: () =>
+                      ref.refresh(utterancesProvider(widget.dialogId).future),
+                  child: ListView(
+                    physics: const AlwaysScrollableScrollPhysics(),
+                    children: [
+                      EmptyState(
+                        icon: widget.query.isEmpty
+                            ? Icons.notes_rounded
+                            : Icons.search_off_rounded,
+                        title: context.l10n.noTranscript,
+                        body: context.l10n.noTranscriptBody,
+                        action: widget.query.isEmpty
+                            ? FilledButton.icon(
+                                onPressed: () => context.go(
+                                  '/record?dialog=${widget.dialogId}',
+                                ),
+                                icon: const Icon(Icons.mic_rounded),
+                                label: Text(context.l10n.startRecording),
+                              )
+                            : null,
+                      ),
+                    ],
+                  ),
                 );
               }
               return RefreshIndicator(
                 onRefresh: () =>
-                    ref.refresh(utterancesProvider(dialogId).future),
+                    ref.refresh(utterancesProvider(widget.dialogId).future),
                 child: ListView.separated(
                   physics: const AlwaysScrollableScrollPhysics(),
                   itemCount: filtered.length,
@@ -353,7 +390,7 @@ class _TranscriptTab extends ConsumerWidget {
                     speakerName:
                         names[filtered[index].speakerId] ??
                         '${context.l10n.speakers} ${index + 1}',
-                    query: query,
+                    query: widget.query,
                   ),
                 ),
               );

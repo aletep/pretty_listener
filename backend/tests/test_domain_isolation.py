@@ -78,3 +78,20 @@ def test_cross_user_isolation_returns_not_found(client: TestClient) -> None:
     assert response.status_code == 404
     assert response.json()["code"] == "RESOURCE_NOT_FOUND"
     assert client.get("/v1/dialogs", headers=headers("bob")).json() == []
+
+
+def test_speaker_rename_validates_and_trims_name(client: TestClient) -> None:
+    speaker = client.post("/v1/speakers", headers=headers(), json={"display_name": "Before"}).json()
+    renamed = client.patch(
+        f"/v1/speakers/{speaker['id']}",
+        headers=headers(),
+        json={"display_name": "  After  ", "base_version": 1},
+    )
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["display_name"] == "After"
+    invalid = client.patch(
+        f"/v1/speakers/{speaker['id']}",
+        headers=headers(),
+        json={"display_name": "   ", "base_version": 2},
+    )
+    assert invalid.status_code == 422

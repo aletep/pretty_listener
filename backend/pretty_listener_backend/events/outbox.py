@@ -5,6 +5,7 @@ from uuid import UUID
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import RealtimeEvent, SyncChange, SyncOutbox
 from pretty_listener_backend.ids import new_uuid7
 from pretty_listener_backend.settings import AppSettings
@@ -59,6 +60,7 @@ async def add_domain_change(
     payload: dict[str, Any],
     correlation_id: str,
 ) -> SyncChange:
+    await lock_owner(session, owner_id)
     change = SyncChange(
         owner_id=owner_id,
         entity_type=entity_type,
@@ -107,6 +109,7 @@ async def add_realtime_event(
     payload: dict[str, Any],
     correlation_id: str,
 ) -> RealtimeEvent:
+    await lock_owner(session, owner_id)
     event = RealtimeEvent(
         owner_id=owner_id,
         event_type=event_type,

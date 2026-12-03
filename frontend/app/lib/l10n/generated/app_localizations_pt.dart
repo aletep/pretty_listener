@@ -384,4 +384,11 @@ class AppLocalizationsPt extends AppLocalizations {
 
   @override
   String get sampleNotes => 'Notas de voz';
+
+  @override
+  String get cloudSupportedFiles => 'WAV ou FLAC, até 25 MiB por arquivo.';
+
+  @override
+  String get importTooLarge =>
+      'O arquivo excede o limite de importação de 25 MiB. Divida ou comprima o áudio antes de importar.';
 }

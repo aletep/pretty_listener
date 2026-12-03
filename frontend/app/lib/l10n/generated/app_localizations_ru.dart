@@ -383,4 +383,11 @@ class AppLocalizationsRu extends AppLocalizations {
 
   @override
   String get sampleNotes => 'Голосовые заметки';
+
+  @override
+  String get cloudSupportedFiles => 'WAV или FLAC, до 25 МиБ на файл.';
+
+  @override
+  String get importTooLarge =>
+      'Файл превышает лимит импорта 25 МиБ. Разделите или сожмите аудио перед импортом.';
 }

@@ -15,32 +15,47 @@ from pathlib import Path
 from unittest import mock
 
 from pretty_listener.model_download import (
+    DIRECTORY_INTEGRITY_FILE,
     DownloadCancelled,
     ModelDownloadService,
     ModelDownloadRequest,
     RemoteFileInfo,
     RouteProbeResult,
     _download_with_huggingface_xet,
+    _huggingface_environment,
     _partial_state_matches,
     _redact_url_credentials,
     _resolve_dynamic_request,
     configure_huggingface_environment,
     download_model_request,
+    model_directory_is_valid,
     resumable_http_download,
     select_network_route,
 )
 
 
 class RangeServer:
-    def __init__(self, payload: bytes, fail_range_requests: int = 0) -> None:
+    def __init__(
+        self, payload: bytes, fail_range_requests: int = 0, *,
+        redirect_url: str | None = None, linked_etag: bool = True,
+    ) -> None:
         self.payload = payload
         self.etag = hashlib.sha256(payload).hexdigest()
         self.ranges: list[tuple[int, int]] = []
+        self.requests: list[tuple[str, str | None]] = []
         self.fail_range_requests = fail_range_requests
         owner = self
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:  # noqa: N802
+                owner.requests.append((self.path, self.headers.get("Authorization")))
+                if redirect_url:
+                    self.send_response(302)
+                    self.send_header("Location", redirect_url)
+                    self.send_header("X-Linked-Etag", owner.etag)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 raw_range = self.headers.get("Range") or ""
                 match = re.fullmatch(r"bytes=(\d+)-(\d+)", raw_range)
                 if match is None:
@@ -64,6 +79,8 @@ class RangeServer:
                 self.send_header("Content-Length", str(len(data)))
                 self.send_header("Content-Range", f"bytes {start}-{end}/{len(owner.payload)}")
                 self.send_header("ETag", owner.etag)
+                if linked_etag:
+                    self.send_header("X-Linked-Etag", owner.etag)
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -155,6 +172,43 @@ class ModelDownloadTest(unittest.TestCase):
             self.assertGreater(len(server.ranges), 2)
             self.assertFalse(destination.with_name("model.bin.part").exists())
             self.assertFalse(destination.with_name("model.bin.part.json").exists())
+
+    def test_hub_redirect_hash_is_used_and_cdn_url_reused_without_bearer(self) -> None:
+        payload = b"valid-model-content" * 20000
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(
+            payload, linked_etag=False
+        ) as cdn:
+            cdn.etag = "a" * 64  # Xet's opaque CDN validator is not the content hash.
+            with RangeServer(payload, redirect_url=cdn.url) as hub:
+                destination = Path(temp_dir) / "model.bin"
+                resumed, digest = resumable_http_download(
+                    hub.url, destination, token="test-hub-token", chunk_size=64 * 1024
+                )
+
+                self.assertFalse(resumed)
+                self.assertEqual(hashlib.sha256(payload).hexdigest(), digest)
+                self.assertEqual(payload, destination.read_bytes())
+                self.assertEqual(1, len(hub.requests))
+                self.assertEqual("Bearer test-hub-token", hub.requests[0][1])
+                self.assertTrue(all(auth is None for _, auth in cdn.requests))
+
+    def test_hex_cdn_etag_alone_is_not_treated_as_sha256(self) -> None:
+        payload = b"a model"
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(payload, linked_etag=False) as server:
+            server.etag = "b" * 64
+            destination = Path(temp_dir) / "model.bin"
+            _, digest = resumable_http_download(server.url, destination)
+            self.assertIsNone(digest)
+            self.assertEqual(payload, destination.read_bytes())
+
+    def test_intact_legacy_file_is_verified_without_transferring_it_again(self) -> None:
+        payload = b"valid legacy weights" * 10000
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(payload) as server:
+            destination = Path(temp_dir) / "model.bin"
+            destination.write_bytes(payload)
+            _, digest = resumable_http_download(server.url, destination)
+            self.assertEqual(hashlib.sha256(payload).hexdigest(), digest)
+            self.assertEqual([(0, 0)], server.ranges)
 
     def test_cancel_preserves_partial_and_next_run_resumes(self) -> None:
         payload = bytes(range(251)) * 6000
@@ -422,9 +476,117 @@ class ModelDownloadTest(unittest.TestCase):
             configure_huggingface_environment("direct", "maximum")
 
             self.assertEqual("1", os.environ["HF_XET_HIGH_PERFORMANCE"])
-            self.assertEqual("32", os.environ["HF_XET_NUM_CONCURRENT_RANGE_GETS"])
+            self.assertNotIn("HF_XET_NUM_CONCURRENT_RANGE_GETS", os.environ)
             self.assertEqual("60", os.environ["HF_HUB_DOWNLOAD_TIMEOUT"])
-            self.assertNotIn("HTTPS_PROXY", os.environ)
+            self.assertEqual("http://proxy.test", os.environ["HTTPS_PROXY"])
+
+    def test_direct_hub_failure_restores_proxy_for_route_reselection(self) -> None:
+        with mock.patch.dict(os.environ, {"HTTPS_PROXY": "http://proxy.test"}, clear=True):
+            with self.assertRaisesRegex(RuntimeError, "offline"):
+                with _huggingface_environment("direct", "maximum"):
+                    self.assertNotIn("HTTPS_PROXY", os.environ)
+                    raise RuntimeError("offline")
+            probe = mock.Mock(side_effect=[
+                RouteProbeResult("proxy", 1024, 0.1),
+                RouteProbeResult("direct", 0, 0.1, "offline"),
+            ])
+            route, _ = select_network_route("https://example.test/model", probe=probe)
+            self.assertEqual("proxy", route)
+            self.assertEqual(2, probe.call_count)
+
+    def test_snapshot_cache_rejects_empty_and_modified_weights_and_repairs(self) -> None:
+        payload = {"config.json": b"{}", "tokenizer.json": b"{}", "model.bin": b"valid-model"}
+        with tempfile.TemporaryDirectory() as temp_dir:
+            directory = Path(temp_dir)
+            for name in payload:
+                (directory / name).touch()
+            request = ModelDownloadRequest(
+                job_id="cache-integrity", model_kind="stt", repo_id="owner/model",
+                destination=temp_dir, allow_patterns=("*.json", "*.bin"),
+                required_files=tuple(payload), probe_filename="model.bin", route_policy="direct",
+            )
+            self.assertFalse(model_directory_is_valid(directory, request.required_files))
+
+            def snapshot_download(**kwargs):  # type: ignore[no-untyped-def]
+                if kwargs.get("dry_run"):
+                    return []
+                for name, content in payload.items():
+                    if not (directory / name).exists():
+                        (directory / name).write_bytes(content)
+                return temp_dir
+
+            import huggingface_hub
+            with mock.patch.object(huggingface_hub, "snapshot_download", side_effect=snapshot_download):
+                self.assertEqual("xet", download_model_request(request).engine)
+                self.assertTrue((directory / DIRECTORY_INTEGRITY_FILE).is_file())
+                self.assertEqual("cache", download_model_request(request).engine)
+                (directory / "model.bin").write_bytes(b"wrong-model")
+                self.assertFalse(model_directory_is_valid(directory, request.required_files))
+                self.assertEqual("xet", download_model_request(request).engine)
+                self.assertEqual(payload["model.bin"], (directory / "model.bin").read_bytes())
+
+    def test_http_snapshot_retry_keeps_verified_files_when_a_later_file_fails(self) -> None:
+        payload = b'{"test":"model"}'
+        names = ("config.json", "model.bin", "tokenizer.json")
+        transferred = []
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(payload) as server:
+            request = ModelDownloadRequest(
+                job_id="snapshot-retry", model_kind="stt", repo_id="owner/model",
+                destination=temp_dir, allow_patterns=("*.json", "*.bin"),
+                required_files=names, probe_filename="model.bin", route_policy="direct",
+            )
+
+            def download(**kwargs):  # type: ignore[no-untyped-def]
+                name = kwargs["destination"].name
+                transferred.append(name)
+                if transferred == list(names):
+                    raise RuntimeError("connection lost before tokenizer")
+                return resumable_http_download(**kwargs)
+
+            with (
+                mock.patch("pretty_listener.model_download._matching_repo_files", return_value=list(names)),
+                mock.patch("pretty_listener.model_download.huggingface_resolve_url", return_value=server.url),
+                mock.patch("pretty_listener.model_download.resumable_http_download", side_effect=download),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "connection lost"):
+                    download_model_request(request, force_http=True)
+                result = download_model_request(request, force_http=True)
+
+            self.assertEqual([*names, "tokenizer.json"], transferred)
+            self.assertTrue(model_directory_is_valid(Path(result.path), names))
+
+    def test_http_retry_keeps_legacy_weights_skipped_before_partial_manifest(self) -> None:
+        payload = b'{"test":"model"}'
+        names = ("model.bin", "config.json", "tokenizer.json")
+        transferred = []
+        with tempfile.TemporaryDirectory() as temp_dir, RangeServer(payload) as server:
+            directory = Path(temp_dir)
+            (directory / "model.bin").write_bytes(payload)
+            metadata = directory / ".cache" / "huggingface" / "download" / "model.bin.metadata"
+            metadata.parent.mkdir(parents=True)
+            metadata.write_text("commit\n" + hashlib.sha256(payload).hexdigest() + "\n0\n")
+            request = ModelDownloadRequest(
+                job_id="legacy-retry", model_kind="stt", repo_id="owner/model",
+                destination=temp_dir, allow_patterns=("*.json", "*.bin"),
+                required_files=names, probe_filename="model.bin", route_policy="direct",
+            )
+
+            def download(**kwargs):  # type: ignore[no-untyped-def]
+                transferred.append(kwargs["destination"].name)
+                if transferred == ["config.json", "tokenizer.json"]:
+                    raise RuntimeError("connection lost")
+                return resumable_http_download(**kwargs)
+
+            with (
+                mock.patch("pretty_listener.model_download._matching_repo_files", return_value=list(names)),
+                mock.patch("pretty_listener.model_download.huggingface_resolve_url", return_value=server.url),
+                mock.patch("pretty_listener.model_download.resumable_http_download", side_effect=download),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "connection lost"):
+                    download_model_request(request, force_http=True)
+                download_model_request(request, force_http=True)
+            self.assertEqual(["config.json", "tokenizer.json", "tokenizer.json"], transferred)
+            self.assertTrue(model_directory_is_valid(directory, names))
 
     def test_stalled_xet_service_switches_to_http(self) -> None:
         class FakeProcess:

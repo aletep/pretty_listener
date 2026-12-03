@@ -9,12 +9,12 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pretty_listener_backend.db.base import utc_now
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import (
     Device,
     SpeakerVoiceprint,
     SyncChange,
     SyncOperation,
-    UserProfile,
     UtteranceVoiceprint,
 )
 from pretty_listener_backend.domain.schemas import (
@@ -78,10 +78,8 @@ class SyncService:
     async def push(
         self, device_id: UUID, operations: list[SyncMutation]
     ) -> list[SyncOperationResult]:
+        await lock_owner(self.session, self.owner_id)
         await self.require_device(device_id)
-        await self.session.scalar(
-            select(UserProfile.id).where(UserProfile.id == self.owner_id).with_for_update()
-        )
         results: list[SyncOperationResult] = []
         for mutation in operations:
             duplicate = await self.session.scalar(
@@ -200,7 +198,9 @@ class SyncService:
         for key, server_change in latest.items():
             if key not in client:
                 download.append(self._manifest_from_change(server_change))
-        cursor_value = await self.latest_cursor_value()
+        # Advance only through the rows used to build this manifest. A second
+        # query could see a new commit whose entities are absent from the result.
+        cursor_value = max((change.cursor for change in latest.values()), default=0)
         return BootstrapManifestResponse(
             cursor=self.cursor_codec.encode(cursor_value),
             upload_required=sorted(

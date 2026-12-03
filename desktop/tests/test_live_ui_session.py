@@ -141,6 +141,18 @@ class ControlledTranscription:
         return
 
 
+class QueuedTranscription(ControlledTranscription):
+    def __init__(self) -> None:
+        super().__init__()
+        self.futures: list[concurrent.futures.Future[TranscriptionResult]] = []
+
+    def submit(self, batch: AudioBatch, **kwargs):  # type: ignore[no-untyped-def]
+        self.submitted.append(batch)
+        future: concurrent.futures.Future[TranscriptionResult] = concurrent.futures.Future()
+        self.futures.append(future)
+        return future
+
+
 def _process_until(app, predicate, *, timeout: float = 2.0) -> None:  # type: ignore[no-untyped-def]
     deadline = time.monotonic() + timeout
     while not predicate() and time.monotonic() < deadline:
@@ -711,7 +723,7 @@ class LiveUiSessionIntegrationTest(unittest.TestCase):
 
         self.assertEqual({}, fake_window._processing_jobs)
 
-    def test_close_continues_cleanup_and_ignores_late_live_future(self) -> None:
+    def test_close_waits_for_live_result_even_when_capture_stop_reports_error(self) -> None:
         os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
         from PySide6.QtWidgets import QApplication
 
@@ -744,7 +756,11 @@ class LiveUiSessionIntegrationTest(unittest.TestCase):
                     mock.patch.object(window, "_show_warning") as warning,
                 ):
                     window.close()
-                    close.assert_called_once()
+                    _process_until(
+                        app,
+                        lambda: window._live_session.state is LiveSessionState.DRAINING,
+                    )
+                    close.assert_not_called()
                     transcription.future.set_result(
                         TranscriptionResult(
                             source="self",
@@ -754,11 +770,101 @@ class LiveUiSessionIntegrationTest(unittest.TestCase):
                             recognized_at=32.0,
                             language="ru",
                             language_probability=1.0,
-                            text="late result",
+                            text="saved before close",
                         )
                     )
-                    app.processEvents()
+                    _process_until(app, lambda: window._closing)
+                    close.assert_called_once()
                     warning.assert_not_called()
+                with TranscriptRepository(Path(temp_dir) / "close.sqlite3") as reopened:
+                    self.assertEqual(
+                        ["saved before close"],
+                        [row.text for row in reopened.list_utterances(dialog_id)],
+                    )
+
+    def test_close_drains_full_live_queue_and_stop_tail_without_blocking_qt(self) -> None:
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        from PySide6.QtCore import QTimer
+        from PySide6.QtWidgets import QApplication
+
+        from pretty_listener.storage import TranscriptRepository
+
+        app = QApplication.instance() or QApplication([])
+        batches = [
+            _batch("self", device_name="mic", started_at=30.0 + index)
+            for index in range(4)
+        ]
+        backend = TailAudioBackend(batches[-1])
+        transcription = QueuedTranscription()
+        with tempfile.TemporaryDirectory() as temp_dir:
+            with mock.patch.dict(os.environ, {"XDG_DATA_HOME": temp_dir}):
+                path = Path(temp_dir) / "close-tail.sqlite3"
+                repository = TranscriptRepository(path)
+                dialog_id = repository.create_dialog("Close tail").id
+                window = self._main_window_class()(
+                    repository=repository,
+                    audio_backend=backend,
+                )
+                window.transcription = transcription
+                try:
+                    window._load_dialogs(select_dialog_id=dialog_id, load_chat=True)
+                    window._start_listening_after_model()
+                    for batch in batches[:-1]:
+                        backend.on_batch(batch)
+                    app.processEvents()
+                    self.assertEqual(2, window._live_scheduler.pending_count)
+
+                    with mock.patch.object(
+                        repository, "close", wraps=repository.close
+                    ) as close:
+                        self.assertFalse(window.close())
+                        # A repeated window close must neither abort nor restart
+                        # the existing stop/drain operation.
+                        self.assertFalse(window.close())
+                        tick = mock.Mock()
+                        QTimer.singleShot(0, tick)
+                        _process_until(
+                            app,
+                            lambda: window._live_session.state is LiveSessionState.DRAINING,
+                        )
+                        tick.assert_called_once()
+                        close.assert_not_called()
+                        self.assertEqual(3, window._live_scheduler.pending_count)
+                        self.assertEqual(0, window._live_queue_overflow)
+                        # Even a slow final decoder must not make close discard
+                        # the remaining queue when the watchdog fires.
+                        window._on_live_drain_timeout()
+                        self.assertEqual(3, window._live_scheduler.pending_count)
+                        self.assertFalse(window._closing)
+
+                        for index, batch in enumerate(batches):
+                            _process_until(app, lambda: len(transcription.futures) > index)
+                            transcription.futures[index].set_result(
+                                TranscriptionResult(
+                                    source="self",
+                                    device_name="mic",
+                                    started_at=batch.started_at,
+                                    ended_at=batch.ended_at,
+                                    recognized_at=40.0 + index,
+                                    language="ru",
+                                    language_probability=1.0,
+                                    text=f"saved {index}",
+                                )
+                            )
+                            app.processEvents()
+                        _process_until(app, lambda: window._closing)
+                        close.assert_called_once()
+
+                    self.assertEqual(batches, transcription.submitted)
+                    with TranscriptRepository(path) as reopened:
+                        self.assertEqual(
+                            [f"saved {index}" for index in range(4)],
+                            [row.text for row in reopened.list_utterances(dialog_id)],
+                        )
+                finally:
+                    # Keep teardown deterministic if an assertion above fails.
+                    window._live_session.abort()
+                    window.close()
 
     def test_self_live_streamed_persistence_error_completes_scheduler_envelope(
         self,

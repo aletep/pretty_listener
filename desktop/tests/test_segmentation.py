@@ -9,6 +9,7 @@ from pretty_listener.segmentation import (
     SegmenterConfig,
     SileroStreamingVad,
     SpeechDecision,
+    WebRtcSpeechDetector,
     normalized_pcm_rms,
 )
 from pretty_listener.speaker_turns import (
@@ -78,6 +79,45 @@ class SequenceSpeechDetector:
 
 
 class AudioSegmenterTest(unittest.TestCase):
+    def test_webrtc_fallback_records_speech_already_present_at_capture_start(self) -> None:
+        config = SegmenterConfig()
+        with mock.patch(
+            "pretty_listener.segmentation.WebRtcVad",
+            return_value=SequenceVad([True] * 100),
+        ):
+            detector = WebRtcSpeechDetector("self")
+        segmenter = AudioSegmenter("self", speech_detector=detector, config=config)
+        frame = pcm_frame(config, 2_000)
+
+        for index in range(100):
+            segmenter.process_frame(frame, index * config.frame_seconds)
+        batch = segmenter.flush()
+
+        self.assertIsNotNone(batch)
+        self.assertEqual(3_000, batch.duration_ms)
+        self.assertIsNone(detector._noise_floor)
+
+    def test_webrtc_rejected_speech_does_not_raise_background_noise_floor(self) -> None:
+        config = SegmenterConfig()
+        with mock.patch(
+            "pretty_listener.segmentation.WebRtcVad",
+            return_value=SequenceVad([False] + [True] * 101),
+        ):
+            detector = WebRtcSpeechDetector("self")
+
+        detector.process_frame(pcm_frame(config, 500), config.sample_rate, 2)
+        for _ in range(100):
+            decision = detector.process_frame(
+                pcm_frame(config, 800), config.sample_rate, 2
+            )
+            self.assertFalse(decision.is_speech)
+        recovered = detector.process_frame(
+            pcm_frame(config, 1_200), config.sample_rate, 2
+        )
+
+        self.assertTrue(recovered.is_speech)
+        self.assertAlmostEqual(500 / 32768, detector._noise_floor)
+
     def test_media_vad_uses_offline_calibrated_thresholds(self) -> None:
         with mock.patch(
             "pretty_listener.speaker_turns.find_speech_regions",

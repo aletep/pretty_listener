@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from pretty_listener_backend.cleanup import enqueue_audio_cleanup
 from pretty_listener_backend.db.base import as_utc, utc_now
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import (
     AudioChunk,
     Dialog,
@@ -105,6 +106,8 @@ class TranscriptionService:
         *,
         for_update: bool = False,
     ) -> TranscriptionSession:
+        if for_update:
+            await lock_owner(self.session, self.owner_id)
         statement = select(TranscriptionSession).where(
             TranscriptionSession.id == session_id,
             TranscriptionSession.owner_id == self.owner_id,
@@ -477,7 +480,7 @@ class TranscriptionService:
         )
         return list(rows)
 
-    async def refresh_counts(self, transcription_session: TranscriptionSession) -> None:
+    async def _chunk_counts(self, session_id: UUID) -> dict[str, int]:
         counts = await self.session.execute(
             select(
                 func.sum(case((AudioChunk.uploaded_at.is_not(None), 1), else_=0)),
@@ -486,14 +489,20 @@ class TranscriptionService:
                 func.sum(case((AudioChunk.state == "empty", 1), else_=0)),
             ).where(
                 AudioChunk.owner_id == self.owner_id,
-                AudioChunk.session_id == transcription_session.id,
+                AudioChunk.session_id == session_id,
             )
         )
         accepted, completed, failed, empty = counts.one()
-        transcription_session.accepted_chunks = int(accepted or 0)
-        transcription_session.completed_chunks = int(completed or 0)
-        transcription_session.failed_chunks = int(failed or 0)
-        transcription_session.empty_chunks = int(empty or 0)
+        return {
+            "accepted_chunks": int(accepted or 0),
+            "completed_chunks": int(completed or 0),
+            "failed_chunks": int(failed or 0),
+            "empty_chunks": int(empty or 0),
+        }
+
+    async def refresh_counts(self, transcription_session: TranscriptionSession) -> None:
+        for name, count in (await self._chunk_counts(transcription_session.id)).items():
+            setattr(transcription_session, name, count)
 
     async def pending_count(self, session_id: UUID) -> int:
         count = await self.session.scalar(
@@ -507,9 +516,11 @@ class TranscriptionService:
         return int(count or 0)
 
     async def session_read_async(self, transcription_session: TranscriptionSession) -> SessionRead:
-        await self.refresh_counts(transcription_session)
+        # A status GET must not write cached aggregate values back on commit:
+        # a worker may have completed another chunk after this read.
+        counts = await self._chunk_counts(transcription_session.id)
         pending = await self.pending_count(transcription_session.id)
-        return self.session_read(transcription_session, pending)
+        return self.session_read(transcription_session, pending).model_copy(update=counts)
 
     @staticmethod
     def session_read(transcription_session: TranscriptionSession, pending: int = 0) -> SessionRead:

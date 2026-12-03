@@ -1,5 +1,3 @@
-import 'dart:typed_data';
-
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -9,6 +7,8 @@ import '../core/audio_metadata.dart';
 import '../core/context_extensions.dart';
 import '../state/app_state.dart';
 import '../widgets/common.dart';
+
+const maxCloudImportBytes = 25 * 1024 * 1024;
 
 class ImportScreen extends ConsumerStatefulWidget {
   const ImportScreen({super.key});
@@ -66,7 +66,9 @@ class _ImportScreenState extends ConsumerState<ImportScreen> {
                     ConstrainedBox(
                       constraints: const BoxConstraints(maxWidth: 560),
                       child: Text(
-                        context.l10n.supportedFiles,
+                        ref.watch(repositoryProvider).isDemo
+                            ? context.l10n.supportedFiles
+                            : context.l10n.cloudSupportedFiles,
                         textAlign: TextAlign.center,
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                           color: Theme.of(context).colorScheme.onSurfaceVariant,
@@ -215,27 +217,34 @@ class _ImportScreenState extends ConsumerState<ImportScreen> {
 
   Future<void> _importFile() async {
     final file = _file;
-    if (file == null) return;
-    final bytes = await file.readAsBytes();
-    if (bytes.isEmpty) {
-      setState(() => _error = context.l10n.importFailed);
-      return;
-    }
+    if (file == null || _importing) return;
+    final repository = ref.read(repositoryProvider);
     final extension = file.name.contains('.')
         ? file.name.split('.').last.toLowerCase()
         : '';
-    final metadata = AudioMetadata.parse(extension, bytes);
-    final repository = ref.read(repositoryProvider);
     if (!repository.isDemo && !const {'wav', 'flac'}.contains(extension)) {
       setState(() => _error = context.l10n.featureUnavailable);
       return;
     }
-
     setState(() {
       _importing = true;
       _error = null;
     });
     try {
+      // Validate before loading large audio into memory or creating a dialog.
+      final length = await file.length();
+      if (!mounted) return;
+      if (!repository.isDemo && length > maxCloudImportBytes) {
+        setState(() => _error = context.l10n.importTooLarge);
+        return;
+      }
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
+      if (bytes.isEmpty) {
+        setState(() => _error = context.l10n.importFailed);
+        return;
+      }
+      final metadata = AudioMetadata.parse(extension, bytes);
       final title = file.name.replaceFirst(RegExp(r'\.[^.]+$'), '');
       final dialog = await repository.createDialog(title);
       final session = await repository.createTranscriptionSession(
@@ -247,7 +256,7 @@ class _ImportScreenState extends ConsumerState<ImportScreen> {
       await repository.uploadAudioChunk(
         session: session,
         sequenceNo: 0,
-        bytes: Uint8List.fromList(bytes),
+        bytes: bytes,
         startedAt: now,
         endedAt: now.add(metadata.duration),
         codec: const {'wav', 'flac'}.contains(extension) ? extension : 'wav',

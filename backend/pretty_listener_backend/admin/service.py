@@ -19,6 +19,7 @@ from pretty_listener_backend.admin.schemas import (
 )
 from pretty_listener_backend.auth.dependencies import AuthPrincipal
 from pretty_listener_backend.db.base import utc_now
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import (
     AudioChunk,
     AuditEvent,
@@ -218,7 +219,15 @@ class AdminService:
     async def get_job(self, job_id: UUID, *, lock: bool = False) -> TranscriptionSession:
         query = select(TranscriptionSession).where(TranscriptionSession.id == job_id)
         if lock:
-            query = query.with_for_update()
+            owner_id = await self.session.scalar(
+                select(TranscriptionSession.owner_id).where(TranscriptionSession.id == job_id)
+            )
+            if owner_id is None:
+                raise not_found("Transcription job")
+            # Admin retry/cancel must use the same owner -> session lock order
+            # as client requests and workers, including when emitting events.
+            await lock_owner(self.session, owner_id)
+            query = query.with_for_update().execution_options(populate_existing=True)
         job = await self.session.scalar(query)
         if job is None:
             raise not_found("Transcription job")

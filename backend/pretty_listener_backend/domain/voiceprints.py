@@ -11,10 +11,10 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pretty_listener_backend.db.base import utc_now
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import (
     Speaker,
     SpeakerVoiceprint,
-    UserProfile,
     Utterance,
     UtteranceVoiceprint,
     VoiceprintConsent,
@@ -98,7 +98,7 @@ class VoiceprintService:
         )
 
     async def grant_consent(self, data: VoiceprintConsentCreate) -> VoiceprintConsent:
-        await self._lock_owner()
+        await lock_owner(self.session, self.owner_id)
         existing = await self.active_consent()
         if existing is not None:
             if existing.policy_version == data.policy_version:
@@ -134,7 +134,7 @@ class VoiceprintService:
         return consent
 
     async def withdraw_consent(self) -> None:
-        await self._lock_owner()
+        await lock_owner(self.session, self.owner_id)
         consents = list(
             await self.session.scalars(
                 select(VoiceprintConsent).where(
@@ -201,6 +201,7 @@ class VoiceprintService:
     async def upload_speaker_voiceprint(
         self, speaker_id: UUID, data: VoiceprintCreate
     ) -> SpeakerVoiceprint:
+        await lock_owner(self.session, self.owner_id)
         await self._require_consent()
         speaker = await self.session.scalar(
             select(Speaker).where(
@@ -246,6 +247,7 @@ class VoiceprintService:
     async def upload_utterance_voiceprint(
         self, utterance_id: UUID, data: VoiceprintCreate
     ) -> UtteranceVoiceprint:
+        await lock_owner(self.session, self.owner_id)
         await self._require_consent()
         utterance = await self._owned_utterance(utterance_id)
         if utterance is None:
@@ -378,11 +380,6 @@ class VoiceprintService:
                 status_code=403,
             )
         return consent
-
-    async def _lock_owner(self) -> None:
-        await self.session.scalar(
-            select(UserProfile.id).where(UserProfile.id == self.owner_id).with_for_update()
-        )
 
     async def _owned_utterance(self, utterance_id: UUID) -> Utterance | None:
         return cast(

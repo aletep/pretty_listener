@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import hashlib
 import os
 import pickle
 import queue
@@ -1189,9 +1190,18 @@ class TranscriptionTest(unittest.TestCase):
             self.assertFalse(_whisper_model_path_has_required_files(model_dir))
 
             for filename in ("config.json", "model.bin", "tokenizer.json"):
-                (model_dir / filename).write_text("ok", encoding="utf-8")
+                (model_dir / filename).touch()
+            self.assertFalse(_whisper_model_path_has_required_files(model_dir))
+            (model_dir / "model.bin").write_bytes(b"weights")
+            for filename in ("config.json", "tokenizer.json"):
+                (model_dir / filename).write_text("{}", encoding="utf-8")
+            metadata = model_dir / ".cache" / "huggingface" / "download" / "model.bin.metadata"
+            metadata.parent.mkdir(parents=True)
+            metadata.write_text("commit\n" + hashlib.sha256(b"weights").hexdigest() + "\n0\n")
 
             self.assertTrue(_whisper_model_path_has_required_files(model_dir))
+            (model_dir / "model.bin").write_bytes(b"weight")
+            self.assertFalse(_whisper_model_path_has_required_files(model_dir))
 
     def test_service_uses_mocked_worker(self) -> None:
         service = TranscriptionService(
@@ -2354,6 +2364,9 @@ class TranscriptionTest(unittest.TestCase):
 
     def test_cuda_model_load_failure_is_actionable_and_never_retries_cpu(self) -> None:
         import pretty_listener.transcription as transcription
+        # patch.dict restores sys.modules: load dependencies beforehand so it
+        # cannot remove NumPy/compat first imported by the code under test.
+        import pretty_listener.faster_whisper_compat  # noqa: F401
 
         calls: list[tuple[str, str, str, int]] = []
 
@@ -2480,7 +2493,7 @@ class TranscriptionTest(unittest.TestCase):
 
         self.assertEqual("proxy", request_value.route_policy)
         self.assertEqual("stable", request_value.profile)
-        self.assertEqual("config.json", request_value.probe_filename)
+        self.assertEqual("model.bin", request_value.probe_filename)
         self.assertIn("model.bin", request_value.required_files)
         self.assertNotIn("secret", repr(request_value.destination))
 

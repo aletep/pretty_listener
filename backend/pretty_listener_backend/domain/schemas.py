@@ -191,7 +191,10 @@ class SpeakerPatch(APIModel):
     display_name: str = Field(min_length=1, max_length=255)
     base_version: int = Field(ge=1)
 
-    _strip_name = field_validator("display_name")(SpeakerCreate.strip_name)
+    @field_validator("display_name")
+    @classmethod
+    def strip_name(cls, value: str) -> str:
+        return SpeakerCreate.strip_name(value)
 
 
 class SpeakerMerge(APIModel):

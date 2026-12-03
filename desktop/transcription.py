@@ -29,6 +29,7 @@ from .diagnostics import get_logger
 from .model_download import (
     ModelDownloadProgress,
     ModelDownloadRequest,
+    model_directory_is_valid,
     download_model_request,
 )
 from .models import (
@@ -1272,7 +1273,7 @@ def whisper_model_download_request(
         destination=str(data_dir() / "models" / "stt" / _repo_slug(repo_id)),
         allow_patterns=tuple(WHISPER_MODEL_ALLOW_PATTERNS),
         required_files=("config.json", "model.bin", "tokenizer.json"),
-        probe_filename="config.json",
+        probe_filename="model.bin",
         route_policy=route,
         profile=download_profile,
         token=token,
@@ -1328,10 +1329,7 @@ def whisper_model_is_cached(model_size: str) -> bool:
 
 
 def _whisper_model_path_has_required_files(path: Path) -> bool:
-    if not path.exists():
-        return False
-    found = {item.name for item in path.rglob("*") if item.is_file()}
-    return {"config.json", "model.bin", "tokenizer.json"}.issubset(found)
+    return model_directory_is_valid(path, ("config.json", "model.bin", "tokenizer.json"))
 
 
 def _huggingface_resolve_url(repo_id: str, filename: str) -> str:

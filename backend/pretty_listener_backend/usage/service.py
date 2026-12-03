@@ -7,6 +7,7 @@ from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import AudioChunk, UsageLedger, UserProfile
 from pretty_listener_backend.domain.schemas import UsageMetricRead, UsageRead
 from pretty_listener_backend.errors import AppError
@@ -44,16 +45,7 @@ class UsageService:
         self.owner_id = owner_id
 
     async def lock_owner(self) -> str:
-        """Serialize quota decisions for one account until the transaction ends.
-
-        PostgreSQL row locks make the subsequent aggregate-and-write sequence safe
-        across API processes. SQLite ignores ``FOR UPDATE``; it remains suitable for
-        functional tests, while concurrency coverage runs against PostgreSQL.
-        """
-        entitlement = await self.session.scalar(
-            select(UserProfile.entitlement).where(UserProfile.id == self.owner_id).with_for_update()
-        )
-        return str(entitlement or "free")
+        return await lock_owner(self.session, self.owner_id)
 
     async def read(self, *, entitlement: str | None = None) -> UsageRead:
         resolved_entitlement = entitlement or await self._entitlement()

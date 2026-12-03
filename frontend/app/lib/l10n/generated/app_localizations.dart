@@ -821,6 +821,18 @@ abstract class AppLocalizations {
   /// In en, this message translates to:
   /// **'Voice notes'**
   String get sampleNotes;
+
+  /// No description provided for @cloudSupportedFiles.
+  ///
+  /// In en, this message translates to:
+  /// **'WAV or FLAC, up to 25 MiB per file.'**
+  String get cloudSupportedFiles;
+
+  /// No description provided for @importTooLarge.
+  ///
+  /// In en, this message translates to:
+  /// **'This file exceeds the 25 MiB import limit. Split or compress the audio before importing.'**
+  String get importTooLarge;
 }
 
 class _AppLocalizationsDelegate

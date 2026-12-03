@@ -131,7 +131,7 @@ class WebRtcSpeechDetector:
         rms_level = normalized_pcm_rms(frame, sample_width_bytes)
         raw_is_speech = self.vad.is_speech(frame, sample_rate)
         is_speech = self._is_effective_speech(raw_is_speech, rms_level)
-        self._update_noise_floor(rms_level, is_speech)
+        self._update_noise_floor(rms_level, raw_is_speech)
         return SpeechDecision(
             is_speech=is_speech,
             speech_probability=1.0 if is_speech else 0.0,
@@ -144,16 +144,17 @@ class WebRtcSpeechDetector:
         if self.source != "self":
             return True
         if self._noise_floor is None:
-            self._noise_floor = rms_level
+            # Capture can start in the middle of an utterance. Until WebRTC
+            # observes actual background audio, trust its speech decision and
+            # the absolute RMS gate rather than learning the voice as noise.
+            return True
         return rms_level >= self._noise_floor + self.self_voice_rms_margin
 
-    def _update_noise_floor(self, rms_level: float, is_speech: bool) -> None:
-        if self.source != "self":
+    def _update_noise_floor(self, rms_level: float, raw_is_speech: bool) -> None:
+        if self.source != "self" or raw_is_speech:
             return
         if self._noise_floor is None:
             self._noise_floor = rms_level
-            return
-        if is_speech:
             return
         alpha = self.noise_floor_alpha
         self._noise_floor = (self._noise_floor * (1.0 - alpha)) + (rms_level * alpha)

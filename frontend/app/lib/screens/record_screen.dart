@@ -11,10 +11,19 @@ import 'package:record/record.dart';
 import '../core/app_theme.dart';
 import '../core/context_extensions.dart';
 import '../models/models.dart';
+import '../data/audio_upload_queue.dart';
 import '../state/app_state.dart';
 import '../widgets/common.dart';
 
-enum _RecordingState { ready, recording, paused, uploading, finished, failed }
+enum _RecordingState {
+  ready,
+  starting,
+  recording,
+  paused,
+  uploading,
+  finished,
+  failed,
+}
 
 class RecordScreen extends ConsumerStatefulWidget {
   const RecordScreen({super.key, this.initialDialogId});
@@ -34,7 +43,7 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
   StreamSubscription<Uint8List>? _subscription;
   Timer? _clock;
   Timer? _poller;
-  Future<void> _uploadChain = Future.value();
+  final AudioUploadQueue _uploads = AudioUploadQueue();
   _RecordingState _state = _RecordingState.ready;
   TranscriptionSession? _session;
   String? _dialogId;
@@ -42,7 +51,7 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
   DateTime _lastMeterUpdate = DateTime.fromMillisecondsSinceEpoch(0);
   Duration _elapsed = Duration.zero;
   int _sequence = 0;
-  int _pendingUploads = 0;
+  int get _pendingUploads => _uploads.length;
   double _level = 0.08;
   String? _error;
 
@@ -152,6 +161,7 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
                       onStop: _stop,
                       onPause: _pause,
                       onResume: _resume,
+                      onRetry: _session == null ? null : _finishUpload,
                     ),
                     if (_error != null) ...[
                       const SizedBox(height: 18),
@@ -208,9 +218,16 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
   }
 
   Future<void> _start() async {
-    if (_active) return;
+    if (_active ||
+        _state == _RecordingState.starting ||
+        _state == _RecordingState.uploading) {
+      return;
+    }
+    if (_uploads.length > 0) return;
     final l10n = context.l10n;
     setState(() {
+      _state = _RecordingState.starting;
+      _session = null;
       _error = null;
       _elapsed = Duration.zero;
       _sequence = 0;
@@ -228,6 +245,7 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
             ? '${l10n.recordTitle} · ${DateFormat.Hm().format(DateTime.now())}'
             : rawTitle;
         final dialog = await repository.createDialog(title);
+        if (!mounted) return;
         _dialogId = dialog.id;
         ref.invalidate(dialogsProvider);
       }
@@ -236,6 +254,7 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
         kind: 'live',
         language: ref.read(localeProvider).effectiveCode,
       );
+      if (!mounted) return;
       final stream = await _recorder.startStream(
         const RecordConfig(
           encoder: AudioEncoder.pcm16bits,
@@ -247,6 +266,7 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
           streamBufferSize: 4096,
         ),
       );
+      if (!mounted) return;
       _chunkStartedAt = DateTime.now();
       _subscription = stream.listen(_onAudioData, onError: _onStreamError);
       _clock = Timer.periodic(const Duration(seconds: 1), (_) {
@@ -261,6 +281,7 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
       });
       setState(() => _state = _RecordingState.recording);
     } catch (error) {
+      if (!mounted) return;
       setState(() {
         _state = _RecordingState.failed;
         _error = error.toString();
@@ -286,28 +307,33 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
         _chunkStartedAt ?? endedAt.subtract(const Duration(seconds: 5));
     _chunkStartedAt = endedAt;
     final sequence = _sequence++;
-    if (mounted) setState(() => _pendingUploads++);
-    _uploadChain = _uploadChain.then((_) async {
-      try {
-        await ref
-            .read(repositoryProvider)
-            .uploadAudioChunk(
-              session: _session!,
-              sequenceNo: sequence,
-              bytes: bytes,
-              startedAt: startedAt,
-              endedAt: endedAt,
-              codec: 'pcm',
-              contentType: 'audio/L16',
-              sampleRate: _sampleRate,
-              deviceName: 'Flutter client',
-            );
-      } finally {
-        if (mounted) {
-          setState(() => _pendingUploads = max(0, _pendingUploads - 1));
-        }
-      }
-    });
+    final repository = ref.read(repositoryProvider);
+    final session = _session!;
+    _uploads.add(
+      () => repository.uploadAudioChunk(
+        session: session,
+        sequenceNo: sequence,
+        bytes: bytes,
+        startedAt: startedAt,
+        endedAt: endedAt,
+        codec: 'pcm',
+        contentType: 'audio/L16',
+        sampleRate: _sampleRate,
+        deviceName: 'Flutter client',
+      ),
+    );
+    if (mounted) setState(() {});
+    unawaited(_drainUploads());
+  }
+
+  Future<void> _drainUploads() async {
+    try {
+      await _uploads.drain();
+      if (mounted) setState(() => _error = null);
+    } catch (error) {
+      // Retain the failed chunk and its successors for the next drain/retry.
+      if (mounted) setState(() => _error = error.toString());
+    }
   }
 
   Future<void> _pause() async {
@@ -330,8 +356,17 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
     await _recorder.stop();
     await _subscription?.cancel();
     _queueChunk(DateTime.now());
+    await _finishUpload();
+  }
+
+  Future<void> _finishUpload() async {
+    if (_session == null) return;
+    setState(() {
+      _state = _RecordingState.uploading;
+      _error = null;
+    });
     try {
-      await _uploadChain;
+      await _uploads.drain();
       await ref.read(repositoryProvider).finishTranscription(_session!);
       if (_dialogId != null) refreshDialogData(ref, _dialogId!);
       if (mounted) setState(() => _state = _RecordingState.finished);
@@ -346,7 +381,22 @@ class _RecordScreenState extends ConsumerState<RecordScreen> {
   }
 
   void _onStreamError(Object error, StackTrace stack) {
+    if (!mounted || !_active) return;
+    unawaited(_stopAfterStreamError(error));
+  }
+
+  Future<void> _stopAfterStreamError(Object error) async {
+    setState(() => _state = _RecordingState.uploading);
+    _clock?.cancel();
+    _poller?.cancel();
+    try {
+      await _recorder.stop();
+      await _subscription?.cancel();
+    } catch (_) {
+      // Preserve the original capture error and the audio already received.
+    }
     if (!mounted) return;
+    _queueChunk(DateTime.now());
     setState(() {
       _state = _RecordingState.failed;
       _error = error.toString();
@@ -383,16 +433,26 @@ class _RecordingControls extends StatelessWidget {
     required this.onStop,
     required this.onPause,
     required this.onResume,
+    required this.onRetry,
   });
   final _RecordingState state;
   final VoidCallback onStart;
   final VoidCallback onStop;
   final VoidCallback onPause;
   final VoidCallback onResume;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
-    if (state == _RecordingState.uploading) {
+    if (state == _RecordingState.failed && onRetry != null) {
+      return FilledButton.icon(
+        onPressed: onRetry,
+        icon: const Icon(Icons.refresh),
+        label: Text(context.l10n.retry),
+      );
+    }
+    if (state == _RecordingState.uploading ||
+        state == _RecordingState.starting) {
       return Column(
         children: [
           const CircularProgressIndicator(),

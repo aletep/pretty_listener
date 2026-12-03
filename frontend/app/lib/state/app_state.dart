@@ -24,15 +24,24 @@ final authControllerProvider = ChangeNotifierProvider<AuthController>((ref) {
   );
 });
 
+final authIdentityProvider = Provider<String?>((ref) {
+  return ref.watch(authControllerProvider).user?.id;
+});
+
 final repositoryProvider = Provider<PrettyListenerRepository>((ref) {
   final config = ref.watch(appConfigProvider);
   final preferences = ref.watch(sharedPreferencesProvider);
+  ref.watch(authIdentityProvider);
   if (config.demoMode) return DemoPrettyListenerRepository(preferences);
-  return RestPrettyListenerRepository(
+  final auth = ref.read(authControllerProvider);
+  // Recreate repositories and their dependent read providers on account changes.
+  final repository = RestPrettyListenerRepository(
     config,
     preferences,
-    ref.read(authControllerProvider).accessToken,
+    auth.accessToken,
   );
+  ref.onDispose(repository.dispose);
+  return repository;
 });
 
 class ThemeModeController extends ChangeNotifier {
@@ -95,6 +104,7 @@ final localeProvider = ChangeNotifierProvider<LocaleController>((ref) {
 });
 
 final dialogsProvider = FutureProvider<List<ConversationDialog>>((ref) {
+  ref.watch(authIdentityProvider);
   return ref.watch(repositoryProvider).listDialogs();
 });
 
@@ -102,6 +112,7 @@ final dialogProvider = FutureProvider.family<ConversationDialog, String>((
   ref,
   id,
 ) {
+  ref.watch(authIdentityProvider);
   return ref.watch(repositoryProvider).getDialog(id);
 });
 
@@ -109,10 +120,12 @@ final utterancesProvider = FutureProvider.family<List<Utterance>, String>((
   ref,
   id,
 ) {
+  ref.watch(authIdentityProvider);
   return ref.watch(repositoryProvider).listUtterances(id);
 });
 
 final speakersProvider = FutureProvider<List<Speaker>>((ref) {
+  ref.watch(authIdentityProvider);
   return ref.watch(repositoryProvider).listSpeakers();
 });
 
@@ -120,10 +133,12 @@ final summariesProvider = FutureProvider.family<List<DialogSummary>, String>((
   ref,
   id,
 ) {
+  ref.watch(authIdentityProvider);
   return ref.watch(repositoryProvider).listSummaries(id);
 });
 
 final voiceprintConsentProvider = FutureProvider<bool>((ref) {
+  ref.watch(authIdentityProvider);
   return ref.watch(repositoryProvider).getVoiceprintConsent();
 });
 

@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from pretty_listener_backend.cleanup import enqueue_audio_cleanup
 from pretty_listener_backend.db.base import as_utc, utc_now
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import (
     AudioChunk,
     ProcessedEvent,
@@ -294,6 +295,7 @@ class TranscriptionWorker:
         envelope: EventEnvelope[ChunkQueuedPayload],
     ) -> tuple[TranscriptionSession | None, AudioChunk | None]:
         payload = envelope.payload
+        await lock_owner(session, envelope.owner_id)
         transcription_session = await session.scalar(
             select(TranscriptionSession).where(
                 TranscriptionSession.id == payload.session_id,

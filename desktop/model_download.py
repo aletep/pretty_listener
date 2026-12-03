@@ -13,6 +13,7 @@ import threading
 import time
 import traceback
 import uuid
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Literal
@@ -39,6 +40,8 @@ ROUTE_CACHE_SECONDS = 30 * 60
 XET_STALL_SECONDS = 120
 MAX_DOWNLOAD_ATTEMPTS = 5
 _SHARED_ROUTE_CACHE: dict[str, tuple[str, float]] = {}
+_HF_ENVIRONMENT_LOCK = threading.RLock()
+DIRECTORY_INTEGRITY_FILE = ".pretty-listener-integrity.json"
 
 
 @dataclass(frozen=True)
@@ -156,18 +159,40 @@ def configure_huggingface_environment(route: str, profile: str) -> None:
     os.environ["HF_HUB_ETAG_TIMEOUT"] = "20"
     if profile == "maximum":
         os.environ["HF_XET_HIGH_PERFORMANCE"] = "1"
-        os.environ["HF_XET_NUM_CONCURRENT_RANGE_GETS"] = "32"
-    elif profile == "balanced":
-        os.environ.pop("HF_XET_HIGH_PERFORMANCE", None)
-        os.environ["HF_XET_NUM_CONCURRENT_RANGE_GETS"] = "16"
     else:
         os.environ.pop("HF_XET_HIGH_PERFORMANCE", None)
-        os.environ["HF_XET_NUM_CONCURRENT_RANGE_GETS"] = "8"
-    if route == "direct":
-        for name in PROXY_ENV_NAMES:
-            os.environ.pop(name, None)
-    else:
-        normalize_proxy_environment()
+    # Modern Xet controls range concurrency adaptively. HTTP/snapshot file
+    # concurrency is still controlled by PROFILE_CONCURRENCY.
+    normalize_proxy_environment()
+
+
+@contextmanager
+def _huggingface_environment(route: str, profile: str):
+    # hf-xet reads proxy variables itself. Limit their removal to the Hub call:
+    # fallback route probes must retain the original proxy configuration.
+    with _HF_ENVIRONMENT_LOCK:
+        configure_huggingface_environment(route, profile)
+        proxies = {name: os.environ.get(name) for name in PROXY_ENV_NAMES}
+        if route == "direct":
+            for name in PROXY_ENV_NAMES:
+                os.environ.pop(name, None)
+        try:
+            import huggingface_hub
+
+            close_session = getattr(huggingface_hub, "close_session", None)
+            if callable(close_session):
+                close_session()
+            try:
+                yield huggingface_hub
+            finally:
+                if callable(close_session):
+                    close_session()
+        finally:
+            for name, value in proxies.items():
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
 
 
 def normalize_proxy_environment(environ: dict[str, str] | None = None) -> None:
@@ -201,9 +226,6 @@ def select_network_route(
         raise RuntimeError(f"Hugging Face недоступен через proxy и direct: {errors}")
     if len(successful) == 1:
         return successful[0].route, results
-    by_route = {result.route: result for result in successful}
-    proxy = by_route["proxy"]
-    direct = by_route["direct"]
     fastest = max(successful, key=lambda item: item.speed_bps)
     slower = min(successful, key=lambda item: item.speed_bps)
     if slower.speed_bps > 0 and fastest.speed_bps / slower.speed_bps < 1.10:
@@ -273,6 +295,7 @@ def download_model_request(
             False,
         )
     _prepare_invalid_final_for_download(request_value)
+    _prepare_invalid_directory_files(request_value)
 
     probe_filename = request_value.probe_filename
     if probe_filename is None and request_value.filenames:
@@ -345,9 +368,17 @@ def _download_with_huggingface_xet(
     progress: ProgressCallback | None,
     cancel_event: Any | None,
 ) -> ModelDownloadResult:
-    configure_huggingface_environment(route, request_value.profile)
-    import huggingface_hub
+    with _huggingface_environment(route, request_value.profile) as huggingface_hub:
+        return _download_with_hub(huggingface_hub, request_value, route, progress, cancel_event)
 
+
+def _download_with_hub(
+    huggingface_hub: Any,
+    request_value: ModelDownloadRequest,
+    route: str,
+    progress: ProgressCallback | None,
+    cancel_event: Any | None,
+) -> ModelDownloadResult:
     _check_cancel(cancel_event)
     total = _hub_dry_run_total(huggingface_hub, request_value)
     tqdm_class = _download_tqdm_class(request_value, progress, route, total)
@@ -411,6 +442,8 @@ def _download_with_huggingface_xet(
                 "Xet завершил загрузку, но файл не прошёл проверку: "
                 f"{reason or result_path.name}"
             )
+    if result_path.is_dir() and request_value.required_files:
+        _record_directory_integrity(result_path, request_value.required_files)
     _emit_progress(
         progress,
         request_value,
@@ -448,9 +481,14 @@ def _download_request_over_http(
         _check_cancel(cancel_event)
         destination = Path(request_value.destination) / filename
         if destination.is_file() and destination.stat().st_size > 0:
-            if len(filenames) != 1 or _request_file_is_valid(destination, request_value):
+            if (
+                _directory_file_is_valid(Path(request_value.destination), filename)
+                if len(filenames) != 1
+                else _request_file_is_valid(destination, request_value)
+            ):
+                if filename in request_value.required_files and len(filenames) > 1:
+                    _record_directory_integrity(Path(request_value.destination), (filename,), merge=True)
                 continue
-            _recover_invalid_final_file(destination, request_value.expected_size_bytes)
         file_url = huggingface_resolve_url(request_value, filename)
         route_box = [route]
 
@@ -508,11 +546,17 @@ def _download_request_over_http(
         route = route_box[0]
         resumed = resumed or file_result[0]
         verified_sha = file_result[1] or verified_sha
+        if filename in request_value.required_files and len(filenames) > 1:
+            # A later file can fail: retain integrity evidence for each
+            # completed file so the next attempt does not download it again.
+            _record_directory_integrity(Path(request_value.destination), (filename,), merge=True)
     result_path = (
         Path(request_value.destination) / filenames[0]
         if len(filenames) == 1
         else Path(request_value.destination)
     )
+    if result_path.is_dir() and request_value.required_files:
+        _record_directory_integrity(result_path, request_value.required_files)
     _emit_progress(
         progress,
         request_value,
@@ -561,6 +605,14 @@ def resumable_http_download(
             f"{info.total_size} != {expected_size_bytes}."
         )
     expected_hash = expected_sha256 or info.sha256
+    if destination.is_file():
+        # Older HTTP downloads have no local integrity manifest. Validate them
+        # against origin metadata before deciding to transfer the bytes again.
+        if expected_hash:
+            valid, actual_sha, _ = _verify_file_integrity(destination, info.total_size, expected_hash)
+            if valid:
+                return False, actual_sha
+        _recover_invalid_final_file(destination, info.total_size)
     state = _load_partial_state(metadata_path)
     if state and not _partial_state_matches(state, info, chunk_size):
         partial.unlink(missing_ok=True)
@@ -598,11 +650,10 @@ def resumable_http_download(
     retry_count = 0
 
     headers = {"User-Agent": "pretty-listener"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
     timeout = httpx.Timeout(60.0, connect=15.0, write=60.0, pool=60.0)
     concurrency = PROFILE_CONCURRENCY.get(profile, 8)
     active_route = route
+    download_url = info.url
 
     def emit_progress(force: bool = False) -> None:
         nonlocal last_emit
@@ -643,21 +694,30 @@ def resumable_http_download(
         ) as client:
 
             def download_chunk(index: int) -> int:
+                _check_cancel(cancel_event)
                 start = index * chunk_size
                 end = min(info.total_size - 1, start + chunk_size - 1)
                 chunk_headers = {"Range": f"bytes={start}-{end}"}
+                # Resolve the CDN URL once per round, not once per block. Do
+                # not forward the Hub bearer token to another origin.
+                if token and _same_origin(url, download_url):
+                    chunk_headers["Authorization"] = f"Bearer {token}"
                 offset = start
                 with tracker_lock:
                     chunk_progress[index] = 0
-                with client.stream("GET", url, headers=chunk_headers) as response:
+                with client.stream("GET", download_url, headers=chunk_headers) as response:
                     if response.status_code != 206:
                         response.raise_for_status()
                         raise RuntimeError(
                             f"Server ignored Range for {destination.name}: {response.status_code}"
                         )
+                    if response.headers.get("Content-Range") != f"bytes {start}-{end}/{info.total_size}":
+                        raise RuntimeError(f"Invalid Content-Range for {destination.name}")
                     with partial.open("r+b") as handle:
                         for data in response.iter_bytes(1024 * 1024):
                             _check_cancel(cancel_event)
+                            if offset + len(data) > end + 1:
+                                raise RuntimeError(f"Oversized block for {destination.name}")
                             with file_lock:
                                 handle.seek(offset)
                                 handle.write(data)
@@ -691,10 +751,11 @@ def resumable_http_download(
                             concurrency,
                         )
                     else:
-                        completed.add(completed_index)
-                        chunk_progress.pop(completed_index, None)
-                        _save_partial_state(metadata_path, info, chunk_size, completed)
-                        emit_progress(force=True)
+                        with tracker_lock:
+                            completed.add(completed_index)
+                            chunk_progress.pop(completed_index, None)
+                            _save_partial_state(metadata_path, info, chunk_size, completed)
+                            emit_progress(force=True)
         if not failed:
             pending = sorted(all_chunks - completed)
             continue
@@ -715,6 +776,13 @@ def resumable_http_download(
         pending = sorted(set(failed) | (all_chunks - completed))
         emit_progress(force=True)
         time.sleep(min(8.0, 2.0 ** (retry_count - 1)))
+        _check_cancel(cancel_event)
+        # Signed CDN URLs expire. Re-resolve on retry and never combine bytes
+        # from different versions of a mutable repository revision.
+        refreshed = _remote_file_info(url, token, active_route)
+        if refreshed.total_size != info.total_size or refreshed.etag != info.etag:
+            raise RuntimeError("Файл модели изменился на сервере; повторите загрузку.")
+        download_url = refreshed.url
 
     emit_progress(force=True)
     if partial.stat().st_size != info.total_size:
@@ -751,8 +819,10 @@ def _remote_file_info(url: str, token: str | None, route: str) -> RemoteFileInfo
         trust_env=route == "proxy",
         timeout=httpx.Timeout(30.0, connect=15.0),
     ) as client:
-        response = client.get(url, headers=headers)
-        response.raise_for_status()
+        # A mirror may ignore Range. Reading only headers avoids buffering an
+        # entire multi-GB file just to discover its size.
+        with client.stream("GET", url, headers=headers) as response:
+            response.raise_for_status()
     content_range = response.headers.get("Content-Range") or ""
     match = re.search(r"/(\d+)$", content_range)
     if match:
@@ -761,9 +831,26 @@ def _remote_file_info(url: str, token: str | None, route: str) -> RemoteFileInfo
         total = int(response.headers.get("Content-Length") or 0)
     if total <= 0:
         raise RuntimeError("Сервер не сообщил размер файла модели.")
-    etag = (response.headers.get("X-Linked-Etag") or response.headers.get("ETag") or "").strip('"') or None
-    sha256 = etag if etag and re.fullmatch(r"[0-9a-fA-F]{64}", etag) else None
+    linked_etag = next(
+        (
+            item.headers["X-Linked-Etag"].strip('"')
+            for item in (*response.history, response)
+            if item.headers.get("X-Linked-Etag")
+        ),
+        None,
+    )
+    etag = linked_etag or (response.headers.get("ETag") or "").strip('"') or None
+    # The Hub's linked ETag is the LFS SHA-256. A CDN ETag is an opaque
+    # validator (including Xet's 64-hex identifiers), not a file checksum.
+    sha256 = linked_etag if linked_etag and re.fullmatch(r"[0-9a-fA-F]{64}", linked_etag) else None
     return RemoteFileInfo(total, etag, sha256, str(response.url))
+
+
+def _same_origin(first: str, second: str) -> bool:
+    import httpx
+
+    left, right = httpx.URL(first), httpx.URL(second)
+    return (left.scheme, left.host, left.port) == (right.scheme, right.host, right.port)
 
 
 def _load_partial_state(path: Path) -> dict[str, Any] | None:
@@ -823,6 +910,8 @@ def _hub_dry_run_total(huggingface_hub: Any, request_value: ModelDownloadRequest
                 repo_id=request_value.repo_id,
                 filename=request_value.filenames[0],
                 revision=request_value.revision,
+                endpoint=request_value.endpoint,
+                local_dir=request_value.destination,
                 token=request_value.token,
                 dry_run=True,
             )
@@ -830,6 +919,8 @@ def _hub_dry_run_total(huggingface_hub: Any, request_value: ModelDownloadRequest
         infos = huggingface_hub.snapshot_download(
             repo_id=request_value.repo_id,
             revision=request_value.revision,
+            endpoint=request_value.endpoint,
+            local_dir=request_value.destination,
             allow_patterns=list(request_value.allow_patterns or request_value.filenames) or None,
             token=request_value.token,
             dry_run=True,
@@ -894,11 +985,9 @@ def _first_repo_file(request_value: ModelDownloadRequest, route: str) -> str:
 
 
 def _matching_repo_files(request_value: ModelDownloadRequest, route: str) -> list[str]:
-    configure_huggingface_environment(route, request_value.profile)
-    import huggingface_hub
-
-    api = huggingface_hub.HfApi(token=request_value.token, endpoint=request_value.endpoint)
-    files = [str(item) for item in api.list_repo_files(request_value.repo_id, revision=request_value.revision)]
+    with _huggingface_environment(route, request_value.profile) as huggingface_hub:
+        api = huggingface_hub.HfApi(token=request_value.token, endpoint=request_value.endpoint)
+        files = [str(item) for item in api.list_repo_files(request_value.repo_id, revision=request_value.revision)]
     patterns = request_value.allow_patterns
     if not patterns:
         return files
@@ -960,10 +1049,116 @@ def _cached_request_path(request_value: ModelDownloadRequest) -> Path | None:
         path = destination / request_value.filenames[0]
         return path if _request_file_is_valid(path, request_value) else None
     if request_value.required_files:
-        found = {item.name for item in destination.rglob("*") if item.is_file()}
-        if set(request_value.required_files).issubset(found):
+        if model_directory_is_valid(destination, request_value.required_files):
             return destination
     return None
+
+
+def _model_file_has_content(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size <= 0:
+            return False
+        if path.suffix == ".json":
+            with path.open(encoding="utf-8") as handle:
+                return isinstance(json.load(handle), dict)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _directory_integrity(directory: Path) -> dict[str, Any] | None:
+    path = directory / DIRECTORY_INTEGRITY_FILE
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+        files = value.get("files") if isinstance(value, dict) else None
+        return files if isinstance(files, dict) and value.get("version") == 1 else {}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+
+
+def _directory_file_is_valid(directory: Path, filename: str) -> bool:
+    path = directory / filename
+    if not _model_file_has_content(path):
+        return False
+    manifest = _directory_integrity(directory)
+    if manifest is not None:
+        entry = manifest.get(filename)
+        if not isinstance(entry, dict):
+            return False
+        size, digest = entry.get("size"), entry.get("sha256")
+        if (
+            not isinstance(size, int) or size <= 0
+            or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest)
+        ):
+            return False
+        return model_file_matches_integrity(path, size, digest)
+
+    # Migrate existing Hub local_dir/snapshot caches without another download.
+    # LFS metadata records the content hash, unlike a CDN's response ETag.
+    digest = None
+    metadata = directory / ".cache" / "huggingface" / "download" / (filename + ".metadata")
+    try:
+        lines = metadata.read_text(encoding="utf-8").splitlines()
+        if len(lines) >= 2:
+            digest = lines[1]
+    except (OSError, ValueError):
+        pass
+    if digest is None and path.is_symlink():
+        target = Path(os.readlink(path))
+        if target.parent.name == "blobs":
+            digest = target.name
+    if digest and re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        return model_file_matches_integrity(path, expected_sha256=digest)
+    # JSON is structurally checked above; unverified weights require repair.
+    return path.suffix == ".json"
+
+
+def model_directory_is_valid(directory: Path, required_files: tuple[str, ...]) -> bool:
+    try:
+        return bool(required_files) and all(
+            _directory_file_is_valid(directory, filename) for filename in required_files
+        )
+    except OSError:
+        return False
+
+
+def _record_directory_integrity(
+    directory: Path, filenames: tuple[str, ...], *, merge: bool = False,
+) -> None:
+    files = (_directory_integrity(directory) or {}) if merge else {}
+    for filename in filenames:
+        path = directory / filename
+        if not _model_file_has_content(path):
+            raise RuntimeError(f"Файл модели отсутствует или повреждён: {filename}")
+        files[filename] = {"size": path.stat().st_size, "sha256": _sha256_file(path)}
+    path = directory / DIRECTORY_INTEGRITY_FILE
+    temporary = path.with_suffix(".tmp")
+    temporary.write_text(json.dumps({"version": 1, "files": files}), encoding="utf-8")
+    temporary.replace(path)
+
+
+def _prepare_invalid_directory_files(request_value: ModelDownloadRequest) -> None:
+    if not request_value.allow_patterns or not request_value.required_files:
+        return
+    directory = Path(request_value.destination)
+    manifest = _directory_integrity(directory)
+    for filename in request_value.required_files:
+        path = directory / filename
+        if path.is_file() and not _directory_file_is_valid(directory, filename):
+            metadata = directory / ".cache" / "huggingface" / "download" / (filename + ".metadata")
+            if (
+                manifest is None and not metadata.exists() and not path.is_symlink()
+                and _model_file_has_content(path)
+            ):
+                # This may be an intact pre-manifest download. Hub (or the
+                # HTTP fallback) can check its hash using remote metadata.
+                continue
+            entry = (manifest or {}).get(filename, {})
+            size = entry.get("size") if isinstance(entry, dict) else None
+            _recover_invalid_final_file(path, size if isinstance(size, int) else None)
+            metadata.unlink(missing_ok=True)
 
 
 def _request_file_is_valid(path: Path, request_value: ModelDownloadRequest) -> bool:
@@ -1035,7 +1230,14 @@ def _prepare_invalid_final_for_download(request_value: ModelDownloadRequest) -> 
 
 def _resumable_partial_path(request_value: ModelDownloadRequest) -> Path | None:
     if len(request_value.filenames) != 1 or request_value.allow_patterns:
-        return None
+        return next(
+            (
+                path
+                for filename in request_value.required_files
+                if (path := Path(request_value.destination) / (filename + ".part")).is_file()
+            ),
+            None,
+        )
     path = Path(request_value.destination) / request_value.filenames[0]
     return path.with_name(path.name + ".part")
 

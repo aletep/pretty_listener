@@ -9,6 +9,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from pretty_listener_backend.db.base import as_utc, utc_now
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import (
     Dialog,
     DialogSummary,
@@ -54,7 +55,7 @@ class DomainService:
         query = select(Dialog).where(Dialog.id == dialog_id, Dialog.owner_id == self.owner_id)
         if not include_deleted:
             query = query.where(Dialog.deleted_at.is_(None))
-        dialog = await self.session.scalar(query)
+        dialog = await self.session.scalar(query.execution_options(populate_existing=True))
         if dialog is None:
             raise not_found("Dialog")
         return dialog
@@ -68,6 +69,7 @@ class DomainService:
         return list(rows)
 
     async def create_dialog(self, data: DialogCreate) -> Dialog:
+        await lock_owner(self.session, self.owner_id)
         if data.origin_device_id is not None:
             from pretty_listener_backend.db.models import Device
 
@@ -111,6 +113,7 @@ class DomainService:
         return dialog
 
     async def update_dialog(self, dialog_id: UUID, data: DialogPatch) -> Dialog:
+        await lock_owner(self.session, self.owner_id)
         dialog = await self.get_dialog(dialog_id)
         self._require_version(
             dialog.server_version, data.base_version, "dialog", DialogRead, dialog
@@ -122,6 +125,7 @@ class DomainService:
         return dialog
 
     async def delete_dialog(self, dialog_id: UUID, base_version: int | None = None) -> Dialog:
+        await lock_owner(self.session, self.owner_id)
         dialog = await self.get_dialog(dialog_id, include_deleted=True)
         if dialog.deleted_at is not None:
             return dialog
@@ -164,6 +168,7 @@ class DomainService:
         transcription_session_id: UUID | None = None,
         audio_chunk_id: UUID | None = None,
     ) -> Utterance:
+        await lock_owner(self.session, self.owner_id)
         dialog = await self.get_dialog(dialog_id)
         if data.speaker_id is not None:
             await self.get_speaker(data.speaker_id)
@@ -224,6 +229,7 @@ class DomainService:
         return utterance
 
     async def delete_utterance(self, utterance_id: UUID) -> Utterance:
+        await lock_owner(self.session, self.owner_id)
         utterance = await self.session.scalar(
             select(Utterance).where(
                 Utterance.id == utterance_id, Utterance.owner_id == self.owner_id
@@ -268,7 +274,7 @@ class DomainService:
         query = select(Speaker).where(Speaker.id == speaker_id, Speaker.owner_id == self.owner_id)
         if not include_deleted:
             query = query.where(Speaker.deleted_at.is_(None))
-        speaker = await self.session.scalar(query)
+        speaker = await self.session.scalar(query.execution_options(populate_existing=True))
         if speaker is None:
             raise not_found("Speaker")
         return speaker
@@ -282,6 +288,7 @@ class DomainService:
         return list(rows)
 
     async def create_speaker(self, data: SpeakerCreate) -> Speaker:
+        await lock_owner(self.session, self.owner_id)
         entity_id = data.id or new_uuid7()
         existing = await self.session.scalar(
             select(Speaker).where(Speaker.id == entity_id, Speaker.owner_id == self.owner_id)
@@ -298,6 +305,7 @@ class DomainService:
         return speaker
 
     async def update_speaker(self, speaker_id: UUID, data: SpeakerPatch) -> Speaker:
+        await lock_owner(self.session, self.owner_id)
         speaker = await self.get_speaker(speaker_id)
         canonical = await self._canonical_speaker(speaker)
         self._require_version(
@@ -310,6 +318,7 @@ class DomainService:
         return canonical
 
     async def delete_speaker_label(self, speaker_id: UUID) -> Speaker:
+        await lock_owner(self.session, self.owner_id)
         speaker = await self.get_speaker(speaker_id, include_deleted=True)
         canonical = await self._canonical_speaker(speaker)
         family_ids = await self.session.scalars(
@@ -364,6 +373,7 @@ class DomainService:
         return canonical
 
     async def merge_speakers(self, source_ids: list[UUID], target_id: UUID) -> Speaker:
+        await lock_owner(self.session, self.owner_id)
         target = await self._canonical_speaker(await self.get_speaker(target_id))
         sources: dict[UUID, Speaker] = {}
         for source_id in source_ids:
@@ -410,6 +420,7 @@ class DomainService:
         idempotency_key: str | None = None,
         request_sha256: str | None = None,
     ) -> DialogSummary:
+        await lock_owner(self.session, self.owner_id)
         await self.get_dialog(dialog_id)
         entity_id = data.id or new_uuid7()
         existing = await self.session.scalar(

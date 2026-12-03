@@ -42,6 +42,7 @@ class AuthController extends ChangeNotifier {
   Credential? _credential;
   String? _error;
   String? _postLoginRoute;
+  Future<void>? _signOutOperation;
 
   AuthStatus get status => _status;
   AppUser? get user => _user;
@@ -137,6 +138,8 @@ class AuthController extends ChangeNotifier {
   }
 
   Future<void> signIn(String provider) async {
+    // Do not let an earlier sign-out erase a newly accepted credential.
+    await _signOutOperation;
     if (_status == AuthStatus.signingIn) return;
     _status = AuthStatus.signingIn;
     _error = null;
@@ -162,17 +165,24 @@ class AuthController extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> signOut() async {
+  Future<void> signOut() {
+    return _signOutOperation ??= _performSignOut().whenComplete(
+      () => _signOutOperation = null,
+    );
+  }
+
+  Future<void> _performSignOut() async {
     final credential = _credential;
     _credential = null;
     _user = null;
     _error = null;
     _postLoginRoute = null;
+    // Dispose account-bound repositories before awaiting storage cleanup.
+    _status = AuthStatus.signedOut;
+    notifyListeners();
     await _preferences.remove(_demoSignedInKey);
     await _credentialStore.delete(_credentialKey);
     await _clearAccountCaches();
-    _status = AuthStatus.signedOut;
-    notifyListeners();
     if (credential != null) {
       try {
         await credential.revoke();

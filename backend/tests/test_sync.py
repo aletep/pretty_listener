@@ -1,7 +1,8 @@
 from __future__ import annotations
 
-from uuid import uuid4
+from uuid import UUID, uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 
 from .conftest import headers
@@ -146,3 +147,41 @@ def test_malformed_entity_payload_is_rejected_per_operation(client: TestClient) 
     result = response.json()["results"][0]
     assert result["status"] == "rejected"
     assert result["error"]["code"] == "INVALID_SYNC_PAYLOAD"
+
+
+def test_manifest_cursor_does_not_skip_change_committed_after_snapshot(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pretty_listener_backend.db.base import utc_now
+    from pretty_listener_backend.db.models import SyncChange
+    from pretty_listener_backend.domain.schemas import DialogCreate
+    from pretty_listener_backend.domain.service import DomainService
+    from pretty_listener_backend.sync.service import SyncService
+
+    device_id = register_device(client, "manifest-snapshot")
+    original = SyncService._latest_change_map
+    inserted = uuid4()
+
+    async def concurrent_change(service: SyncService) -> dict[tuple[str, UUID], SyncChange]:
+        snapshot = await original(service)
+        async with client.app.state.database.session_factory() as writer:
+            await DomainService(
+                writer, service.settings, service.owner_id, "concurrent-manifest-change"
+            ).create_dialog(DialogCreate(id=inserted, title="Concurrent", started_at=utc_now()))
+            await writer.commit()
+        return snapshot
+
+    monkeypatch.setattr(SyncService, "_latest_change_map", concurrent_change)
+    manifest = client.post(
+        "/v1/sync/bootstrap/manifest",
+        headers=headers(),
+        json={"device_id": device_id, "entities": []},
+    )
+    assert manifest.status_code == 200, manifest.text
+    assert inserted not in {
+        UUID(item["entity_id"]) for item in manifest.json()["download_required"]
+    }
+    changes = client.get(
+        "/v1/sync/changes", headers=headers(), params={"cursor": manifest.json()["cursor"]}
+    ).json()["changes"]
+    assert inserted in {UUID(item["entity_id"]) for item in changes}

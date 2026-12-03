@@ -150,7 +150,6 @@ def _resolve_model_path() -> Path:
     model_dir.mkdir(parents=True, exist_ok=True)
     normalize_proxy_environment()
     os.environ.setdefault("HF_XET_HIGH_PERFORMANCE", "1")
-    os.environ.setdefault("HF_XET_NUM_CONCURRENT_RANGE_GETS", "16")
     downloaded = hf_hub_download(
         repo_id=WESPEAKER_REPO_ID,
         filename=WESPEAKER_FILENAME,

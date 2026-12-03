@@ -34,6 +34,7 @@ from .model_download import (
 from .models import Utterance
 from .transcription import (
     huggingface_download_mode,
+    huggingface_endpoint,
     huggingface_token,
     list_nvidia_devices,
     normalize_proxy_environment,
@@ -4017,6 +4018,7 @@ class BuiltinGgufSummaryService:
                 else self.download_route
             ),
             profile=self.download_profile,
+            endpoint=huggingface_endpoint(),
             token=token,
             revision=spec.gguf_revision,
             expected_sha256=spec.gguf_sha256,

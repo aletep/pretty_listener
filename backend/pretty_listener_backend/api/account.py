@@ -9,6 +9,7 @@ from sqlalchemy import select
 from pretty_listener_backend.api.dependencies import SessionDep, SettingsDep
 from pretty_listener_backend.auth.dependencies import CurrentUserDep
 from pretty_listener_backend.db.base import utc_now
+from pretty_listener_backend.db.locking import lock_owner
 from pretty_listener_backend.db.models import Device, UserProfile
 from pretty_listener_backend.domain.schemas import (
     DeviceCreate,
@@ -64,6 +65,7 @@ async def update_me(
     settings: SettingsDep,
     user: CurrentUserDep,
 ) -> UserProfile:
+    await lock_owner(session, user.id)
     profile = await session.scalar(
         select(UserProfile).where(UserProfile.id == user.id, UserProfile.deleted_at.is_(None))
     )
@@ -107,6 +109,7 @@ async def register_device(
     settings: SettingsDep,
     user: CurrentUserDep,
 ) -> Device:
+    await lock_owner(session, user.id)
     device = await session.scalar(
         select(Device).where(
             Device.owner_id == user.id,
@@ -196,6 +199,7 @@ async def revoke_device(
     settings: SettingsDep,
     user: CurrentUserDep,
 ) -> Response:
+    await lock_owner(session, user.id)
     device = await session.scalar(
         select(Device).where(Device.id == device_id, Device.owner_id == user.id)
     )

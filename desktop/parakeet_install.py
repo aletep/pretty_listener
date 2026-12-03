@@ -21,7 +21,8 @@ from .model_download import (
     DownloadCancelled,
     ModelDownloadProgress,
     ModelDownloadRequest,
-    download_model_request,
+    ModelDownloadResult,
+    ModelDownloadService,
 )
 from .runtime import is_frozen, resource_path
 
@@ -132,6 +133,22 @@ def parakeet_model_download_request(
     *,
     job_id: str | None = None,
 ) -> ModelDownloadRequest:
+    # Settings depend on summary/transcription modules. Load them at request
+    # time so importing the pinned runtime installer stays cycle-free.
+    from .settings import load_model_download_settings
+
+    settings = load_model_download_settings()
+    route = (
+        "direct"
+        if os.environ.get("PRETTY_LISTENER_HF_DOWNLOAD_MODE", "").strip().lower()
+        == "direct"
+        else settings.route_mode
+    )
+    endpoint = (
+        os.environ.get("HF_ENDPOINT")
+        or os.environ.get("PRETTY_LISTENER_HF_ENDPOINT")
+        or "https://huggingface.co"
+    ).strip().rstrip("/") or "https://huggingface.co"
     return ModelDownloadRequest(
         job_id=job_id or uuid.uuid4().hex,
         model_kind=PARAKEET_MODEL_ID,
@@ -140,7 +157,11 @@ def parakeet_model_download_request(
         filenames=(PARAKEET_MODEL_FILENAME,),
         required_files=(PARAKEET_MODEL_FILENAME,),
         revision=PARAKEET_REVISION,
+        route_policy=route,
+        profile=settings.profile,
+        endpoint=endpoint,
         expected_sha256=PARAKEET_MODEL_SHA256,
+        expected_size_bytes=PARAKEET_MODEL_SIZE,
         probe_filename=PARAKEET_MODEL_FILENAME,
     )
 
@@ -198,15 +219,20 @@ def install_parakeet_runtime(
         if _model_file_is_valid(existing_model):
             _copy_or_link(existing_model, model_path)
         else:
-            download_model_request(
-                parakeet_model_download_request(staging),
+            # Staging is intentionally disposable; download blocks and Hub/Xet
+            # metadata must survive cancellation or a failed runtime install.
+            # The existing install lock also serializes access to this cache.
+            download_cache = target.parent / ".downloads" / target.name
+            download_cache.mkdir(parents=True, exist_ok=True)
+            _download_parakeet_model(
+                parakeet_model_download_request(download_cache),
                 progress=progress,
                 cancel_event=cancel_event,
-                # The common Xet fast path currently trusts a caller-supplied
-                # digest.  HTTP performs the digest check itself; we also check
-                # again below before publishing the installation.
-                force_http=True,
             )
+            cached_model = download_cache / PARAKEET_MODEL_FILENAME
+            _verify_model_file(cached_model)
+            _check_cancel(cancel_event)
+            _copy_or_link(cached_model, model_path)
         _verify_model_file(model_path)
         runtime_executable = _runtime_executable(runtime_root)
         _verify_runtime_version(runtime_executable)
@@ -246,6 +272,7 @@ def install_parakeet_runtime(
                     str(reason) for reason in staged_report.get("reasons", ())
                 )
             )
+        _check_cancel(cancel_event)
         if target.exists():
             backup = target.parent / f"{target.name}.invalid-{int(time.time())}"
             if backup.exists():
@@ -278,6 +305,42 @@ def install_parakeet_runtime(
         raise
     finally:
         _release_install_lock(lock)
+
+
+def _download_parakeet_model(
+    request: ModelDownloadRequest,
+    *,
+    progress: ProgressCallback | None,
+    cancel_event: Any | None,
+) -> ModelDownloadResult:
+    # The installer runs in a GUI background thread. Hub/Xet calls can block
+    # without checking cancellation, so use the shared process service and its
+    # stall fallback/forced cancellation instead of calling the Hub in-thread.
+    service = ModelDownloadService()
+    try:
+        _check_cancel(cancel_event)
+        service.start(request)
+        while True:
+            _check_cancel(cancel_event)
+            for event in service.poll_events():
+                _check_cancel(cancel_event)
+                if isinstance(event, ModelDownloadProgress):
+                    if progress is not None:
+                        progress(event)
+                elif isinstance(event, ModelDownloadResult):
+                    return event
+                elif isinstance(event, Exception):
+                    raise event
+            _check_cancel(cancel_event)
+            if not service.busy:
+                raise ParakeetInstallError("Parakeet download ended without a result")
+            wait = getattr(cancel_event, "wait", None)
+            if callable(wait):
+                wait(0.05)
+            else:
+                time.sleep(0.05)
+    finally:
+        service.close()
 
 
 def verify_parakeet_install(root: Path | None = None) -> dict[str, object]:

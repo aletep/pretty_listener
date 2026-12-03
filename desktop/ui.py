@@ -699,6 +699,7 @@ class MainWindow(QMainWindow):
         self._terminal_processing_job_ids: set[str] = set()
         self._terminal_processing_job_order: deque[str] = deque()
         self._live_capture_stop_thread: threading.Thread | None = None
+        self._close_after_live_drain = False
         self._closing = False
         self._importing_media = False
         self._model_loading = False
@@ -2126,7 +2127,7 @@ class MainWindow(QMainWindow):
     def start_listening(self) -> None:
         if self._edit_session is not None and not self._resolve_pending_edit():
             return
-        if self._listening or self._live_stopping:
+        if self._listening or self._live_stopping or self._close_after_live_drain:
             return
         if self._model_loading:
             return
@@ -2253,6 +2254,10 @@ class MainWindow(QMainWindow):
             return
         self._live_stopping = True
         self._live_session.begin_stop(session_id)
+        if self._live_scheduler is not None:
+            # Capture is ending: retain its final flush even when normal live
+            # inference has filled the latency-bounded queue.
+            self._live_scheduler.max_pending_per_device = None
         self._listening = False
         self._set_status("Останавливаю захват; сохраняю хвост реплики")
         self._refresh_transport_state()
@@ -2399,6 +2404,10 @@ class MainWindow(QMainWindow):
         failure_message = self._live_drain_failure_message
         self._live_drain_failure_message = None
         self._set_status(failure_message or f"Stopped{suffix}")
+        if self._close_after_live_drain:
+            # Let the current result handler finish before destroying services
+            # and closing the repository it just wrote to.
+            QTimer.singleShot(0, self.close)
 
     @Slot()
     def _on_live_drain_timeout(self) -> None:
@@ -2425,6 +2434,15 @@ class MainWindow(QMainWindow):
             return
 
         remaining = scheduler.active_count + scheduler.pending_count
+        if self._close_after_live_drain:
+            # A slow decoder must not turn an ordinary window close into an
+            # implicit discard. Keep processing Qt events and saving results.
+            self._set_status(
+                f"Закрытие ожидает сохранения live-записи: заданий {remaining}. "
+                "Обработка продолжается."
+            )
+            self.live_drain_watchdog.start()
+            return
         message = (
             "Live-очередь не завершилась вовремя; "
             f"остановлено заданий: {remaining}. "
@@ -3992,7 +4010,7 @@ class MainWindow(QMainWindow):
             return "summary_model_loading"
         if self._summary_running:
             return "summary_running"
-        if self._live_stopping:
+        if self._live_stopping or self._close_after_live_drain:
             return "live_draining"
         if self._listening:
             return "listening"
@@ -9800,6 +9818,16 @@ class MainWindow(QMainWindow):
         if self._edit_session is not None and not self._resolve_pending_edit():
             event.ignore()
             return
+        if self._live_session.state is not LiveSessionState.IDLE:
+            event.ignore()
+            self._close_after_live_drain = True
+            if self._live_session.state is LiveSessionState.LISTENING:
+                self.stop_listening()
+            else:
+                self._maybe_finish_live_drain()
+            self._set_status("Закрываю приложение после сохранения live-записи")
+            return
+        capture_already_stopped = self._close_after_live_drain
         self._closing = True
         self._invalidate_model_load_callbacks()
         self._pending_after_model_load = None
@@ -9844,7 +9872,9 @@ class MainWindow(QMainWindow):
             # Native audio shutdown may block in an OS API.  Never hold the
             # GUI teardown hostage: callbacks are already tombstoned above.
             capture_thread = self._live_capture_stop_thread
-            if capture_thread is None or not capture_thread.is_alive():
+            if not capture_already_stopped and (
+                capture_thread is None or not capture_thread.is_alive()
+            ):
                 capture_thread = threading.Thread(
                     target=lambda: teardown("audio_backend", self.audio_backend.stop),
                     name="live-capture-close",
@@ -9852,8 +9882,9 @@ class MainWindow(QMainWindow):
                 )
                 self._live_capture_stop_thread = capture_thread
                 capture_thread.start()
-            capture_thread.join(timeout=5.0)
-            if capture_thread.is_alive():
+            if capture_thread is not None:
+                capture_thread.join(timeout=5.0)
+            if capture_thread is not None and capture_thread.is_alive():
                 logger.error("audio backend did not stop within close timeout")
 
             if self._model_install_cancel_event is not None:
