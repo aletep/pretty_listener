@@ -77,6 +77,24 @@ class DiagnosticsTest(unittest.TestCase):
 
         open_log.assert_called_once()
 
+    def test_log_directory_error_with_closed_stderr_uses_null_handler(self) -> None:
+        stderr = io.StringIO()
+        stderr.close()
+        with mock.patch.object(Path, "mkdir", side_effect=PermissionError) as mkdir:
+            self._assert_null_fallback(stderr)
+
+        mkdir.assert_called_once()
+
+    def test_log_file_error_with_closed_stderr_uses_null_handler(self) -> None:
+        stderr = io.StringIO()
+        stderr.close()
+        with mock.patch.object(
+            diagnostics, "RotatingFileHandler", side_effect=PermissionError
+        ) as open_log:
+            self._assert_null_fallback(stderr)
+
+        open_log.assert_called_once()
+
     def test_concurrent_calls_install_one_stderr_handler(self) -> None:
         self.log_path.parent.touch()
         stderr = io.StringIO()
@@ -116,8 +134,8 @@ class DiagnosticsTest(unittest.TestCase):
         self.assertIn("Access denied", warning)
         self.assertTrue(message.endswith("Diagnostics test message"))
 
-    def _assert_null_fallback(self) -> None:
-        with mock.patch.object(sys, "stderr", None):
+    def _assert_null_fallback(self, stderr: io.StringIO | None = None) -> None:
+        with mock.patch.object(sys, "stderr", stderr):
             first_logger = diagnostics.get_logger()
             second_logger = diagnostics.get_logger()
             second_logger.info("Diagnostics test message")

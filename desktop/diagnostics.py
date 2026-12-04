@@ -43,7 +43,7 @@ def configure_logging() -> logging.Logger:
             )
         except OSError as exc:
             stderr = sys.stderr
-            if stderr is None:
+            if stderr is None or getattr(stderr, "closed", False):
                 handler = logging.NullHandler()
             else:
                 handler = logging.StreamHandler(stderr)
