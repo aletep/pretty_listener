@@ -11,41 +11,60 @@ from types import TracebackType
 from .config import log_path
 
 LOGGER_NAME = "pretty_listener"
+_configuration_lock = threading.Lock()
 _hooks_installed = False
 
 
 def configure_logging() -> logging.Logger:
     global _hooks_installed
     logger = logging.getLogger(LOGGER_NAME)
-    logger.setLevel(logging.INFO)
-    logger.propagate = False
-    if logger.handlers:
-        return logger
+    file_error = None
+    with _configuration_lock:
+        logger.setLevel(logging.INFO)
+        logger.propagate = False
+        if logger.handlers:
+            return logger
 
-    if _running_under_tests():
-        logger.addHandler(logging.NullHandler())
-        return logger
+        if _running_under_tests():
+            logger.addHandler(logging.NullHandler())
+            return logger
 
-    path = log_path()
-    is_main_process = multiprocessing.current_process().name == "MainProcess"
-    if not is_main_process:
-        path = path.with_name(f"{path.stem}.worker-{os.getpid()}{path.suffix}")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    handler = RotatingFileHandler(
-        path,
-        maxBytes=2_000_000 if is_main_process else 1_000_000,
-        backupCount=3 if is_main_process else 1,
-        encoding="utf-8",
-    )
-    handler.setFormatter(
-        logging.Formatter(
-            "%(asctime)s %(levelname)s [%(processName)s:%(threadName)s] %(message)s"
+        path = log_path()
+        is_main_process = multiprocessing.current_process().name == "MainProcess"
+        if not is_main_process:
+            path = path.with_name(f"{path.stem}.worker-{os.getpid()}{path.suffix}")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            handler: logging.Handler = RotatingFileHandler(
+                path,
+                maxBytes=2_000_000 if is_main_process else 1_000_000,
+                backupCount=3 if is_main_process else 1,
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            stderr = sys.stderr
+            if stderr is None:
+                handler = logging.NullHandler()
+            else:
+                handler = logging.StreamHandler(stderr)
+                file_error = exc
+
+        handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s %(levelname)s [%(processName)s:%(threadName)s] %(message)s"
+            )
         )
-    )
-    logger.addHandler(handler)
-    if not _hooks_installed:
-        _install_exception_hooks(logger)
-        _hooks_installed = True
+        logger.addHandler(handler)
+        if not _hooks_installed:
+            _install_exception_hooks(logger)
+            _hooks_installed = True
+
+    if file_error is not None:
+        logger.warning(
+            "Could not set up file logging at %s (%s). Logging to stderr.",
+            path,
+            file_error,
+        )
     return logger
 
 
