@@ -104,6 +104,60 @@ class ChatExportTest(unittest.TestCase):
 
         self.assertEqual("Созвон_1_20260603_142510-2.txt", second.name)
 
+    def test_ascii_filename_at_byte_limit(self) -> None:
+        exported_at = datetime(2026, 6, 3, 14, 25, 10)
+        suffix = "_20260603_142510.md"
+        fitting_title = "a" * (255 - len(suffix))
+
+        for extra in ("", "b"):
+            with self.subTest(extra=extra), tempfile.TemporaryDirectory() as temp_dir:
+                path = export_file_path(
+                    Path(temp_dir), fitting_title + extra, "md", exported_at
+                )
+                path.write_text("# Диалог\n", encoding="utf-8")
+                self.assertEqual(fitting_title + suffix, path.name)
+
+    def test_long_cyrillic_title_survives_repeated_markdown_exports(self) -> None:
+        title = "я" * 120
+        dialog = DialogSummary(
+            id=1,
+            title=title,
+            created_at=1.0,
+            updated_at=1.0,
+            utterance_count=1,
+            last_utterance_at=1.0,
+        )
+        settings = ChatExportSettings(
+            export_format="md", time_format="none", speaker_mode="none"
+        )
+        exported_at = datetime(2026, 6, 3, 14, 25, 10)
+        exporter = ChatExporter()
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            output_dir = Path(temp_dir)
+            paths = [
+                exporter.export_dialog(
+                    dialog,
+                    [self._utterance("remote", 1.0, f"Реплика {index}")],
+                    settings,
+                    output_dir,
+                    exported_at=exported_at,
+                )
+                for index in range(1, 11)
+            ]
+
+            self.assertEqual(10, len(set(paths)))
+            self.assertEqual(set(paths), set(output_dir.iterdir()))
+            for index, path in enumerate(paths, start=1):
+                collision_suffix = f"-{index}" if index > 1 else ""
+                self.assertTrue(
+                    path.name.endswith(f"_20260603_142510{collision_suffix}.md")
+                )
+                self.assertLessEqual(len(path.name.encode("utf-8")), 255)
+            self.assertEqual(
+                f"# {title}\n\nРеплика 1\n", paths[0].read_text(encoding="utf-8")
+            )
+
     def test_writers_create_supported_formats(self) -> None:
         dialog = DialogSummary(
             id=1,

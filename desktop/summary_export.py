@@ -63,9 +63,10 @@ def summary_export_file_path(
         raise ValueError(f"Unsupported summary export format: {export_format}")
     return export_file_path(
         output_dir,
-        f"{dialog_title}_{SUMMARY_EXPORT_TITLE}",
+        dialog_title,
         export_format,
         exported_at=exported_at,
+        title_suffix=f"_{SUMMARY_EXPORT_TITLE}",
     )
 
 

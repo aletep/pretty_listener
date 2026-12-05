@@ -11,6 +11,7 @@ from typing import Iterable
 from .models import DialogSummary, Utterance
 from .settings import ChatExportSettings
 
+MAX_FILENAME_BYTES = 255
 FORMAT_EXTENSIONS = {
     "txt": ".txt",
     "md": ".md",
@@ -120,19 +121,31 @@ def export_file_path(
     dialog_title: str,
     export_format: str,
     exported_at: datetime | None = None,
+    *,
+    title_suffix: str = "",
 ) -> Path:
     exported_at = exported_at or datetime.now()
     extension = FORMAT_EXTENSIONS[export_format]
-    base = (
-        f"{safe_filename(dialog_title)}_"
-        f"{exported_at.strftime('%Y%m%d_%H%M%S')}"
-    )
-    candidate = output_dir / f"{base}{extension}"
-    index = 2
-    while candidate.exists():
-        candidate = output_dir / f"{base}-{index}{extension}"
+    title_suffix = f"_{safe_filename(title_suffix)}" if title_suffix else ""
+    stem = safe_filename(f"{dialog_title}{title_suffix}")
+    # Sanitization strips the leading underscore when only the label remains.
+    if stem == title_suffix.lstrip("_"):
+        title_suffix = stem
+    title_bytes = stem.removesuffix(title_suffix).encode("utf-8")
+    dated_suffix = f"{title_suffix}_{exported_at:%Y%m%d_%H%M%S}"
+
+    index = 1
+    while True:
+        collision_suffix = f"-{index}" if index > 1 else ""
+        suffix = f"{dated_suffix}{collision_suffix}{extension}"
+        title_budget = MAX_FILENAME_BYTES - len(suffix.encode("utf-8"))
+        if title_budget < 0:
+            raise ValueError("Export filename suffix exceeds the byte limit.")
+        title = title_bytes[:title_budget].decode("utf-8", errors="ignore")
+        candidate = output_dir / f"{title}{suffix}"
+        if not candidate.exists():
+            return candidate
         index += 1
-    return candidate
 
 
 def _write_txt(path: Path, dialog: DialogSummary, rows: list[ExportRow]) -> None:

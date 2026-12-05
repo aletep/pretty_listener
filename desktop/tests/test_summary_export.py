@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -96,6 +97,26 @@ class SummaryExportTest(unittest.TestCase):
             self.assertIn("## Итог", paragraphs)
             self.assertIn("## Риски", paragraphs)
 
+    def test_long_cyrillic_title_keeps_markdown_filename_label(self) -> None:
+        title = "я" * 120
+        dialog = replace(self.dialog, title=title)
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = SummaryExporter().export_summary(
+                dialog,
+                self.summary,
+                SummaryExportSettings(export_format="md"),
+                Path(temp_dir),
+                exported_at=self.exported_at,
+            )
+
+            self.assertTrue(path.name.endswith("_Саммери_20260812_143000.md"))
+            self.assertLessEqual(len(path.name.encode("utf-8")), 255)
+            self.assertEqual(
+                f"# {title} — Саммери",
+                path.read_text(encoding="utf-8").splitlines()[0],
+            )
+
     def test_export_metadata_identifies_the_selected_version(self) -> None:
         metadata = summary_export_metadata(self.summary)
 
@@ -150,6 +171,15 @@ class SummaryExportTest(unittest.TestCase):
             )
             with self.assertRaisesRegex(ValueError, "Unsupported"):
                 summary_export_file_path(output_dir, "Созвон", "zip")
+
+    def test_file_path_preserves_sanitized_short_titles(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            for title, stem in (("Созвон.", "Созвон._Саммери"), ("!?", "Саммери")):
+                with self.subTest(title=title):
+                    path = summary_export_file_path(
+                        Path(temp_dir), title, "md", self.exported_at
+                    )
+                    self.assertEqual(f"{stem}_20260812_143000.md", path.name)
 
 
 if __name__ == "__main__":
