@@ -174,6 +174,77 @@ class AudioSegmenterTest(unittest.TestCase):
         self.assertEqual(1, len(completed))
         self.assertEqual(120, completed[0].duration_ms)
 
+    def test_max_segment_duration_preserves_speech_until_flush(self) -> None:
+        config = SegmenterConfig(start_voiced_frames=3)
+        for tail_frames in range(4):
+            with self.subTest(tail_frames=tail_frames):
+                frame_count = 1_000 + tail_frames
+                segmenter = AudioSegmenter(
+                    "remote", vad=SequenceVad([True] * frame_count), config=config
+                )
+                frames = [pcm_frame(config, index + 1) for index in range(frame_count)]
+                completed = []
+                for index, frame in enumerate(frames):
+                    batch = segmenter.process_frame(
+                        frame, index * config.frame_seconds
+                    )
+                    if batch is not None:
+                        completed.append(batch)
+
+                self.assertEqual([30_000], [batch.duration_ms for batch in completed])
+                tail = segmenter.flush()
+                if tail_frames:
+                    self.assertIsNotNone(tail)
+                    self.assertEqual(tail_frames * config.frame_ms, tail.duration_ms)
+                    self.assertAlmostEqual(completed[0].ended_at, tail.started_at)
+                    completed.append(tail)
+                else:
+                    self.assertIsNone(tail)
+
+                self.assertEqual(
+                    b"".join(frames), b"".join(batch.pcm_bytes for batch in completed)
+                )
+                self.assertIsNone(segmenter.flush())
+
+    def test_max_segment_duration_requires_fresh_speech_after_pause(self) -> None:
+        config = SegmenterConfig(start_voiced_frames=3)
+        for voiced_frames in (999, 1_000):
+            with self.subTest(voiced_frames=voiced_frames):
+                decisions = [True] * voiced_frames + [False]
+                segmenter = AudioSegmenter(
+                    "remote", vad=SequenceVad(decisions + [True]), config=config
+                )
+                voice = pcm_frame(config, 2_000)
+                silence = pcm_frame(config, 0)
+                completed = []
+                for index, is_speech in enumerate(decisions):
+                    batch = segmenter.process_frame(
+                        voice if is_speech else silence, index * config.frame_seconds
+                    )
+                    if batch is not None:
+                        completed.append(batch)
+
+                self.assertEqual([30_000], [batch.duration_ms for batch in completed])
+                self.assertIsNone(
+                    segmenter.process_frame(voice, len(decisions) * config.frame_seconds)
+                )
+                self.assertIsNone(segmenter.flush())
+
+    def test_max_segment_duration_flush_clears_continuation(self) -> None:
+        config = SegmenterConfig(start_voiced_frames=3)
+        segmenter = AudioSegmenter(
+            "remote", vad=SequenceVad([True] * 1_001), config=config
+        )
+        frame = pcm_frame(config, 2_000)
+
+        for index in range(1_000):
+            batch = segmenter.process_frame(frame, index * config.frame_seconds)
+
+        self.assertIsNotNone(batch)
+        self.assertIsNone(segmenter.flush())
+        self.assertIsNone(segmenter.process_frame(frame, 30.0))
+        self.assertIsNone(segmenter.flush())
+
     def test_silence_produces_no_batch(self) -> None:
         config = SegmenterConfig(
             sample_rate=16_000,

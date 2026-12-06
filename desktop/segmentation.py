@@ -346,6 +346,7 @@ class AudioSegmenter:
             maxlen=self.config.pre_roll_frames
         )
         self._recording = False
+        self._continue_after_split = False
         self._frames: list[bytes] = []
         self._started_at: float | None = None
         self._last_frame_end: float | None = None
@@ -371,8 +372,13 @@ class AudioSegmenter:
 
         if not self._recording:
             self._pre_roll.append((frame_started_at, frame))
+            continuing_speech = self._continue_after_split and decision.is_speech
+            self._continue_after_split = False
             self._voiced_run = self._voiced_run + 1 if decision.is_speech else 0
-            if self._voiced_run < self.config.start_voiced_frames:
+            if (
+                not continuing_speech
+                and self._voiced_run < self.config.start_voiced_frames
+            ):
                 self._set_activity(decision, frame_ended_at)
                 return None
 
@@ -396,7 +402,9 @@ class AudioSegmenter:
             self.config.max_segment_frames is not None
             and len(self._frames) >= self.config.max_segment_frames
         ):
-            return self._finish(frame_ended_at)
+            batch = self._finish(frame_ended_at)
+            self._continue_after_split = decision.is_speech
+            return batch
         return None
 
     def flush(self, ended_at: float | None = None) -> AudioBatch | None:
@@ -421,6 +429,7 @@ class AudioSegmenter:
 
     def _reset(self) -> None:
         self._recording = False
+        self._continue_after_split = False
         self._frames = []
         self._started_at = None
         self._last_frame_end = None
