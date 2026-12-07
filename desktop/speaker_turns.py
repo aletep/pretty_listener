@@ -524,7 +524,7 @@ class SpeakerTurnAnalyzer:
             return turns
         merged: list[SpeakerTurn] = []
         for turn in turns:
-            if not merged:
+            if not merged or not _turns_are_adjacent(merged[-1], turn):
                 merged.append(turn)
                 continue
             previous = merged[-1]
@@ -626,6 +626,8 @@ class SpeakerTurnCoalescer:
         while index < len(turns):
             turn = turns[index]
             next_turn = turns[index + 1] if index + 1 < len(turns) else None
+            if next_turn is not None and not _turns_are_adjacent(turn, next_turn):
+                next_turn = None
             if not merged:
                 if (
                     next_turn is not None
@@ -645,7 +647,7 @@ class SpeakerTurnCoalescer:
                 continue
 
             previous = merged[-1]
-            if self._should_attach_to_previous(
+            if _turns_are_adjacent(previous, turn) and self._should_attach_to_previous(
                 previous,
                 turn,
                 next_turn,
@@ -782,7 +784,11 @@ class SpeakerTurnCoalescer:
             return turns
         merged: list[SpeakerTurn] = []
         for turn in turns:
-            if merged and self._same_identity(merged[-1], turn, assignments):
+            if (
+                merged
+                and _turns_are_adjacent(merged[-1], turn)
+                and self._same_identity(merged[-1], turn, assignments)
+            ):
                 merged[-1] = self._merge(merged[-1], turn, "adjacent_same_speaker")
             else:
                 merged.append(turn)
@@ -1285,6 +1291,31 @@ def _shared_audio_path(left: SpeakerTurn, right: SpeakerTurn) -> str | None:
     if left.audio_path != right.audio_path:
         return None
     return left.audio_path
+
+
+def _turns_are_adjacent(left: SpeakerTurn, right: SpeakerTurn) -> bool:
+    sample_rate = left.sample_rate
+    if sample_rate <= 0 or sample_rate != right.sample_rate:
+        return False
+    if not _boundaries_are_adjacent(left.ended_at, right.started_at, sample_rate):
+        return False
+    if not (_has_audio_reference(left) or _has_audio_reference(right)):
+        return True
+    left_end = left.audio_end_seconds
+    right_start = right.audio_start_seconds
+    return (
+        _shared_audio_path(left, right) is not None
+        and left_end is not None
+        and right_start is not None
+        and _boundaries_are_adjacent(left_end, right_start, sample_rate)
+    )
+
+
+def _boundaries_are_adjacent(end: float, start: float, sample_rate: int) -> bool:
+    gap = abs(start - end)
+    # Absolute timestamps can round a one-sample gap up by one float step.
+    rounding_margin = max(math.ulp(end), math.ulp(start))
+    return math.isfinite(gap) and gap <= 1.0 / sample_rate + rounding_margin
 
 
 def _turn_duration_seconds(turn: SpeakerTurn) -> float:

@@ -53,6 +53,39 @@ class SpeakerTurnAnalyzerTest(unittest.TestCase):
         self.assertEqual(103.0, round(turns[0].ended_at, 1))
         self.assertEqual(1, turns[0].local_cluster_id)
 
+    def test_same_speaker_keeps_timestamps_and_pcm_after_pause(self) -> None:
+        sample_rate = 16_000
+        first_pcm = struct.pack("<h", 1000) * (2 * sample_rate)
+        second_pcm = struct.pack("<h", 2000) * (2 * sample_rate)
+        silence = b"\0\0" * (38 * sample_rate)
+        analyzer = SpeakerTurnAnalyzer(
+            voiceprint_extractor=_voiceprint_from_sign,
+            speech_region_finder=lambda pcm, rate, width: [(0.0, 2.0), (40.0, 42.0)],
+        )
+
+        turns = analyzer.analyze(
+            first_pcm + silence + second_pcm, sample_rate, "remote", 0.0
+        )
+        parts = split_long_turns(_fake_coalescer().coalesce(turns))
+
+        self.assertEqual(
+            [(0.0, 2.0), (40.0, 42.0)],
+            [(part.started_at, part.ended_at) for part in parts],
+        )
+        self.assertIsNotNone(parts[0].local_cluster_id)
+        self.assertEqual(parts[0].local_cluster_id, parts[1].local_cluster_id)
+        self.assertEqual([first_pcm, second_pcm], [part.pcm_bytes for part in parts])
+
+    def test_analyzer_preserves_short_unknown_turn_after_pause(self) -> None:
+        analyzer = SpeakerTurnAnalyzer(
+            voiceprint_extractor=lambda pcm, rate, width: None,
+            speech_region_finder=lambda pcm, rate, width: [(0.0, 2.0), (4.0, 4.5)],
+        )
+
+        turns = analyzer.analyze(_speaker_pcm([("a", 4.5)]), 16_000, "remote", 0.0)
+
+        self.assertEqual([0.0, 4.0], [turn.started_at for turn in turns])
+
     def test_two_speakers_without_three_seconds_silence_are_split(self) -> None:
         analyzer = _fake_analyzer()
 
@@ -161,6 +194,49 @@ class SpeakerTurnAnalyzerTest(unittest.TestCase):
 
 
 class SpeakerTurnCoalescerTest(unittest.TestCase):
+    def test_short_unknown_turn_stays_separate_across_pause(self) -> None:
+        coalescer = _fake_coalescer()
+        first = _turn(0.0, 2.0, [1.0, 0.0], cluster_id=1, windows=3)
+        second = _turn(3.0, 3.75, None, cluster_id=None, windows=0)
+
+        for turns in (
+            [first, second],
+            [
+                replace(second, started_at=0.0, ended_at=0.75),
+                replace(first, started_at=2.0, ended_at=4.0),
+            ],
+        ):
+            with self.subTest(unknown_first=turns[0].local_cluster_id is None):
+                result = coalescer.coalesce(turns)
+
+                self.assertEqual(2, len(result))
+                self.assertEqual(turns, result)
+
+    def test_same_speaker_merges_within_one_sample(self) -> None:
+        coalescer = _fake_coalescer()
+        first = _turn(10.0, 12.0, [1.0, 0.0], cluster_id=1, windows=3)
+        second = _turn(12.0, 14.0, [1.0, 0.0], cluster_id=1, windows=3)
+
+        for gap_samples, expected_count in ((-2, 2), (-1, 1), (0, 1), (1, 1), (2, 2)):
+            with self.subTest(gap_samples=gap_samples):
+                gap = gap_samples / first.sample_rate
+                turns = [
+                    first,
+                    replace(
+                        second,
+                        started_at=second.started_at + gap,
+                        ended_at=second.ended_at + gap,
+                    ),
+                ]
+
+                result = coalescer.coalesce(turns)
+
+                self.assertEqual(expected_count, len(result))
+                self.assertEqual(
+                    first.pcm_bytes + second.pcm_bytes,
+                    b"".join(turn.pcm_bytes for turn in result),
+                )
+
     def test_short_unknown_after_speaker_attaches_to_previous(self) -> None:
         coalescer = _fake_coalescer()
 
@@ -191,6 +267,17 @@ class SpeakerTurnCoalescerTest(unittest.TestCase):
         self.assertEqual(0.0, turns[0].started_at)
         self.assertEqual(5.0, turns[0].ended_at)
         self.assertEqual(1, turns[0].local_cluster_id)
+
+    def test_vectorless_middle_uses_next_speaker_only_when_adjacent(self) -> None:
+        turns = [
+            _turn(0.0, 2.0, [1.0, 0.0], cluster_id=1, windows=3),
+            _turn(2.0, 3.5, None, cluster_id=None, windows=0),
+            _turn(5.0, 7.0, [1.0, 0.0], cluster_id=1, windows=3),
+        ]
+
+        result = _fake_coalescer().coalesce(turns)
+
+        self.assertEqual([0.0, 2.0, 5.0], [turn.started_at for turn in result])
 
     def test_different_weak_middle_between_same_speaker_is_preserved(self) -> None:
         coalescer = _fake_coalescer()
@@ -351,6 +438,34 @@ class SpeakerTurnCoalescerTest(unittest.TestCase):
         self.assertEqual("/tmp/source.wav", result[0].audio_path)
         self.assertEqual(0.0, result[0].audio_start_seconds)
         self.assertEqual(3.0, result[0].audio_end_seconds)
+
+    def test_referenced_turns_keep_wav_offsets_across_pause(self) -> None:
+        coalescer = _fake_coalescer()
+        first = replace(
+            _turn(10.0, 12.0, [1.0, 0.0], cluster_id=1, windows=3),
+            pcm_bytes=b"",
+            audio_path="/tmp/synthetic-speaker-turns.wav",
+            audio_start_seconds=0.0,
+            audio_end_seconds=2.0,
+        )
+        second = replace(
+            first,
+            started_at=50.0,
+            ended_at=52.0,
+            audio_start_seconds=40.0,
+            audio_end_seconds=42.0,
+        )
+
+        for turn in (
+            second,
+            replace(second, started_at=12.0, ended_at=14.0),
+            replace(second, audio_start_seconds=2.0, audio_end_seconds=4.0),
+        ):
+            with self.subTest(started_at=turn.started_at, offset=turn.audio_start_seconds):
+                result = coalescer.coalesce([first, turn])
+
+                self.assertEqual(2, len(result))
+                self.assertEqual([first, turn], result)
 
     def test_referenced_long_turn_splits_by_audio_offsets(self) -> None:
         turn = replace(
