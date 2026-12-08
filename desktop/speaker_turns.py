@@ -925,9 +925,10 @@ def _find_speech_regions_with_detector(
                 voiced_run = 0
                 silent_run = 0
     if current_start is not None:
-        region_end = frame_count * FRAME_MS / 1000.0
-        if region_end - current_start >= MIN_SPEECH_REGION_SECONDS:
-            raw_regions.append((current_start, region_end))
+        sample_start = round(current_start * sample_rate)
+        sample_end = len(pcm_bytes) // sample_width_bytes
+        if sample_end - sample_start >= MIN_SPEECH_REGION_SECONDS * sample_rate:
+            raw_regions.append((current_start, sample_end / sample_rate))
     return _merge_speech_regions(raw_regions)
 
 
@@ -963,7 +964,8 @@ def _find_speech_regions_by_energy(
                 regions.append((current_start, started_at))
             current_start = None
     if current_start is not None:
-        regions.append((current_start, len(levels) * frame_ms / 1000.0))
+        sample_end = len(pcm_bytes) // sample_width_bytes
+        regions.append((current_start, sample_end / sample_rate))
     if not regions and max(levels) >= threshold:
         return [(0.0, _duration_seconds(pcm_bytes, sample_rate))]
     return regions

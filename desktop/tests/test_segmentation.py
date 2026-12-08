@@ -13,8 +13,10 @@ from pretty_listener.segmentation import (
     normalized_pcm_rms,
 )
 from pretty_listener.speaker_turns import (
+    SpeakerTurnAnalyzer,
     _find_speech_regions_with_detector,
     find_media_speech_regions,
+    find_speech_regions,
 )
 from pretty_listener.config import (
     MIN_VOICE_RMS,
@@ -148,6 +150,84 @@ class AudioSegmenterTest(unittest.TestCase):
         self.assertEqual(1, len(regions))
         self.assertLessEqual(regions[0][0], 0.15)
         self.assertGreater(regions[0][1], 0.6)
+
+    def test_offline_vad_rejects_speech_below_minimum_duration(self) -> None:
+        sample_rate = 16_000
+        pcm = struct.pack("<h", 2_000) * (sample_rate * 249 // 1_000)
+
+        regions = find_speech_regions(
+            pcm, sample_rate, speech_detector=SequenceSpeechDetector([0.9])
+        )
+
+        self.assertEqual([], regions)
+
+    def test_offline_vad_keeps_exact_minimum_duration_after_silence(self) -> None:
+        sample_rate = 16_000
+        silence = b"\x00\x00" * (sample_rate * 270 // 1_000)
+        speech_samples = sample_rate * 100 // 1_000
+        for samples_to_remove, expected_count in ((0, 1), (1, 0)):
+            with self.subTest(samples_to_remove=samples_to_remove):
+                signal = struct.pack("<h", 2_000) * (speech_samples - samples_to_remove)
+                with mock.patch(
+                    "pretty_listener.speaker_turns.SileroStreamingVad",
+                    return_value=SequenceSpeechDetector([0.0] * 9 + [0.9]),
+                ):
+                    regions = find_media_speech_regions(silence + signal, sample_rate)
+
+                self.assertEqual(expected_count, len(regions))
+                if regions:
+                    self.assertAlmostEqual(0.120, regions[0][0])
+                    self.assertAlmostEqual(0.370, regions[0][1])
+
+    def test_offline_vad_preserves_pcm_to_end_of_recording(self) -> None:
+        sample_rate = 16_000
+        analyzer = SpeakerTurnAnalyzer(
+            voiceprint_extractor=lambda pcm, rate, width: None,
+            speech_region_finder=find_media_speech_regions,
+        )
+        for duration_ms in (250, 255, 270, 281):
+            with self.subTest(duration_ms=duration_ms):
+                pcm = struct.pack("<h", 2_000) * (sample_rate * duration_ms // 1_000)
+                with mock.patch(
+                    "pretty_listener.speaker_turns.SileroStreamingVad",
+                    return_value=SequenceSpeechDetector([0.9]),
+                ):
+                    turns = analyzer.analyze(pcm, sample_rate, "remote", 0.0)
+
+                self.assertEqual(1, len(turns))
+                self.assertEqual(0.0, turns[0].started_at)
+                self.assertAlmostEqual(duration_ms / 1_000, turns[0].ended_at)
+                self.assertEqual(pcm, turns[0].pcm_bytes)
+
+    def test_offline_vad_energy_fallback_preserves_incomplete_final_frame(self) -> None:
+        sample_rate = 16_000
+        silence = b"\x00\x00" * (sample_rate * 500 // 1_000)
+        signal = struct.pack("<h", 2_000) * (sample_rate * 555 // 1_000)
+        with (
+            mock.patch(
+                "pretty_listener.speaker_turns.SileroStreamingVad",
+                side_effect=RuntimeError("Silero unavailable"),
+            ),
+            mock.patch(
+                "pretty_listener.speaker_turns.WebRtcSpeechDetector",
+                side_effect=RuntimeError("WebRTC unavailable"),
+            ),
+        ):
+            regions = find_media_speech_regions(silence + signal, sample_rate)
+
+        self.assertEqual(1, len(regions))
+        self.assertAlmostEqual(0.500, regions[0][0])
+        self.assertAlmostEqual(1.055, regions[0][1])
+
+    def test_offline_vad_ignores_silence_with_incomplete_final_frame(self) -> None:
+        sample_rate = 16_000
+        pcm = b"\x00\x00" * (sample_rate * 555 // 1_000)
+
+        regions = find_speech_regions(
+            pcm, sample_rate, speech_detector=SequenceSpeechDetector([0.0])
+        )
+
+        self.assertEqual([], regions)
 
     def test_continuous_live_speech_is_flushed_at_max_segment_duration(self) -> None:
         config = SegmenterConfig(
