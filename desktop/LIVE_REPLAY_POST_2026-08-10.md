@@ -73,28 +73,28 @@ normal load the same cap has zero overflow.
 ## Canonical tracked fixture
 
 `benchmark_fixtures/live_replay/post_policy_1500ms.json` has SHA-256
-`c5a585c3a8f62d345183d442f5376280573c54c1ea95c6b5e376400ce44d393c`.
+`7ee1db227afc68df776714366beb2c455a092a9f1ea1aabaeee3aae6ea6e7b1b`.
 It is a schema-v4 fixture stored outside the ignored results directory. The
 benchmark test reconstructs it byte-for-byte. Full traces and the generic
 rendered report are under `results/live_replay_baseline_2026-08-10/`.
 
 ## Replay-executed production module SHA-256
 
-- `config.py`: `712f2691aa5872dae89ff30a977d0d4178a032ff4b1c64ea6f61a8637af55e2a`
-- `live_session.py`: `dd2dde4f9997dab8770d2c42775570496fe3919a0c786fb9440a90d401330b6b`
+- `config.py`: `d595b99966324264a653e97fb25da71d167f89d2c653829befc783e99ee52f8a`
+- `live_session.py`: `261b31adf928bf0991a125118c5e71986721d95d619091e4ce2f19f2dfaaf18b`
 - `models.py`: `391ef2936e0828813ef6217444750ac8d1a333a7a23b65849ac8f70a208e90ea`
-- `segmentation.py`: `99c449c29bdda09c4ccb338276a9d02ef1b9477db0445c6c2925287c57dc36f6`
+- `segmentation.py`: `e4ceac659486627c4ce7a0978aaa53c815302efb2a14bd07b02999e79ec61261`
 
 ## Related production source SHA-256 (captured, not executed)
 
 - `app.py`: `3aec4c40a34317f5b9b0ebf713c9636eedd7e849fd662ec74c6515ac7218b660`
-- `audio.py`: `a0b5442bb22fa541cc6d45ff8203db80db19eb7dfa82ceede4bf6350eb2c5373`
+- `audio.py`: `cc4859fd87d83f9abd6708d5eb58c099243756a16ab74ceb8d42a04ef061a9d5`
 - `audio_macos.py`: `90e47a77187ecc2f6b5aa967f4f1385ccb0a7eb4007131e6d628b494d16ba534`
 - `parakeet_transcription.py`: `7733811b97382b03be06df30c05a60adf57ded75870f8e3522f0903a97f8d325`
-- `runtime.py`: `9c2e9e61dad03f0c62c333c5da0460c8bb8259e2d24be6d416267990a33203dc`
-- `settings.py`: `0f101a97d007ffd3a3752c0d08438d9cbc1931f985ca0c71e1d0b4cc85767aff`
-- `transcription.py`: `dfa20a064a28b707426bb892fb039604c32ec223ee26baf06da653b4174c7ded`
-- `ui.py`: `5dba4e9a0e734fa384ab05737879d7a80e0d7e440858edb09c1fcbeddaa1eee0`
+- `runtime.py`: `a7ed4424dd8441f0fb4e7ea621227217f96dffcbff7f432edc0769f03525f9a1`
+- `settings.py`: `3f3731c9da9d27253ce38d0e61d83a5910fa14aa8116da1d65c8c3f18aee5146`
+- `transcription.py`: `7e9e00009e9a11ff0bebd4d57def51f3a08d2dff8dfb7d83635355287113ce71`
+- `ui.py`: `b043a4a0d30f2b1eb72ba35492106e159b1fc8ccd56969eac9382e817b1dd604`
 
 ## Reproduction
 
