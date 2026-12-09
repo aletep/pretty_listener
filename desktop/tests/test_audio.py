@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import io
+import struct
 import sys
 import threading
 import time
@@ -36,6 +38,8 @@ from pretty_listener.audio_macos import (
     ScreenCaptureKitBridge,
     build_macos_capture_devices,
 )
+from pretty_listener.models import AudioBatch
+from pretty_listener.segmentation import AudioSegmenter, SegmenterConfig
 
 
 class FakeWorker:
@@ -857,9 +861,7 @@ class PcmFrameNormalizerTest(unittest.TestCase):
 
 class CaptureWorkerStopTest(unittest.TestCase):
     @staticmethod
-    def _batch() -> object:
-        from pretty_listener.models import AudioBatch
-
+    def _batch() -> AudioBatch:
         return AudioBatch(
             source="self",
             device_name="test-device",
@@ -868,6 +870,68 @@ class CaptureWorkerStopTest(unittest.TestCase):
             sample_rate=16_000,
             pcm_bytes=b"\x01\x00" * 480,
         )
+
+    def _capture_linux_pcm(
+        self,
+        pcm: bytes,
+        *,
+        read_limit: int | None = None,
+        stop_on_last_read: bool = False,
+    ) -> list[AudioBatch]:
+        delivered: list[AudioBatch] = []
+        device = CaptureDevice("linux-mic", "self")
+        config = SegmenterConfig(sample_rate=16_000, frame_ms=30)
+        worker = CaptureWorker(
+            device,
+            sample_rate=config.sample_rate,
+            channels=1,
+            frame_ms=config.frame_ms,
+            on_batch=delivered.append,
+            on_activity=None,
+            on_status=None,
+        )
+        vad = mock.Mock()
+        vad.is_speech.return_value = True
+        segmenter = AudioSegmenter(device.source, device.name, vad=vad, config=config)
+        process = mock.Mock()
+        process.poll.return_value = 0
+
+        with io.BytesIO(pcm) as stream:
+            def read(size: int) -> bytes:
+                if read_limit is not None:
+                    size = min(size, read_limit)
+                data = stream.read(size)
+                if stop_on_last_read and stream.tell() == len(pcm):
+                    worker.request_stop()
+                return data
+
+            process.stdout.read.side_effect = read
+            worker._read_stream(segmenter, process)
+        return delivered
+
+    def test_linux_worker_preserves_partial_pcm_frame(self) -> None:
+        pcm = struct.pack("<1600h", *range(1, 1601))
+        for read_limit, stop_on_last_read in ((None, False), (None, True), (257, False)):
+            with self.subTest(read_limit=read_limit, stop_on_last_read=stop_on_last_read):
+                delivered = self._capture_linux_pcm(
+                    pcm, read_limit=read_limit, stop_on_last_read=stop_on_last_read
+                )
+
+                self.assertEqual(1, len(delivered))
+                self.assertEqual(120, delivered[0].duration_ms)
+                self.assertEqual(pcm + b"\x00\x00" * 320, delivered[0].pcm_bytes)
+
+    def test_linux_worker_does_not_add_frame_to_aligned_pcm(self) -> None:
+        pcm = struct.pack("<1440h", *range(1, 1441))
+
+        delivered = self._capture_linux_pcm(pcm)
+
+        self.assertEqual(1, len(delivered))
+        self.assertEqual(90, delivered[0].duration_ms)
+        self.assertEqual(pcm, delivered[0].pcm_bytes)
+
+    def test_linux_worker_does_not_emit_batch_for_empty_stream(self) -> None:
+        self.assertEqual([], self._capture_linux_pcm(b""))
 
     def _assert_stop_drains_and_closes_callback(
         self,

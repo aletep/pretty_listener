@@ -5,6 +5,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any, Callable, Mapping, Protocol
 
@@ -669,16 +670,28 @@ class CaptureWorker:
         segmenter: AudioSegmenter,
         process: subprocess.Popen[bytes],
     ) -> None:
-        if process.stdout is None:
+        stdout = process.stdout
+        if stdout is None:
             return
-        frame_bytes = segmenter.frame_bytes
+
+        normalizer = PcmFrameNormalizer(
+            input_sample_rate=self.sample_rate,
+            input_channels=self.channels,
+            output_sample_rate=self.sample_rate,
+            frame_ms=self.frame_ms,
+        )
+        read_size = segmenter.frame_bytes * self.channels
+
+        def read_frames() -> Iterator[bytes]:
+            while not self._stop_event.is_set():
+                data = stdout.read(read_size)
+                if not data:
+                    break
+                yield from normalizer.feed(data)
+            yield from normalizer.flush(pad=True)
+
         frame_started_at = time.time()
-        while not self._stop_event.is_set():
-            frame = process.stdout.read(frame_bytes)
-            if not frame:
-                break
-            if len(frame) < frame_bytes:
-                continue
+        for frame in read_frames():
             try:
                 batch = segmenter.process_frame(frame, frame_started_at)
             except Exception as exc:
