@@ -73,7 +73,7 @@ normal load the same cap has zero overflow.
 ## Canonical tracked fixture
 
 `benchmark_fixtures/live_replay/post_policy_1500ms.json` has SHA-256
-`7ee1db227afc68df776714366beb2c455a092a9f1ea1aabaeee3aae6ea6e7b1b`.
+`b82b64b85299ee6727ec7ae2603bcfc4f358bc7ef40b7a73ff916cb2b083dd8e`.
 It is a schema-v4 fixture stored outside the ignored results directory. The
 benchmark test reconstructs it byte-for-byte. Full traces and the generic
 rendered report are under `results/live_replay_baseline_2026-08-10/`.
@@ -89,7 +89,7 @@ rendered report are under `results/live_replay_baseline_2026-08-10/`.
 
 - `app.py`: `3aec4c40a34317f5b9b0ebf713c9636eedd7e849fd662ec74c6515ac7218b660`
 - `audio.py`: `cc4859fd87d83f9abd6708d5eb58c099243756a16ab74ceb8d42a04ef061a9d5`
-- `audio_macos.py`: `90e47a77187ecc2f6b5aa967f4f1385ccb0a7eb4007131e6d628b494d16ba534`
+- `audio_macos.py`: `d6f9ff138f28c26e0dea164ce0a1a34ca6c973ebb4598d7e26bf7d4cd9b000a2`
 - `parakeet_transcription.py`: `7733811b97382b03be06df30c05a60adf57ded75870f8e3522f0903a97f8d325`
 - `runtime.py`: `a7ed4424dd8441f0fb4e7ea621227217f96dffcbff7f432edc0769f03525f9a1`
 - `settings.py`: `3f3731c9da9d27253ce38d0e61d83a5910fa14aa8116da1d65c8c3f18aee5146`

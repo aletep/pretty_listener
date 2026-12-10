@@ -80,9 +80,9 @@ to 3000 ms while creating fewer short ASR jobs than 1000 ms.
 
 | Fixture | SHA-256 |
 |---|---|
-| `benchmark_fixtures/live_replay/counterfactual_endpoint_1000ms.json` | `4087329eb49ae7d0372610bb29704f953869148aa2df5be1f5116b456e0aa0e6` |
-| `benchmark_fixtures/live_replay/counterfactual_endpoint_1500ms.json` | `a1d978814550511df811c8916cda8928004d9232daca5673c8492752a6d3a4ee` |
-| `benchmark_fixtures/live_replay/counterfactual_baseline_3000ms.json` | `7d7c597f2be3ab2c3479e576caecd5f1df5f91c2cd3f14b045f5c2c58ba29e43` |
+| `benchmark_fixtures/live_replay/counterfactual_endpoint_1000ms.json` | `e0c8dd404fbb0fbdba428e6d48a5bcad315b56356d79906cbc78acef16d1f36f` |
+| `benchmark_fixtures/live_replay/counterfactual_endpoint_1500ms.json` | `b9d43bc46a0d62f6de00286ef4f6ec7a0f7f52594cc2a88193d27462532ddfb3` |
+| `benchmark_fixtures/live_replay/counterfactual_baseline_3000ms.json` | `01b85b18b8e3504d24d4a39d0639e8b900c019861dbf9b535975a1198b500800` |
 
 The compact files are outside the ignored `results/` directory. They contain
 schema-v4 executed-module and related-source provenance, the harness hash,
@@ -102,7 +102,7 @@ Full traces and rendered reports are generated under
 
 - `app.py`: `3aec4c40a34317f5b9b0ebf713c9636eedd7e849fd662ec74c6515ac7218b660`
 - `audio.py`: `cc4859fd87d83f9abd6708d5eb58c099243756a16ab74ceb8d42a04ef061a9d5`
-- `audio_macos.py`: `90e47a77187ecc2f6b5aa967f4f1385ccb0a7eb4007131e6d628b494d16ba534`
+- `audio_macos.py`: `d6f9ff138f28c26e0dea164ce0a1a34ca6c973ebb4598d7e26bf7d4cd9b000a2`
 - `parakeet_transcription.py`: `7733811b97382b03be06df30c05a60adf57ded75870f8e3522f0903a97f8d325`
 - `runtime.py`: `a7ed4424dd8441f0fb4e7ea621227217f96dffcbff7f432edc0769f03525f9a1`
 - `settings.py`: `3f3731c9da9d27253ce38d0e61d83a5910fa14aa8116da1d65c8c3f18aee5146`
