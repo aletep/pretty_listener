@@ -587,16 +587,11 @@ class MacSystemAudioCaptureWorker:
                 pass
             return
 
-        segmenter = AudioSegmenter(
-            source="remote",
-            device_name=self.device.name,
-            config=SegmenterConfig(sample_rate=SAMPLE_RATE, frame_ms=FRAME_MS),
-        )
+        segmenter: AudioSegmenter | None = None
         normalizer: PcmFrameNormalizer | None = None
         normalizer_key: tuple[int, int, str] | None = None
-        frame_started_at = time.time()
 
-        def process_frames(frames: list[bytes]) -> None:
+        def process_frames(segmenter: AudioSegmenter, frames: list[bytes]) -> None:
             nonlocal frame_started_at
             for frame in frames:
                 batch = segmenter.process_frame(frame, frame_started_at)
@@ -607,6 +602,19 @@ class MacSystemAudioCaptureWorker:
                 frame_started_at += segmenter.config.frame_seconds
 
         try:
+            try:
+                segmenter = AudioSegmenter(
+                    source="remote",
+                    device_name=self.device.name,
+                    config=SegmenterConfig(sample_rate=SAMPLE_RATE, frame_ms=FRAME_MS),
+                )
+            except Exception as exc:
+                self._emit_status(
+                    f"{self.device.name}: could not initialize speech detection: {exc}"
+                )
+                return
+
+            frame_started_at = time.time()
             while True:
                 try:
                     payload, rate, channels, sample_format = self._queue.get(
@@ -619,14 +627,14 @@ class MacSystemAudioCaptureWorker:
                 key = (rate, channels, sample_format)
                 if normalizer is None or key != normalizer_key:
                     if normalizer is not None:
-                        process_frames(normalizer.flush(pad=True))
+                        process_frames(segmenter, normalizer.flush(pad=True))
                     normalizer = PcmFrameNormalizer(
                         rate,
                         channels,
                         input_format=sample_format,
                     )
                     normalizer_key = key
-                process_frames(normalizer.feed(payload))
+                process_frames(segmenter, normalizer.feed(payload))
         finally:
             try:
                 bridge.stop()
@@ -634,16 +642,17 @@ class MacSystemAudioCaptureWorker:
                 self._emit_status(
                     f"{self.device.name}: could not finalize system-audio stream: {exc}"
                 )
-            if normalizer is not None:
-                try:
-                    process_frames(normalizer.flush(pad=True))
-                except Exception as exc:
-                    self._emit_status(
-                        f"{self.device.name}: system-audio tail error: {exc}"
-                    )
-            batch = segmenter.flush()
-            if batch is not None:
-                self._emit_batch(batch)
+            if segmenter is not None:
+                if normalizer is not None:
+                    try:
+                        process_frames(segmenter, normalizer.flush(pad=True))
+                    except Exception as exc:
+                        self._emit_status(
+                            f"{self.device.name}: system-audio tail error: {exc}"
+                        )
+                batch = segmenter.flush()
+                if batch is not None:
+                    self._emit_batch(batch)
 
     def _emit_status(self, message: str) -> None:
         if self._on_status:

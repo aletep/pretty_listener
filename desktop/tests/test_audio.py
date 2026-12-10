@@ -1255,17 +1255,36 @@ class MacSystemAudioDrainTest(unittest.TestCase):
 
         bridge.stop.assert_called_once_with()
 
+    def test_failed_segmenter_init_stops_bridge_and_reports_error(self) -> None:
+        bridge = mock.Mock()
+        device = CaptureDevice(MAC_SYSTEM_AUDIO_KEY, "remote")
+        batches: list[AudioBatch] = []
+        statuses: list[str] = []
+        worker = MacSystemAudioCaptureWorker(
+            device,
+            on_batch=batches.append,
+            on_activity=None,
+            on_status=statuses.append,
+            bridge_factory=lambda: bridge,
+        )
+
+        error = RuntimeError("speech detector failed")
+        with mock.patch.object(audio_macos_module, "AudioSegmenter", side_effect=error):
+            worker._capture_loop()
+
+        bridge.start.assert_called_once()
+        bridge.stop.assert_called_once_with()
+        self.assertEqual(1, len(statuses))
+        self.assertIn(device.name, statuses[0])
+        self.assertIn(str(error), statuses[0])
+        self.assertEqual([], batches)
+
     def test_stopped_worker_drains_queued_pcm_and_normalizer_tail(self) -> None:
         import numpy as np
 
+        bridge = mock.Mock()
+        batches: list[AudioBatch] = []
         processed_frames: list[bytes] = []
-
-        class FakeBridge:
-            def start(self, callback, error_callback=None) -> None:  # type: ignore[no-untyped-def]
-                return
-
-            def stop(self) -> None:
-                return
 
         class FakeSegmenter:
             last_activity = None
@@ -1278,19 +1297,27 @@ class MacSystemAudioDrainTest(unittest.TestCase):
                 processed_frames.append(frame)
                 return None
 
-            def flush(self):  # type: ignore[no-untyped-def]
-                return None
+            def flush(self) -> AudioBatch:
+                bridge.stop.assert_called_once_with()
+                return AudioBatch(
+                    source="remote",
+                    device_name=MAC_SYSTEM_AUDIO_KEY,
+                    started_at=1.0,
+                    ended_at=1.03,
+                    sample_rate=16_000,
+                    pcm_bytes=b"".join(processed_frames),
+                )
 
         worker = MacSystemAudioCaptureWorker(
             CaptureDevice(MAC_SYSTEM_AUDIO_KEY, "remote"),
-            on_batch=lambda batch: None,
+            on_batch=batches.append,
             on_activity=None,
             on_status=None,
-            bridge_factory=FakeBridge,
+            bridge_factory=lambda: bridge,
         )
         worker._queue.put_nowait(
             (
-                np.ones((1_440, 2), dtype=np.float32).tobytes(),
+                np.ones((480, 2), dtype=np.float32).tobytes(),
                 48_000,
                 2,
                 "float32",
@@ -1304,6 +1331,7 @@ class MacSystemAudioDrainTest(unittest.TestCase):
         self.assertTrue(worker._queue.empty())
         self.assertEqual(1, len(processed_frames))
         self.assertEqual(960, len(processed_frames[0]))
+        self.assertEqual(processed_frames, [batch.pcm_bytes for batch in batches])
 
 
 if __name__ == "__main__":
